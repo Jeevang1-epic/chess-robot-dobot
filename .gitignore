@@ -1,8 +1,23 @@
-ros2_ws/build/
-ros2_ws/install/
-ros2_ws/log/
-.runtime/
+# Colcon outputs at repository root and in the ROS workspace
+/build/
+/install/
+/log/
+/ros2_ws/build/
+/ros2_ws/install/
+/ros2_ws/log/
+
+# Runtime and generated run outputs
+/.runtime/
+/m5-approved-run/
+/m5-preexecution/
+
+# Python-generated files
 __pycache__/
 *.py[cod]
-*.egg-info/
+.egg-info/
 .pytest_cache/
+
+# Local environment directories
+/.agents/
+/.codex/
+/.aws/
