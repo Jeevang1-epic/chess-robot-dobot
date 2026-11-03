@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chess-robot-hardware"
+version = "0.1.0"
+description = "Offline chess manipulation and explicit SO-101 transport contracts"
+requires-python = ">=3.12"
+dependencies = ["chess==1.11.2", "chess-robot-core==0.1.0", "numpy==2.2.6", "scipy==1.15.3"]
+
+[project.optional-dependencies]
+test = ["pytest==8.4.2"]
+hardware = ["lerobot[feetech,core_scripts]==0.6.1"]
+
+[project.scripts]
+chess-hardware = "chess_robot_hardware.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["chess_robot_hardware*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

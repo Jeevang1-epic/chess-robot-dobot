@@ -1,0 +1,69 @@
+# Chess hardware preparation
+
+This package runs chess decisions and manipulation logic **offline**. The default
+driver is a deterministic software mock, not a Gazebo or SO-101 dynamics model.
+There is no real-robot execution CLI. FR3 packages, trajectories and controllers
+are not imported or changed. Only the pure `chess_robot_core` square coordinates
+are reused.
+
+From the repository root, without sourcing ROS:
+
+```bash
+python3.12 -m venv .runtime/so101-venv
+source .runtime/so101-venv/bin/activate
+python -m pip install ./ros2_ws/src/chess_robot_core './software/chess_robot[test]'
+chess-hardware mock --config software/chess_robot/config/mock.json \
+  --moves e2e4 e7e5 g1f3 --output .runtime/so101-demo-01
+python -m pytest software/chess_robot/tests
+```
+
+Output directories must be new. `episode.jsonl` records desired/observed positions,
+mock timestamps, stage transitions and failures. This is our diagnostic schema,
+**not** a fabricated LeRobot training dataset. `result.json` says `MOCK_ONLY`.
+
+For a real local Stockfish UCI executable (no engine binary is bundled):
+
+```bash
+export STOCKFISH_EXECUTABLE=/usr/games/stockfish  # replace with the installed executable
+chess-hardware engine --config software/chess_robot/config/mock.json \
+  --stockfish "$STOCKFISH_EXECUTABLE" --output .runtime/so101-engine-01
+python -m pytest software/chess_robot/tests
+```
+
+Without the environment variable, only the real-engine integration test skips;
+the report for this implementation includes that test with Stockfish 16.
+The engine path is explicit; no download or substitute move occurs at runtime.
+
+`plan` emits one task specification, not a solved trajectory:
+
+```bash
+chess-hardware plan --config software/chess_robot/config/mock.json \
+  --moves e2e4 --output .runtime/so101-plan-01
+```
+
+`config/mock.json` contains conspicuously synthetic test numbers. None is a campus
+calibration, physical joint limit, gripper aperture conversion or SO-101 workspace
+measurement. Do not use it to control an arm.
+
+Implementation contracts:
+
+| Module | Responsibility |
+| --- | --- |
+| `chess_logic` | Legal moves, Stockfish UCI, capture/en-passant/castling transfers |
+| `geometry` | Existing board coordinates, rigid calibration without scale fitting |
+| `planning` | Approach/open/descend/grasp/verify/lift/transfer/lower/support/release/retreat |
+| `kinematics` | Supplied URDF FK and position/tool-axis IK; measured servo mapping |
+| `model_path` | Supplied-model Cartesian sampling and bounded joint interpolation, mandatory collision callback |
+| `safety` | Strict finite bounds, freshness, chronology, velocity, acceleration and tracking checks |
+| `mock` | Synthetic Cartesian kinematics, schematic piece ownership/support, injected faults |
+| `execution` | Transactional mock session, final observed board agreement, latched recovery |
+| `lerobot_adapter` | Official 0.6.1 degree/percent transport, no automatic connection, writes disabled by default |
+| `observation` | Camera/board observation and recording metadata interfaces |
+
+Promotions deliberately require a separately designed replacement-piece operation.
+Captures need an empty calibrated storage location. Standard castling is decomposed
+into king and rook transfers; Chess960 is rejected. Partial operations never update
+the logical chess state or automatically reverse physical actions.
+
+Physical chess execution requires the campus commissioning described in
+[the bring-up guide](../../docs/so101-integration-01/campus-guide.md).

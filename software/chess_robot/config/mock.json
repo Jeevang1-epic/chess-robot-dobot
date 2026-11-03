@@ -1,0 +1,127 @@
+{
+  "purpose": "synthetic_test_fixture_not_hardware_calibration",
+  "board": {
+    "square_size_m": 0.03,
+    "thickness_m": 0.01,
+    "base_T_board": [
+      [
+        1,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1,
+        0.02
+      ],
+      [
+        0,
+        0,
+        0,
+        1
+      ]
+    ],
+    "provenance": "synthetic_test_fixture"
+  },
+  "clearance_m": 0.08,
+  "capture_slots": {
+    "capture_1": [
+      -0.18,
+      0,
+      0.025
+    ],
+    "capture_2": [
+      -0.18,
+      0.05,
+      0.025
+    ]
+  },
+  "pieces": {
+    "p": {
+      "height_m": 0.03,
+      "radius_m": 0.008,
+      "grasp_height_m": 0.015,
+      "closed_percent": 35.0
+    },
+    "n": {
+      "height_m": 0.04,
+      "radius_m": 0.008,
+      "grasp_height_m": 0.015,
+      "closed_percent": 35.0
+    },
+    "b": {
+      "height_m": 0.04,
+      "radius_m": 0.008,
+      "grasp_height_m": 0.015,
+      "closed_percent": 35.0
+    },
+    "r": {
+      "height_m": 0.04,
+      "radius_m": 0.008,
+      "grasp_height_m": 0.015,
+      "closed_percent": 35.0
+    },
+    "q": {
+      "height_m": 0.055,
+      "radius_m": 0.008,
+      "grasp_height_m": 0.015,
+      "closed_percent": 35.0
+    },
+    "k": {
+      "height_m": 0.06,
+      "radius_m": 0.008,
+      "grasp_height_m": 0.015,
+      "closed_percent": 35.0
+    }
+  },
+  "limits": {
+    "lower": [
+      -60,
+      -60,
+      0,
+      -180,
+      -180,
+      0
+    ],
+    "upper": [
+      60,
+      60,
+      80,
+      180,
+      180,
+      100
+    ],
+    "velocity": [
+      10,
+      10,
+      10,
+      10,
+      10,
+      30
+    ],
+    "acceleration": [
+      20,
+      20,
+      20,
+      20,
+      20,
+      60
+    ],
+    "tracking": [
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001
+    ]
+  }
+}
