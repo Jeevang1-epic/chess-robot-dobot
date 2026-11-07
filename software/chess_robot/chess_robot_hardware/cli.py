@@ -11,6 +11,12 @@ from .safety import Limits
 from .chess_logic import legal_intent, stockfish_move
 from .mock import MockDriver
 from .execution import Session, EpisodeLog
+from .commissioning import (
+    SerialPortInfo,
+    diff_serial_ports,
+    discover_serial_ports,
+    run_commissioning_preflight,
+)
 
 
 def load_fixture(path):
@@ -44,9 +50,72 @@ def main():
     cal.add_argument("--measurements", type=Path, required=True)
     cal.add_argument("--max-error-m", type=float, required=True)
     cal.add_argument("--output", type=Path, required=True)
+    ports = commands.add_parser("discover-ports")
+    ports.add_argument("--dev-root", type=Path, default=Path("/dev"))
+    ports.add_argument("--sys-tty-root", type=Path, default=Path("/sys/class/tty"))
+    ports.add_argument("--before-snapshot", type=Path, default=None)
+    ports.add_argument("--output", type=Path, required=True)
+    preflight = commands.add_parser("preflight")
+    preflight.add_argument("--config", type=Path, required=True)
+    preflight.add_argument(
+        "--mode", choices=("dry_run", "hardware"), default="dry_run"
+    )
+    preflight.add_argument("--dev-root", type=Path, default=Path("/dev"))
+    preflight.add_argument(
+        "--sys-tty-root", type=Path, default=Path("/sys/class/tty")
+    )
+    preflight.add_argument("--wheel", type=Path, default=None)
+    preflight.add_argument("--stockfish", type=Path, default=None)
+    preflight.add_argument(
+        "--no-dry-run-motion",
+        action="store_true",
+        help="Stop after passive telemetry even in dry_run mode",
+    )
+    preflight.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.command == "preflight":
+        result = run_commissioning_preflight(
+            args.config,
+            mode=args.mode,
+            output_dir=args.output,
+            authorize_dry_run_motion=not args.no_dry_run_motion,
+            dev_root=args.dev_root,
+            sys_tty_root=args.sys_tty_root,
+            wheel_path=args.wheel,
+            stockfish_path=args.stockfish,
+        )
+        print(json.dumps(result, indent=2))
+        return
     args.output.mkdir(parents=True, exist_ok=False)
-    if args.command == "calibrate-board":
+    if args.command == "discover-ports":
+        discovered = discover_serial_ports(
+            dev_root=args.dev_root, sys_tty_root=args.sys_tty_root
+        )
+        result = {
+            "status": "PASSIVE_SERIAL_DISCOVERY_ONLY",
+            "ports": [asdict(p) for p in discovered],
+            "serial_connections_opened": 0,
+            "hardware_commands": 0,
+        }
+        if args.before_snapshot is not None:
+            before_raw = json.loads(args.before_snapshot.read_text(encoding="utf-8"))
+            before_ports = [
+                SerialPortInfo(
+                    path=item["path"],
+                    resolved_device=item["resolved_device"],
+                    by_id_links=tuple(item["by_id_links"]),
+                    exists=item["exists"],
+                    is_char_device=item["is_char_device"],
+                    readable=item["readable"],
+                    writable=item["writable"],
+                    group_name=item["group_name"],
+                    usb_metadata=dict(item["usb_metadata"]),
+                )
+                for item in before_raw["ports"]
+            ]
+            identified = diff_serial_ports(before_ports, discovered)
+            result["uniquely_identified_port"] = asdict(identified)
+    elif args.command == "calibrate-board":
         inputs = json.loads(args.measurements.read_text())
         t, residual = fit_rigid(
             inputs["board_points_m"],

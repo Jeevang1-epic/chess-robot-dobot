@@ -58,7 +58,22 @@ Implementation contracts:
 | `mock` | Synthetic Cartesian kinematics, schematic piece ownership/support, injected faults |
 | `execution` | Transactional mock session, final observed board agreement, latched recovery |
 | `lerobot_adapter` | Official 0.6.1 degree/percent transport, no automatic connection, writes disabled by default |
+| `commissioning` | Fail-closed OS serial discovery, environment checks, 9-stage commissioning gates and dry-run mock transport |
 | `observation` | Camera/board observation and recording metadata interfaces |
+
+For offline SO-101 preflight and passive port discovery (no serial port opened, no motor commands):
+
+```bash
+env -u PYTHONPATH chess-hardware discover-ports --output .runtime/so101-ports-01
+env -u PYTHONPATH chess-hardware preflight \
+  --config software/chess_robot/config/so101_dry_run.json \
+  --mode dry_run --output .runtime/so101-preflight-dry-run-01
+```
+
+`config/so101_commissioning_template.json` is an unconfigured hardware template whose
+sentinel fields fail closed until replaced with verified campus measurements. See the
+[first-session campus operator procedure](../../docs/so101-commissioning-01/campus-first-session.md)
+and [campus commissioning guide](../../docs/so101-integration-01/campus-guide.md).
 
 Promotions deliberately require a separately designed replacement-piece operation.
 Captures need an empty calibrated storage location. Standard castling is decomposed
