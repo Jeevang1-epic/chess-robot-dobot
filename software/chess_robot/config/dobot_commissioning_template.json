@@ -1,0 +1,77 @@
+{
+  "_WARNING": "DO NOT USE WITH ALLOW_WRITES UNTIL ALL NULL / UNKNOWN PHYSICAL MEASUREMENTS ARE MEASURED AND VERIFIED AT CAMPUS",
+  "mode": "dry_run",
+  "dual_dobot_hardware": {
+    "left_arm": {
+      "windows_serial_port": "COM5",
+      "usb_vid": "1a86",
+      "usb_pid": "55d4",
+      "usb_bridge": "WCH CH9102",
+      "usb_serial_number": "598C001199",
+      "usb_location": "1-2",
+      "allow_writes": false,
+      "end_effector_type": "UNKNOWN_UNTIL_MEASURED",
+      "tool_offset_r_mm": null,
+      "tool_offset_z_mm": null,
+      "base_z_offset_mm": null,
+      "gripper_open_span_mm": null,
+      "gripper_closed_span_mm": null,
+      "suction_cup_diameter_mm": null,
+      "safe_park_xyz_mm": null,
+      "base_left_T_board": null
+    },
+    "right_arm": {
+      "windows_serial_port": "COM6",
+      "usb_vid": "1a86",
+      "usb_pid": "55d4",
+      "usb_bridge": "WCH CH9102",
+      "usb_serial_number": "58E9040942",
+      "usb_location": "1-3",
+      "allow_writes": false,
+      "end_effector_type": "UNKNOWN_UNTIL_MEASURED",
+      "tool_offset_r_mm": null,
+      "tool_offset_z_mm": null,
+      "base_z_offset_mm": null,
+      "gripper_open_span_mm": null,
+      "gripper_closed_span_mm": null,
+      "suction_cup_diameter_mm": null,
+      "safe_park_xyz_mm": null,
+      "base_right_T_board": null
+    }
+  },
+  "board": {
+    "square_size_m": null,
+    "thickness_m": null,
+    "base_left_T_board": null,
+    "base_right_T_board": null
+  },
+  "overhead_camera": {
+    "connection": "Windows 11 laptop USB (direct)",
+    "camera_id": "UNKNOWN_UNTIL_MEASURED",
+    "camera_index": null,
+    "camera_intrinsics_K": null,
+    "distortion_coeffs": null,
+    "marker_family": "tag36h11",
+    "opencv_dictionary": "cv2.aruco.DICT_APRILTAG_36h11",
+    "supplied_tag_ids": [173, 174, 175, 176, 177, 178, 179, 180, 196, 197, 198, 199, 200],
+    "corner_ids": {
+      "a1": null,
+      "h1": null,
+      "h8": null,
+      "a8": null
+    },
+    "tag_to_piece_map": null,
+    "marker_size_m": null,
+    "marker_margin_from_board_edge_m": null,
+    "base_left_T_camera": null,
+    "base_right_T_camera": null
+  },
+  "pieces": {
+    "p": {"height_m": null, "radius_m": null, "grasp_z_m": null},
+    "r": {"height_m": null, "radius_m": null, "grasp_z_m": null},
+    "n": {"height_m": null, "radius_m": null, "grasp_z_m": null},
+    "b": {"height_m": null, "radius_m": null, "grasp_z_m": null},
+    "q": {"height_m": null, "radius_m": null, "grasp_z_m": null},
+    "k": {"height_m": null, "radius_m": null, "grasp_z_m": null}
+  }
+}

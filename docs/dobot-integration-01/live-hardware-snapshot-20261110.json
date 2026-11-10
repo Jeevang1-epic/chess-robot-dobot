@@ -1,0 +1,222 @@
+{
+  "captured_at_utc": "2026-11-10T13:48:27.240648+00:00",
+  "host_python": "3.14.2 (tags/v3.14.2:df79316, Dec  5 2025, 17:18:21) [MSC v.1944 64 bit (AMD64)]",
+  "com_ports_discovered": [
+    {
+      "device": "COM3",
+      "name": null,
+      "description": "Standard Serial over Bluetooth link (COM3)",
+      "hwid": "BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0000\\7&13CF1A65&0&000000000000_00000004",
+      "vid": null,
+      "pid": null,
+      "serial_number": null,
+      "location": null,
+      "manufacturer": "Microsoft",
+      "product": null,
+      "interface": null
+    },
+    {
+      "device": "COM4",
+      "name": null,
+      "description": "Standard Serial over Bluetooth link (COM4)",
+      "hwid": "BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_VID&00010075_PID&A013\\7&13CF1A65&0&B8A825C0C533_C00000000",
+      "vid": null,
+      "pid": null,
+      "serial_number": null,
+      "location": null,
+      "manufacturer": "Microsoft",
+      "product": null,
+      "interface": null
+    },
+    {
+      "device": "COM5",
+      "name": null,
+      "description": "USB-Enhanced-SERIAL CH9102 (COM5)",
+      "hwid": "USB VID:PID=1A86:55D4 SER=598C001199 LOCATION=1-2",
+      "vid": "0x1a86",
+      "pid": "0x55d4",
+      "serial_number": "598C001199",
+      "location": "1-2",
+      "manufacturer": "wch.cn",
+      "product": null,
+      "interface": null
+    },
+    {
+      "device": "COM6",
+      "name": null,
+      "description": "USB-Enhanced-SERIAL CH9102 (COM6)",
+      "hwid": "USB VID:PID=1A86:55D4 SER=58E9040942 LOCATION=1-3",
+      "vid": "0x1a86",
+      "pid": "0x55d4",
+      "serial_number": "58E9040942",
+      "location": "1-3",
+      "manufacturer": "wch.cn",
+      "product": null,
+      "interface": null
+    }
+  ],
+  "arms": {
+    "left": {
+      "arm": "left",
+      "port": "COM5",
+      "connected": true,
+      "read_only_mode": true,
+      "write_commands_sent": 0,
+      "motion_commands_sent": 0,
+      "device_sn": null,
+      "device_name": null,
+      "alarms_hex": "00000000000000000000000000000000",
+      "active_alarm_bits": [],
+      "queued_cmd_index": 56,
+      "pose_samples": [
+        {
+          "sample_index": 0,
+          "timestamp_utc": "2026-11-10T13:48:25.560472+00:00",
+          "latency_ms": 80.5,
+          "x": 14.7879,
+          "y": -139.2532,
+          "z": 5.1991,
+          "r": -83.9382,
+          "j1": -83.9382,
+          "j2": 23.3141,
+          "j3": 53.9023,
+          "j4": 0.0
+        },
+        {
+          "sample_index": 1,
+          "timestamp_utc": "2026-11-10T13:48:25.691200+00:00",
+          "latency_ms": 80.66,
+          "x": 14.7879,
+          "y": -139.2532,
+          "z": 5.1991,
+          "r": -83.9382,
+          "j1": -83.9382,
+          "j2": 23.3141,
+          "j3": 53.9023,
+          "j4": 0.0
+        },
+        {
+          "sample_index": 2,
+          "timestamp_utc": "2026-11-10T13:48:25.822498+00:00",
+          "latency_ms": 80.42,
+          "x": 14.7879,
+          "y": -139.2532,
+          "z": 5.1991,
+          "r": -83.9382,
+          "j1": -83.9382,
+          "j2": 23.3141,
+          "j3": 53.9023,
+          "j4": 0.0
+        },
+        {
+          "sample_index": 3,
+          "timestamp_utc": "2026-11-10T13:48:25.953203+00:00",
+          "latency_ms": 80.44,
+          "x": 14.7879,
+          "y": -139.2532,
+          "z": 5.1991,
+          "r": -83.9382,
+          "j1": -83.9382,
+          "j2": 23.3141,
+          "j3": 53.9023,
+          "j4": 0.0
+        },
+        {
+          "sample_index": 4,
+          "timestamp_utc": "2026-11-10T13:48:26.084178+00:00",
+          "latency_ms": 80.7,
+          "x": 14.7879,
+          "y": -139.2532,
+          "z": 5.1991,
+          "r": -83.9382,
+          "j1": -83.9382,
+          "j2": 23.3141,
+          "j3": 53.9023,
+          "j4": 0.0
+        }
+      ],
+      "errors": []
+    },
+    "right": {
+      "arm": "right",
+      "port": "COM6",
+      "connected": true,
+      "read_only_mode": true,
+      "write_commands_sent": 0,
+      "motion_commands_sent": 0,
+      "device_sn": null,
+      "device_name": null,
+      "alarms_hex": "00000000000000000000000000000000",
+      "active_alarm_bits": [],
+      "queued_cmd_index": 86,
+      "pose_samples": [
+        {
+          "sample_index": 0,
+          "timestamp_utc": "2026-11-10T13:48:26.566247+00:00",
+          "latency_ms": 80.57,
+          "x": 5.8651,
+          "y": 178.7416,
+          "z": 43.6679,
+          "r": 88.1206,
+          "j1": 88.1206,
+          "j2": 24.1387,
+          "j3": 32.7519,
+          "j4": -0.0
+        },
+        {
+          "sample_index": 1,
+          "timestamp_utc": "2026-11-10T13:48:26.697296+00:00",
+          "latency_ms": 80.48,
+          "x": 5.8651,
+          "y": 178.7416,
+          "z": 43.6679,
+          "r": 88.1206,
+          "j1": 88.1206,
+          "j2": 24.1387,
+          "j3": 32.7519,
+          "j4": -0.0
+        },
+        {
+          "sample_index": 2,
+          "timestamp_utc": "2026-11-10T13:48:26.828002+00:00",
+          "latency_ms": 80.64,
+          "x": 5.8651,
+          "y": 178.7416,
+          "z": 43.6679,
+          "r": 88.1206,
+          "j1": 88.1206,
+          "j2": 24.1387,
+          "j3": 32.7519,
+          "j4": -0.0
+        },
+        {
+          "sample_index": 3,
+          "timestamp_utc": "2026-11-10T13:48:26.959192+00:00",
+          "latency_ms": 80.59,
+          "x": 5.8651,
+          "y": 178.7416,
+          "z": 43.6679,
+          "r": 88.1206,
+          "j1": 88.1206,
+          "j2": 24.1387,
+          "j3": 32.7519,
+          "j4": -0.0
+        },
+        {
+          "sample_index": 4,
+          "timestamp_utc": "2026-11-10T13:48:27.090452+00:00",
+          "latency_ms": 80.61,
+          "x": 5.8651,
+          "y": 178.7416,
+          "z": 43.6679,
+          "r": 88.1206,
+          "j1": 88.1206,
+          "j2": 24.1387,
+          "j3": 32.7519,
+          "j4": -0.0
+        }
+      ],
+      "errors": []
+    }
+  }
+}

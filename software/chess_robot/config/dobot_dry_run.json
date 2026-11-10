@@ -1,0 +1,66 @@
+{
+  "purpose": "dobot_dry_run_autonomous_workflow",
+  "robot": {
+    "robot_type": "dobot_magician",
+    "port": "mock://dobot_magician",
+    "end_effector_type": "gripper",
+    "allow_writes": false,
+    "initial_xyz_mm": [215.0, 0.0, 60.0],
+    "initial_r_deg": 0.0
+  },
+  "dobot_limits": {
+    "j1_bounds_deg": [-125.0, 125.0],
+    "j2_bounds_deg": [-5.0, 85.0],
+    "j3_bounds_deg": [-10.0, 90.0],
+    "j4_bounds_deg": [-140.0, 140.0],
+    "coupling_j3_minus_j2_bounds_deg": [-60.0, 85.0],
+    "radial_reach_mm": [115.0, 310.0],
+    "z_bounds_mm": [-60.0, 150.0],
+    "min_safe_z_mm": -35.0,
+    "max_step_xyz_mm": 220.0,
+    "max_step_r_deg": 90.0,
+    "position_tolerance_mm": 0.5,
+    "r_tolerance_deg": 1.0,
+    "max_age_s": 0.5,
+    "command_timeout_s": 5.0,
+    "tool_offset_r_mm": 59.7,
+    "tool_offset_z_mm": 0.0,
+    "base_z_offset_mm": 0.0
+  },
+  "camera": {
+    "camera_id": "overhead_aruco_dry_run_cam",
+    "minimum_confidence": 0.99,
+    "max_reprojection_error_m": 0.002,
+    "aruco_margin_m": 0.025,
+    "corner_marker_ids": {
+      "a1": 0,
+      "h1": 1,
+      "h8": 2,
+      "a8": 3
+    }
+  },
+  "board": {
+    "square_size_m": 0.02,
+    "thickness_m": 0.01,
+    "base_T_board": [
+      [1.0, 0.0, 0.0, 0.215],
+      [0.0, 1.0, 0.0, 0.0],
+      [0.0, 0.0, 1.0, -0.02],
+      [0.0, 0.0, 0.0, 1.0]
+    ],
+    "provenance": "synthetic_test_fixture"
+  },
+  "clearance_m": 0.055,
+  "capture_slots": {
+    "capture_1": [0.18, 0.11, -0.015],
+    "capture_2": [0.21, 0.11, -0.015]
+  },
+  "pieces": {
+    "p": {"height_m": 0.028, "radius_m": 0.006, "grasp_height_m": 0.012, "closed_percent": 30.0},
+    "n": {"height_m": 0.034, "radius_m": 0.006, "grasp_height_m": 0.014, "closed_percent": 30.0},
+    "b": {"height_m": 0.036, "radius_m": 0.006, "grasp_height_m": 0.014, "closed_percent": 30.0},
+    "r": {"height_m": 0.032, "radius_m": 0.006, "grasp_height_m": 0.014, "closed_percent": 30.0},
+    "q": {"height_m": 0.042, "radius_m": 0.007, "grasp_height_m": 0.016, "closed_percent": 30.0},
+    "k": {"height_m": 0.048, "radius_m": 0.007, "grasp_height_m": 0.016, "closed_percent": 30.0}
+  }
+}
