@@ -4,34 +4,185 @@ import argparse
 from dataclasses import asdict
 import json
 from pathlib import Path
-import chess
 from .geometry import BoardCalibration, fit_rigid
-from .planning import Planner, PieceSpec
-from .safety import Limits
-from .chess_logic import legal_intent, stockfish_move
-from .mock import MockDriver
-from .execution import Session, EpisodeLog
-from .commissioning import (
-    SerialPortInfo,
-    diff_serial_ports,
-    discover_serial_ports,
-    run_commissioning_preflight,
-)
+from .safety import Limits, SafetyFault
 from .camera_pipeline import (
+    AprilTagBoardLayout,
+    CameraInputConfig,
+    CameraIntrinsics,
+    CameraSource,
     OverheadCameraObserver,
+    analyze_apriltag_frame,
+    calibrate_camera_intrinsics,
+    cv2,
+    draw_apriltag_overlay,
+    localize_board_with_layout,
     render_synthetic_overhead_board,
+    save_png_image,
 )
-from .coordinator import AutonomousCoordinator
 from .dobot_adapter import (
     DobotDriver,
     DobotLimits,
     DobotUSBTransport,
+    DualDobotPerceptionMapper,
     MockDobotSerial,
 )
 from chess_robot_core import BoardGeometry
 
+STARTING_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+
+def run_camera_verification(
+    config: CameraInputConfig,
+    *,
+    output_dir: Path,
+    headless: bool = False,
+    max_frames: int = 0,
+    save_screenshot: Path | None = None,
+    intrinsics_path: Path | None = None,
+    board_layout_path: Path | None = None,
+    capture_factory=None,
+) -> dict:
+    """Run live or headless AprilTag tag36h11 camera verification without touching any robot hardware."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    detections_jsonl = output_dir / "detections.jsonl"
+
+    intrinsics: CameraIntrinsics | None = None
+    calibration_status = "NOT_CALIBRATED"
+    if intrinsics_path is not None:
+        raw_intr = json.loads(Path(intrinsics_path).read_text(encoding="utf-8"))
+        try:
+            intrinsics = CameraIntrinsics.from_dict(raw_intr)
+            calibration_status = "CALIBRATED"
+        except SafetyFault:
+            calibration_status = "NOT_CALIBRATED"
+
+    layout: AprilTagBoardLayout | None = None
+    if board_layout_path is not None:
+        raw_layout = json.loads(Path(board_layout_path).read_text(encoding="utf-8"))
+        try:
+            layout = AprilTagBoardLayout.from_dict(
+                raw_layout.get("board_layout", raw_layout)
+            )
+        except SafetyFault:
+            layout = None
+
+    per_tag_counts: dict[str, int] = {}
+    frame_reports: list[dict] = []
+    screenshots_saved: list[str] = []
+    last_localization = None
+    limit = max_frames if max_frames > 0 else (1 if config.source_type == "image" else 0)
+
+    with CameraSource(config, capture_factory=capture_factory) as source:
+        with detections_jsonl.open("w", encoding="utf-8") as log_fp:
+            while True:
+                if limit > 0 and source.frames_read >= limit:
+                    break
+                pkt = source.read_frame()
+                if pkt is None:
+                    break
+
+                board_loc_status = "NOT_LOCALIZED"
+                prelim_report = analyze_apriltag_frame(
+                    pkt.image,
+                    timestamp_s=pkt.timestamp_s,
+                    frame_index=pkt.frame_index,
+                    source_description=pkt.source_description,
+                    calibration_status=calibration_status,
+                    board_localization_status="NOT_LOCALIZED",
+                )
+                if layout is not None and prelim_report.detected_count >= 4:
+                    try:
+                        last_localization = localize_board_with_layout(
+                            prelim_report.markers, layout
+                        )
+                        board_loc_status = "LOCALIZED"
+                    except SafetyFault:
+                        board_loc_status = "NOT_LOCALIZED"
+
+                report = analyze_apriltag_frame(
+                    pkt.image,
+                    timestamp_s=pkt.timestamp_s,
+                    frame_index=pkt.frame_index,
+                    source_description=pkt.source_description,
+                    calibration_status=calibration_status,
+                    board_localization_status=board_loc_status,
+                )
+                for m in report.markers:
+                    key = str(m.marker_id)
+                    per_tag_counts[key] = per_tag_counts.get(key, 0) + 1
+
+                rep_dict = report.to_dict()
+                frame_reports.append(rep_dict)
+                log_fp.write(json.dumps(rep_dict, allow_nan=False) + "\n")
+                log_fp.flush()
+
+                overlay = draw_apriltag_overlay(pkt.image, report)
+                tag_str = ", ".join(
+                    f"{m.marker_id}@{m.orientation_deg:.0f}deg" for m in report.markers
+                )
+                print(
+                    f"[frame {report.frame_index}] res={report.resolution_wh[0]}x{report.resolution_wh[1]} "
+                    f"status={report.status} count={report.detected_count} "
+                    f"tags=[{tag_str}] cal={report.calibration_status} board={report.board_localization_status}",
+                    flush=True,
+                )
+
+                if save_screenshot is not None and len(screenshots_saved) == 0:
+                    saved = save_png_image(save_screenshot, overlay)
+                    screenshots_saved.append(str(saved))
+
+                if not headless and cv2 is not None and hasattr(cv2, "imshow"):
+                    win_name = "Dobot AprilTag tag36h11 Verification (S=Screenshot, Q=Quit)"
+                    cv2.imshow(win_name, overlay)
+                    key_code = cv2.waitKey(1 if config.source_type != "image" else 50) & 0xFF
+                    if key_code in (ord("s"), ord("S")):
+                        snap_file = output_dir / f"screenshot_frame_{report.frame_index:04d}.png"
+                        save_png_image(snap_file, overlay)
+                        screenshots_saved.append(str(snap_file))
+                        print(f"Saved screenshot: {snap_file}", flush=True)
+                    elif key_code in (ord("q"), ord("Q"), 27):
+                        break
+
+        if not headless and cv2 is not None and hasattr(cv2, "destroyAllWindows"):
+            cv2.destroyAllWindows()
+
+    mapper = DualDobotPerceptionMapper()
+    any_detected = sum(per_tag_counts.values()) > 0
+    readiness = mapper.milestone_readiness_report(
+        apriltag_detection_verified=any_detected,
+        camera_intrinsics=intrinsics,
+        board_localization=last_localization,
+    )
+    summary = {
+        "status": "CAMERA_APRILTAG_VERIFICATION_COMPLETE",
+        "marker_family": "tag36h11",
+        "opencv_dictionary": "cv2.aruco.DICT_APRILTAG_36h11",
+        "source_type": config.source_type,
+        "frames_processed": len(frame_reports),
+        "unique_tags_detected": sorted(int(k) for k in per_tag_counts.keys()),
+        "per_tag_detection_counts": per_tag_counts,
+        "screenshots_saved": screenshots_saved,
+        "calibration_status": calibration_status,
+        "board_localization_status": (
+            "LOCALIZED" if last_localization is not None else "NOT_LOCALIZED"
+        ),
+        "robot_calibration_status": "NOT_CALIBRATED",
+        "milestone_readiness": readiness,
+        "frames": frame_reports,
+        "serial_connections_opened": 0,
+        "hardware_commands": 0,
+    }
+    (output_dir / "result.json").write_text(
+        json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+    return summary
+
 
 def load_fixture(path):
+    from .planning import Planner, PieceSpec
+
     data = json.loads(Path(path).read_text())
     if data["purpose"] != "synthetic_test_fixture_not_hardware_calibration":
         raise ValueError("Mock command requires an explicitly synthetic fixture")
@@ -52,7 +203,7 @@ def main():
     for name in ("mock", "plan", "engine"):
         p = commands.add_parser(name)
         p.add_argument("--config", required=True)
-        p.add_argument("--fen", default=chess.STARTING_FEN)
+        p.add_argument("--fen", default=STARTING_FEN)
         p.add_argument("--output", type=Path, required=True)
         if name == "engine":
             p.add_argument("--stockfish", required=True)
@@ -62,6 +213,26 @@ def main():
     cal.add_argument("--measurements", type=Path, required=True)
     cal.add_argument("--max-error-m", type=float, required=True)
     cal.add_argument("--output", type=Path, required=True)
+    cam_cal = commands.add_parser("calibrate-camera")
+    cam_cal.add_argument("--observations", type=Path, required=True)
+    cam_cal.add_argument("--max-reprojection-error-px", type=float, default=1.5)
+    cam_cal.add_argument("--output", type=Path, required=True)
+    vcam = commands.add_parser("verify-camera")
+    vcam.add_argument("--camera-index", type=int, default=0)
+    vcam.add_argument("--windows-camera", action="store_true")
+    vcam.add_argument("--image", type=Path, default=None)
+    vcam.add_argument("--video", type=Path, default=None)
+    vcam.add_argument("--width", type=int, default=640)
+    vcam.add_argument("--height", type=int, default=480)
+    vcam.add_argument("--fps", type=float, default=30.0)
+    vcam.add_argument("--backend", default="auto")
+    vcam.add_argument("--max-frames", type=int, default=0)
+    vcam.add_argument("--headless", action="store_true")
+    vcam.add_argument("--record-frames", action="store_true")
+    vcam.add_argument("--save-screenshot", type=Path, default=None)
+    vcam.add_argument("--intrinsics", type=Path, default=None)
+    vcam.add_argument("--board-layout", type=Path, default=None)
+    vcam.add_argument("--output", type=Path, required=True)
     ports = commands.add_parser("discover-ports")
     ports.add_argument("--dev-root", type=Path, default=Path("/dev"))
     ports.add_argument("--sys-tty-root", type=Path, default=Path("/sys/class/tty"))
@@ -86,13 +257,15 @@ def main():
     preflight.add_argument("--output", type=Path, required=True)
     dobot = commands.add_parser("dobot-dry-run")
     dobot.add_argument("--config", type=Path, required=True)
-    dobot.add_argument("--fen", default=chess.STARTING_FEN)
+    dobot.add_argument("--fen", default=STARTING_FEN)
     dobot.add_argument("--moves", nargs="*", default=None)
     dobot.add_argument("--stockfish", type=Path, default=None)
     dobot.add_argument("--turns", type=int, default=1)
     dobot.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "preflight":
+        from .commissioning import run_commissioning_preflight
+
         result = run_commissioning_preflight(
             args.config,
             mode=args.mode,
@@ -105,8 +278,60 @@ def main():
         )
         print(json.dumps(result, indent=2))
         return
+    if args.command == "verify-camera":
+        if args.image is not None:
+            src_type = "image"
+            in_path = args.image
+        elif args.video is not None:
+            src_type = "video"
+            in_path = args.video
+        elif args.windows_camera:
+            src_type = "windows_webcam"
+            in_path = None
+        else:
+            src_type = "webcam"
+            in_path = None
+        cam_cfg = CameraInputConfig(
+            source_type=src_type,
+            camera_index=args.camera_index,
+            input_path=in_path,
+            width=args.width,
+            height=args.height,
+            fps=args.fps,
+            backend=args.backend,
+            output_dir=args.output,
+            record_frames=args.record_frames,
+        )
+        result = run_camera_verification(
+            cam_cfg,
+            output_dir=args.output,
+            headless=args.headless,
+            max_frames=args.max_frames,
+            save_screenshot=args.save_screenshot,
+            intrinsics_path=args.intrinsics,
+            board_layout_path=args.board_layout,
+        )
+        print(json.dumps(result, indent=2))
+        return
     args.output.mkdir(parents=True, exist_ok=False)
-    if args.command == "discover-ports":
+    if args.command == "calibrate-camera":
+        raw_obs = json.loads(args.observations.read_text(encoding="utf-8"))
+        intr = calibrate_camera_intrinsics(
+            raw_obs.get("object_points_list", []),
+            raw_obs.get("image_points_list", []),
+            tuple(raw_obs.get("resolution_wh", (0, 0))),
+            camera_id=str(raw_obs.get("camera_id", "overhead_cam_01")),
+            max_reprojection_error_px=args.max_reprojection_error_px,
+            provenance=str(raw_obs.get("provenance", "measured_calibrated")),
+        )
+        result = intr.to_dict()
+        result["hardware_commands"] = 0
+    elif args.command == "discover-ports":
+        from .commissioning import (
+            SerialPortInfo,
+            diff_serial_ports,
+            discover_serial_ports,
+        )
         discovered = discover_serial_ports(
             dev_root=args.dev_root, sys_tty_root=args.sys_tty_root
         )
@@ -167,6 +392,11 @@ def main():
             "hardware_commands": 0,
         }
     elif args.command == "dobot-dry-run":
+        import chess
+        from .coordinator import AutonomousCoordinator
+        from .execution import EpisodeLog
+        from .planning import Planner, PieceSpec
+
         cfg = json.loads(args.config.read_text(encoding="utf-8"))
         if cfg.get("purpose") != "dobot_dry_run_autonomous_workflow":
             raise ValueError(
@@ -260,6 +490,11 @@ def main():
         finally:
             log.close()
     else:
+        import chess
+        from .chess_logic import legal_intent, stockfish_move
+        from .execution import EpisodeLog, Session
+        from .mock import MockDriver
+
         planner, limits = load_fixture(args.config)
         board = chess.Board(args.fen)
         moves = (
