@@ -9,13 +9,12 @@ produce identical tag36h11 decoding across all rotations.
 from dataclasses import dataclass
 import hashlib
 import math
+import os
 from pathlib import Path
 import struct
 import time
 import zlib
-import chess
 import numpy as np
-from scipy import ndimage
 
 from chess_robot_core import BoardGeometry, square_position
 from .geometry import BoardCalibration, fit_rigid, transform, vector
@@ -26,6 +25,17 @@ try:
     import cv2  # type: ignore
 except Exception:  # pragma: no cover
     cv2 = None
+
+
+def _label_connected_dark(mask: np.ndarray) -> tuple[np.ndarray, int]:
+    """Label 2D boolean mask using cv2.connectedComponents when available, else scipy.ndimage."""
+    if cv2 is not None and hasattr(cv2, "connectedComponents"):
+        num_labels, labels = cv2.connectedComponents(mask.astype(np.uint8), connectivity=4)
+        return labels, int(num_labels - 1)
+    from scipy import ndimage
+
+    labeled, num_features = ndimage.label(mask)
+    return labeled, int(num_features)
 
 # Known supplied AprilTag tag36h11 marker IDs for the Dobot chess setup
 SUPPLIED_APRILTAG_36H11_IDS: tuple[int, ...] = (
@@ -330,6 +340,44 @@ class DetectedMarker:
     center_uv: tuple[float, float]
     corners_uv: tuple[tuple[float, float], ...]
     family: str = "tag36h11"
+    orientation_deg: float = 0.0
+    perimeter_px: float = 0.0
+
+
+def _compute_marker_metrics(
+    corners_uv: tuple[tuple[float, float], ...] | list[tuple[float, float]]
+) -> tuple[float, float]:
+    """Compute (orientation_deg, perimeter_px) from the 4 ordered marker corners."""
+    pts = [tuple(map(float, p)) for p in corners_uv]
+    if len(pts) != 4:
+        return 0.0, 0.0
+    dx = pts[1][0] - pts[0][0]
+    dy = pts[1][1] - pts[0][1]
+    orientation_deg = float(math.degrees(math.atan2(dy, dx)))
+    perimeter_px = float(
+        sum(
+            math.hypot(
+                pts[(i + 1) % 4][0] - pts[i][0],
+                pts[(i + 1) % 4][1] - pts[i][1],
+            )
+            for i in range(4)
+        )
+    )
+    return orientation_deg, perimeter_px
+
+
+def _opencv_detect_apriltag_36h11(gray_u8: np.ndarray):
+    """Run cv2.aruco DICT_APRILTAG_36h11 across OpenCV 4.6 (detectMarkers) and 4.7+ (ArucoDetector)."""
+    aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    params = (
+        cv2.aruco.DetectorParameters_create()
+        if hasattr(cv2.aruco, "DetectorParameters_create")
+        else cv2.aruco.DetectorParameters()
+    )
+    if hasattr(cv2.aruco, "ArucoDetector"):
+        detector = cv2.aruco.ArucoDetector(aruco_dict, params)
+        return detector.detectMarkers(gray_u8)
+    return cv2.aruco.detectMarkers(gray_u8, aruco_dict, parameters=params)
 
 
 def _sample_binary_grid(patch: np.ndarray, n_cells: int) -> np.ndarray | None:
@@ -356,9 +404,13 @@ def detect_apriltag_36h11_markers(image: np.ndarray) -> tuple[DetectedMarker, ..
     so both standard 8x8 tags and 12x12 outer-framed printable PNG sheets decode
     identically with or without C++ OpenCV.
     """
+    if image is None:
+        raise SafetyFault("Invalid overhead camera image array for AprilTag detection")
     arr = np.asarray(image, dtype=float)
     if arr.ndim == 3:
-        arr = arr.mean(axis=2)
+        if arr.shape[2] not in (1, 3, 4):
+            raise SafetyFault("Invalid overhead camera image channels for AprilTag detection")
+        arr = arr[:, :, :3].mean(axis=2)
     if (
         arr.ndim != 2
         or arr.shape[0] < 16
@@ -372,22 +424,33 @@ def detect_apriltag_36h11_markers(image: np.ndarray) -> tuple[DetectedMarker, ..
     # 1. OpenCV DICT_APRILTAG_36h11 detector when cv2.aruco is available
     if cv2 is not None and hasattr(cv2, "aruco"):
         gray_u8 = np.clip(np.round(arr), 0, 255).astype(np.uint8)
-        aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
-        params = (
-            cv2.aruco.DetectorParameters_create()
-            if hasattr(cv2.aruco, "DetectorParameters_create")
-            else cv2.aruco.DetectorParameters()
-        )
-        corners, ids, rejected = cv2.aruco.detectMarkers(
-            gray_u8, aruco_dict, parameters=params
-        )
+        corners, ids, rejected = _opencv_detect_apriltag_36h11(gray_u8)
         if ids is not None:
             for c, mid in zip(corners, ids.flatten()):
                 pts = c.reshape(4, 2)
                 center = (float(pts[:, 0].mean()), float(pts[:, 1].mean()))
                 c_tuple = tuple((float(p[0]), float(p[1])) for p in pts)
-                found_by_id[int(mid)] = DetectedMarker(
-                    int(mid), center, c_tuple, family="tag36h11"
+                orient, perim = _compute_marker_metrics(c_tuple)
+                mid_int = int(mid)
+                if mid_int in found_by_id:
+                    prev = found_by_id[mid_int]
+                    if (
+                        math.hypot(
+                            center[0] - prev.center_uv[0],
+                            center[1] - prev.center_uv[1],
+                        )
+                        > max(perim, prev.perimeter_px) * 0.08
+                    ):
+                        raise SafetyFault(
+                            f"Duplicate AprilTag tag36h11 marker ID {mid_int} detected in frame"
+                        )
+                found_by_id[mid_int] = DetectedMarker(
+                    mid_int,
+                    center,
+                    c_tuple,
+                    family="tag36h11",
+                    orientation_deg=orient,
+                    perimeter_px=perim,
                 )
         # Also inspect rejected quads in case a 12x12 printable sheet's outer black ring
         # suppressed the concentric 8x8 inner AprilTag contour in OpenCV
@@ -405,27 +468,42 @@ def detect_apriltag_36h11_markers(image: np.ndarray) -> tuple[DetectedMarker, ..
             cleaned[-14:, :] = 255
             cleaned[:, :14] = 255
             cleaned[:, -14:] = 255
-            c2, ids2, _ = cv2.aruco.detectMarkers(
-                cleaned, aruco_dict, parameters=params
-            )
+            c2, ids2, _ = _opencv_detect_apriltag_36h11(cleaned)
             if ids2 is not None:
                 h_inv = np.linalg.inv(h_mat)
                 for sub_c, mid in zip(c2, ids2.flatten()):
-                    if int(mid) in found_by_id:
-                        continue
+                    mid_int = int(mid)
                     orig_c = cv2.perspectiveTransform(
                         sub_c.reshape(1, 4, 2), h_inv
                     ).reshape(4, 2)
                     center = (float(orig_c[:, 0].mean()), float(orig_c[:, 1].mean()))
                     c_tuple = tuple((float(p[0]), float(p[1])) for p in orig_c)
-                    found_by_id[int(mid)] = DetectedMarker(
-                        int(mid), center, c_tuple, family="tag36h11"
+                    orient, perim = _compute_marker_metrics(c_tuple)
+                    if mid_int in found_by_id:
+                        prev = found_by_id[mid_int]
+                        if (
+                            math.hypot(
+                                center[0] - prev.center_uv[0],
+                                center[1] - prev.center_uv[1],
+                            )
+                            > max(perim, prev.perimeter_px) * 0.08
+                        ):
+                            raise SafetyFault(
+                                f"Duplicate AprilTag tag36h11 marker ID {mid_int} detected in frame"
+                            )
+                        continue
+                    found_by_id[mid_int] = DetectedMarker(
+                        mid_int,
+                        center,
+                        c_tuple,
+                        family="tag36h11",
+                        orientation_deg=orient,
+                        perimeter_px=perim,
                     )
 
     # 2. Connected-component 8x8 and 12x12 AprilTag tag36h11 decoder (always active)
     dark = arr < 64.0
-    labeled, num_features = ndimage.label(dark)
-    seen_grid_ids: set[int] = set()
+    labeled, num_features = _label_connected_dark(dark)
 
     for label_idx in range(1, num_features + 1):
         ys, xs = np.where(labeled == label_idx)
@@ -475,12 +553,17 @@ def detect_apriltag_36h11_markers(image: np.ndarray) -> tuple[DetectedMarker, ..
             (inner_c0, inner_r1),
         ]
         corners = corners[rot_k:] + corners[:rot_k]
+        orient, perim = _compute_marker_metrics(corners)
         found_by_id[marker_id] = DetectedMarker(
-            marker_id, center, tuple(corners), family="tag36h11"
+            marker_id,
+            center,
+            tuple(corners),
+            family="tag36h11",
+            orientation_deg=orient,
+            perimeter_px=perim,
         )
 
     return tuple(sorted(found_by_id.values(), key=lambda m: m.marker_id))
-
 
 
 def detect_aruco_markers(image: np.ndarray) -> tuple[DetectedMarker, ...]:
@@ -494,7 +577,7 @@ def detect_aruco_markers(image: np.ndarray) -> tuple[DetectedMarker, ...]:
     # Markers sit inside white quiet zones surrounding a 6x6 black-bordered square.
     # Find connected dark components that correspond to marker bounding boxes.
     dark = arr < 64.0
-    labeled, num_features = ndimage.label(dark)
+    labeled, num_features = _label_connected_dark(dark)
     found: list[DetectedMarker] = []
     seen_ids: set[int] = set()
 
@@ -542,7 +625,17 @@ def detect_aruco_markers(image: np.ndarray) -> tuple[DetectedMarker, ...]:
         # Rotate corner order to match canonical orientation
         corners = corners[rot_k:] + corners[:rot_k]
         center = (0.5 * (c0 + c1 - 1), 0.5 * (r0 + r1 - 1))
-        found.append(DetectedMarker(marker_id, center, tuple(corners), family="DICT_4X4_50"))
+        orient, perim = _compute_marker_metrics(corners)
+        found.append(
+            DetectedMarker(
+                marker_id,
+                center,
+                tuple(corners),
+                family="DICT_4X4_50",
+                orientation_deg=orient,
+                perimeter_px=perim,
+            )
+        )
 
     return tuple(sorted(found, key=lambda m: m.marker_id))
 
@@ -1005,6 +1098,10 @@ def enumerate_laptop_cameras(max_index: int = 5) -> list[dict]:
 
 def capture_overhead_frame(camera_index: int = 0) -> tuple[float, np.ndarray]:
     """Capture a single timestamped frame from a laptop-connected USB overhead camera."""
+    if not isinstance(camera_index, int) or isinstance(camera_index, bool) or camera_index < 0:
+        raise SafetyFault(
+            f"Invalid camera index {camera_index!r}: must be a non-negative integer"
+        )
     if cv2 is None:
         raise SafetyFault("OpenCV (cv2) is required for live USB camera capture")
     cap = cv2.VideoCapture(int(camera_index))
@@ -1018,3 +1115,499 @@ def capture_overhead_frame(camera_index: int = 0) -> tuple[float, np.ndarray]:
         return stamp, np.asarray(frame)
     finally:
         cap.release()
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def save_png_image(path: str | Path, image: np.ndarray) -> Path:
+    """Save a 2D grayscale or 3D RGB/BGR image array as an 8-bit PNG (via cv2 or pure-Python RFC-2083)."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.clip(np.round(np.asarray(image, dtype=float)), 0, 255).astype(np.uint8)
+    if cv2 is not None:
+        if cv2.imwrite(str(p), arr):
+            return p
+    if arr.ndim == 2:
+        h, w = arr.shape
+        color_type = 0
+        raw_rows = b"".join(b"\x00" + arr[r].tobytes() for r in range(h))
+    elif arr.ndim == 3 and arr.shape[2] == 3:
+        h, w, _ = arr.shape
+        color_type = 2
+        # Convert BGR->RGB for standard PNG output
+        rgb = arr[:, :, ::-1]
+        raw_rows = b"".join(b"\x00" + rgb[r].tobytes() for r in range(h))
+    else:
+        raise ValueError(f"Unsupported image shape for PNG write: {arr.shape}")
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, color_type, 0, 0, 0)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(raw_rows, level=6))
+        + _png_chunk(b"IEND", b"")
+    )
+    p.write_bytes(png_bytes)
+    return p
+
+
+@dataclass(frozen=True)
+class CameraInputConfig:
+    """Configuration for live webcam, Windows camera, image file, or recorded video input."""
+
+    source_type: str = "webcam"  # 'webcam', 'windows_webcam', 'image', 'video'
+    camera_index: int = 0
+    input_path: str | Path | None = None
+    width: int = 640
+    height: int = 480
+    fps: float = 30.0
+    backend: str = "auto"  # 'auto', 'v4l2', 'dshow', 'msmf'
+    output_dir: str | Path | None = None
+    record_frames: bool = False
+
+    def __post_init__(self):
+        if self.source_type not in ("webcam", "windows_webcam", "image", "video"):
+            raise ValueError(
+                f"Unsupported camera source_type: {self.source_type!r} "
+                "(expected 'webcam', 'windows_webcam', 'image', or 'video')"
+            )
+        if (
+            not isinstance(self.camera_index, int)
+            or isinstance(self.camera_index, bool)
+            or self.camera_index < 0
+        ):
+            raise SafetyFault(
+                f"Invalid camera index {self.camera_index!r}: must be a non-negative integer"
+            )
+        if self.width <= 0 or self.height <= 0 or self.fps <= 0:
+            raise ValueError("Camera width, height, and fps must be positive")
+        if self.source_type in ("image", "video") and not self.input_path:
+            raise SafetyFault(
+                f"Camera source_type={self.source_type!r} requires a valid input_path"
+            )
+
+
+@dataclass(frozen=True)
+class FramePacket:
+    frame_index: int
+    timestamp_s: float
+    image: np.ndarray
+    source_description: str
+    resolution_wh: tuple[int, int]
+
+
+class CameraSource:
+    """Unified fail-closed camera/image/video frame source.
+
+    Never touches or opens any Dobot serial port (hardware_commands=0).
+    Provides explicit actionable error messages when a camera is unavailable,
+    permissions are denied, the device disconnects, or no frames arrive.
+    """
+
+    def __init__(self, config: CameraInputConfig, *, capture_factory=None):
+        self.config = config
+        self._capture_factory = capture_factory
+        self._cap = None
+        self._image_paths: list[Path] = []
+        self._npz_frames: np.ndarray | None = None
+        self._cursor = 0
+        self._opened = False
+        self.frames_read = 0
+        self.hardware_commands = 0
+        self.serial_ports_opened = 0
+
+    def open(self) -> None:
+        cfg = self.config
+        if cfg.source_type == "image":
+            p = Path(cfg.input_path)  # type: ignore[arg-type]
+            if not p.exists():
+                raise SafetyFault(f"Image input path does not exist: {p}")
+            if p.is_dir():
+                exts = {".png", ".jpg", ".jpeg", ".bmp"}
+                files = sorted(
+                    f for f in p.iterdir() if f.is_file() and f.suffix.lower() in exts
+                )
+                if not files:
+                    raise SafetyFault(f"No frames arrived: directory {p} contains no image files")
+                self._image_paths = files
+            elif p.is_file():
+                if not os.access(p, os.R_OK):
+                    raise SafetyFault(f"Camera/image permission denied: cannot read {p}")
+                self._image_paths = [p]
+            else:
+                raise SafetyFault(f"Invalid image input path: {p}")
+            self._cursor = 0
+            self._opened = True
+            return
+
+        if cfg.source_type == "video":
+            p = Path(cfg.input_path)  # type: ignore[arg-type]
+            if not p.exists():
+                raise SafetyFault(f"Video input file does not exist: {p}")
+            if not os.access(p, os.R_OK):
+                raise SafetyFault(f"Video permission denied: cannot read {p}")
+            if p.suffix.lower() == ".npz":
+                data = np.load(p)
+                if "frames" not in data or len(data["frames"]) == 0:
+                    raise SafetyFault(f"No frames arrived from video archive {p}")
+                self._npz_frames = np.asarray(data["frames"])
+                self._cursor = 0
+                self._opened = True
+                return
+            if self._capture_factory is not None:
+                self._cap = self._capture_factory(str(p))
+            elif cv2 is not None:
+                self._cap = cv2.VideoCapture(str(p))
+            else:
+                raise SafetyFault(
+                    f"OpenCV (cv2) is required to decode video file {p}"
+                )
+            if self._cap is None or not self._cap.isOpened():
+                raise SafetyFault(f"Unable to open video file {p}")
+            self._opened = True
+            return
+
+        # Webcam or Windows webcam
+        if os.name == "posix" and cfg.source_type == "webcam" and self._capture_factory is None:
+            dev_node = Path(f"/dev/video{cfg.camera_index}")
+            if dev_node.exists() and not os.access(dev_node, os.R_OK | os.W_OK):
+                raise SafetyFault(
+                    f"Camera permissions denied on {dev_node}: add user to the 'video' group"
+                )
+            if not dev_node.exists():
+                raise SafetyFault(
+                    f"Camera unavailable in WSL/Linux ({dev_node} not found). "
+                    "Attach the USB webcam via 'usbipd attach --wsl' or run verify-camera with Windows Python (C:\\Python314\\python.exe)."
+                )
+
+        if self._capture_factory is not None:
+            self._cap = self._capture_factory(cfg.camera_index)
+        else:
+            if cv2 is None:
+                raise SafetyFault("Camera unavailable: OpenCV (cv2) is not installed")
+            if cfg.source_type == "windows_webcam" and hasattr(cv2, "CAP_DSHOW"):
+                self._cap = cv2.VideoCapture(int(cfg.camera_index), cv2.CAP_DSHOW)
+            elif cfg.backend == "dshow" and hasattr(cv2, "CAP_DSHOW"):
+                self._cap = cv2.VideoCapture(int(cfg.camera_index), cv2.CAP_DSHOW)
+            elif cfg.backend == "msmf" and hasattr(cv2, "CAP_MSMF"):
+                self._cap = cv2.VideoCapture(int(cfg.camera_index), cv2.CAP_MSMF)
+            elif cfg.backend == "v4l2" and hasattr(cv2, "CAP_V4L2"):
+                self._cap = cv2.VideoCapture(int(cfg.camera_index), cv2.CAP_V4L2)
+            else:
+                self._cap = cv2.VideoCapture(int(cfg.camera_index))
+
+        if self._cap is None or not self._cap.isOpened():
+            raise SafetyFault(
+                f"Camera unavailable at index {cfg.camera_index} (source_type={cfg.source_type!r}). "
+                "Verify USB connection, Windows camera privacy settings, and that no other app holds the camera."
+            )
+        if cv2 is not None and hasattr(self._cap, "set"):
+            self._cap.set(getattr(cv2, "CAP_PROP_FRAME_WIDTH", 3), float(cfg.width))
+            self._cap.set(getattr(cv2, "CAP_PROP_FRAME_HEIGHT", 4), float(cfg.height))
+            self._cap.set(getattr(cv2, "CAP_PROP_FPS", 5), float(cfg.fps))
+        self._opened = True
+
+    def read_frame(self) -> FramePacket | None:
+        if not self._opened:
+            raise SafetyFault("CameraSource.read_frame() called before open()")
+        cfg = self.config
+        stamp = time.monotonic()
+
+        if cfg.source_type == "image":
+            if self._cursor >= len(self._image_paths):
+                if self.frames_read == 0:
+                    raise SafetyFault("No frames arrived from image source")
+                return None
+            img_path = self._image_paths[self._cursor]
+            self._cursor += 1
+            if img_path.suffix.lower() == ".png":
+                img = load_png_grayscale(img_path)
+            elif cv2 is not None:
+                loaded = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+                if loaded is None:
+                    raise SafetyFault(f"Failed to decode image file: {img_path}")
+                img = np.asarray(loaded)
+            else:
+                raise SafetyFault(f"Unsupported non-PNG image without cv2: {img_path}")
+            h, w = img.shape[:2]
+            pkt = FramePacket(
+                frame_index=self.frames_read,
+                timestamp_s=stamp,
+                image=img,
+                source_description=f"image:{img_path.name}",
+                resolution_wh=(int(w), int(h)),
+            )
+            self._maybe_record(pkt)
+            self.frames_read += 1
+            return pkt
+
+        if self._npz_frames is not None:
+            if self._cursor >= len(self._npz_frames):
+                if self.frames_read == 0:
+                    raise SafetyFault("No frames arrived from video source")
+                return None
+            img = np.asarray(self._npz_frames[self._cursor])
+            self._cursor += 1
+            h, w = img.shape[:2]
+            pkt = FramePacket(
+                frame_index=self.frames_read,
+                timestamp_s=stamp,
+                image=img,
+                source_description=f"video:{Path(cfg.input_path).name}",  # type: ignore[arg-type]
+                resolution_wh=(int(w), int(h)),
+            )
+            self._maybe_record(pkt)
+            self.frames_read += 1
+            return pkt
+
+        ok, frame = self._cap.read()
+        if not ok or frame is None:
+            if cfg.source_type == "video" and self.frames_read > 0:
+                return None
+            if self.frames_read == 0:
+                raise SafetyFault(
+                    f"No frames arrived from {cfg.source_type} (index={cfg.camera_index})"
+                )
+            raise SafetyFault(
+                f"Camera disconnected or stopped delivering frames after {self.frames_read} frame(s)"
+            )
+        img = np.asarray(frame)
+        if img.ndim not in (2, 3) or img.shape[0] < 16 or img.shape[1] < 16:
+            raise SafetyFault(f"Invalid frame dimensions received: {img.shape}")
+        h, w = img.shape[:2]
+        pkt = FramePacket(
+            frame_index=self.frames_read,
+            timestamp_s=stamp,
+            image=img,
+            source_description=f"{cfg.source_type}:{cfg.camera_index if cfg.input_path is None else Path(cfg.input_path).name}",
+            resolution_wh=(int(w), int(h)),
+        )
+        self._maybe_record(pkt)
+        self.frames_read += 1
+        return pkt
+
+    def _maybe_record(self, packet: FramePacket) -> None:
+        if self.config.record_frames and self.config.output_dir is not None:
+            frames_dir = Path(self.config.output_dir) / "recorded_frames"
+            save_png_image(
+                frames_dir / f"frame_{packet.frame_index:05d}.png", packet.image
+            )
+
+    def close(self) -> None:
+        self._opened = False
+        if self._cap is not None and hasattr(self._cap, "release"):
+            self._cap.release()
+        self._cap = None
+
+    def __enter__(self) -> "CameraSource":
+        self.open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+@dataclass(frozen=True)
+class FrameDetectionReport:
+    """Structured per-frame AprilTag tag36h11 detection report.
+
+    Reports only detector-verified geometric metrics (corners, center, orientation_deg,
+    perimeter_px, intensity/contrast). Never fabricates confidence or 3D pose accuracy.
+    """
+
+    frame_index: int
+    timestamp_s: float
+    source_description: str
+    resolution_wh: tuple[int, int]
+    marker_family: str
+    detected_count: int
+    markers: tuple[DetectedMarker, ...]
+    status: str
+    mean_intensity: float
+    contrast_std: float
+    calibration_status: str = "NOT_CALIBRATED"
+    board_localization_status: str = "NOT_LOCALIZED"
+    robot_calibration_status: str = "NOT_CALIBRATED"
+    hardware_commands: int = 0
+
+    def to_dict(self) -> dict:
+        return {
+            "frame_index": self.frame_index,
+            "timestamp_s": round(float(self.timestamp_s), 6),
+            "source_description": self.source_description,
+            "resolution_wh": list(self.resolution_wh),
+            "marker_family": self.marker_family,
+            "detected_count": self.detected_count,
+            "tag_ids": [m.marker_id for m in self.markers],
+            "markers": [
+                {
+                    "marker_id": m.marker_id,
+                    "family": m.family,
+                    "center_uv": [round(m.center_uv[0], 3), round(m.center_uv[1], 3)],
+                    "corners_uv": [
+                        [round(c[0], 3), round(c[1], 3)] for c in m.corners_uv
+                    ],
+                    "orientation_deg": round(m.orientation_deg, 2),
+                    "perimeter_px": round(m.perimeter_px, 2),
+                }
+                for m in self.markers
+            ],
+            "status": self.status,
+            "mean_intensity": round(self.mean_intensity, 2),
+            "contrast_std": round(self.contrast_std, 2),
+            "calibration_status": self.calibration_status,
+            "board_localization_status": self.board_localization_status,
+            "robot_calibration_status": self.robot_calibration_status,
+            "hardware_commands": self.hardware_commands,
+        }
+
+
+def analyze_apriltag_frame(
+    image: np.ndarray,
+    *,
+    timestamp_s: float | None = None,
+    frame_index: int = 0,
+    source_description: str = "frame",
+    marker_family: str = "tag36h11",
+    calibration_status: str = "NOT_CALIBRATED",
+    board_localization_status: str = "NOT_LOCALIZED",
+    robot_calibration_status: str = "NOT_CALIBRATED",
+) -> FrameDetectionReport:
+    """Detect AprilTag tag36h11 markers in a frame and return a structured diagnostic report."""
+    if marker_family != "tag36h11":
+        raise SafetyFault(
+            f"Unsupported marker family {marker_family!r}: live Dobot vision requires 'tag36h11' (DICT_APRILTAG_36h11)"
+        )
+    if image is None:
+        raise SafetyFault("Invalid camera frame: image is None")
+    arr = np.asarray(image, dtype=float)
+    if arr.ndim == 3:
+        gray = arr[:, :, :3].mean(axis=2)
+    elif arr.ndim == 2:
+        gray = arr
+    else:
+        raise SafetyFault(f"Invalid camera frame dimensions: {arr.shape}")
+    if gray.shape[0] < 16 or gray.shape[1] < 16 or not np.isfinite(gray).all():
+        raise SafetyFault("Invalid or non-finite camera frame array")
+
+    stamp = time.monotonic() if timestamp_s is None else float(timestamp_s)
+    h, w = gray.shape
+    mean_val = float(gray.mean())
+    std_val = float(gray.std())
+
+    markers = detect_apriltag_36h11_markers(gray)
+    if len(markers) > 0:
+        status = "TAGS_DETECTED"
+    elif std_val < 12.0 or mean_val < 20.0 or mean_val > 248.0:
+        status = "LOW_LIGHT_OR_CONTRAST"
+    else:
+        status = "NO_TAGS_DETECTED"
+
+    return FrameDetectionReport(
+        frame_index=int(frame_index),
+        timestamp_s=stamp,
+        source_description=source_description,
+        resolution_wh=(int(w), int(h)),
+        marker_family="tag36h11",
+        detected_count=len(markers),
+        markers=markers,
+        status=status,
+        mean_intensity=mean_val,
+        contrast_std=std_val,
+        calibration_status=calibration_status,
+        board_localization_status=board_localization_status,
+        robot_calibration_status=robot_calibration_status,
+        hardware_commands=0,
+    )
+
+
+def _draw_line_numpy(
+    canvas: np.ndarray,
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    color: tuple[int, int, int],
+    thickness: int = 2,
+) -> None:
+    h, w, _ = canvas.shape
+    x0, y0 = float(p0[0]), float(p0[1])
+    x1, y1 = float(p1[0]), float(p1[1])
+    steps = max(2, int(math.hypot(x1 - x0, y1 - y0)) + 1)
+    xs = np.clip(np.round(np.linspace(x0, x1, steps)).astype(int), 0, w - 1)
+    ys = np.clip(np.round(np.linspace(y0, y1, steps)).astype(int), 0, h - 1)
+    half = max(0, thickness // 2)
+    for dy in range(-half, half + 1):
+        for dx in range(-half, half + 1):
+            ry = np.clip(ys + dy, 0, h - 1)
+            rx = np.clip(xs + dx, 0, w - 1)
+            canvas[ry, rx] = color
+
+
+def draw_apriltag_overlay(
+    image: np.ndarray, report: FrameDetectionReport
+) -> np.ndarray:
+    """Draw visible marker outlines, corner indices, centers, IDs, and status banner on a frame."""
+    arr = np.clip(np.round(np.asarray(image, dtype=float)), 0, 255).astype(np.uint8)
+    if arr.ndim == 2:
+        canvas = np.stack([arr, arr, arr], axis=2)
+    elif arr.ndim == 3 and arr.shape[2] >= 3:
+        canvas = arr[:, :, :3].copy()
+    else:
+        raise ValueError(f"Unsupported image shape for overlay: {arr.shape}")
+
+    for m in report.markers:
+        pts = m.corners_uv
+        for i in range(4):
+            p0 = pts[i]
+            p1 = pts[(i + 1) % 4]
+            # Top edge (c0->c1) highlighted in cyan/yellow to show orientation; other edges green
+            edge_color = (0, 255, 255) if i == 0 else (0, 220, 0)
+            if cv2 is not None:
+                cv2.line(
+                    canvas,
+                    (int(round(p0[0])), int(round(p0[1]))),
+                    (int(round(p1[0])), int(round(p1[1]))),
+                    edge_color,
+                    2,
+                )
+            else:
+                _draw_line_numpy(canvas, p0, p1, edge_color, thickness=2)
+
+        cx, cy = int(round(m.center_uv[0])), int(round(m.center_uv[1]))
+        _draw_line_numpy(
+            canvas, (cx - 6, cy), (cx + 6, cy), (0, 0, 255), thickness=2
+        )
+        _draw_line_numpy(
+            canvas, (cx, cy - 6), (cx, cy + 6), (0, 0, 255), thickness=2
+        )
+        if cv2 is not None:
+            label = f"ID:{m.marker_id} ({m.orientation_deg:.0f}deg)"
+            lx = max(4, min(canvas.shape[1] - 140, int(round(pts[0][0]))))
+            ly = max(18, int(round(pts[0][1])) - 8)
+            cv2.putText(
+                canvas,
+                label,
+                (lx, ly),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (0, 200, 0),
+                2,
+            )
+
+    if cv2 is not None:
+        w, h = report.resolution_wh
+        banner = (
+            f"tag36h11 | tags={report.detected_count} | {w}x{h} | "
+            f"status={report.status} | cal={report.calibration_status}"
+        )
+        cv2.putText(
+            canvas,
+            banner,
+            (10, 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (255, 200, 0),
+            1,
+        )
+    return canvas
