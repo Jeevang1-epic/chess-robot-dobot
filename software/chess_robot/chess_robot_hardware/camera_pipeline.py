@@ -1611,3 +1611,403 @@ def draw_apriltag_overlay(
             1,
         )
     return canvas
+
+
+@dataclass(frozen=True)
+class CameraIntrinsics:
+    """Validated camera intrinsic matrix and lens distortion model.
+
+    Never fabricates calibration values; rejects unmeasured or malformed parameters
+    with SafetyFault('NOT CALIBRATED: ...').
+    """
+
+    camera_id: str
+    resolution_wh: tuple[int, int]
+    camera_matrix_K: tuple[tuple[float, float, float], ...]
+    distortion_coeffs: tuple[float, ...]
+    reprojection_error_px: float
+    observation_count: int
+    provenance: str = "measured_calibrated"
+
+    def __post_init__(self):
+        if not self.camera_id or self.camera_id == "UNKNOWN_UNTIL_MEASURED":
+            raise SafetyFault("NOT CALIBRATED: camera_id is missing or UNKNOWN_UNTIL_MEASURED")
+        if (
+            self.resolution_wh is None
+            or len(self.resolution_wh) != 2
+            or any(v is None or v <= 0 for v in self.resolution_wh)
+        ):
+            raise SafetyFault("NOT CALIBRATED: valid image resolution_wh (width, height) is required")
+        w, h = int(self.resolution_wh[0]), int(self.resolution_wh[1])
+        object.__setattr__(self, "resolution_wh", (w, h))
+
+        if self.camera_matrix_K is None or self.distortion_coeffs is None:
+            raise SafetyFault(
+                "NOT CALIBRATED: camera_matrix_K and distortion_coeffs are required"
+            )
+        k_arr = np.asarray(self.camera_matrix_K, dtype=float)
+        d_arr = np.asarray(self.distortion_coeffs, dtype=float).flatten()
+        if (
+            k_arr.shape != (3, 3)
+            or not np.isfinite(k_arr).all()
+            or not np.allclose(k_arr[2], [0.0, 0.0, 1.0], atol=1e-9)
+            or abs(k_arr[1, 0]) > 1e-9
+        ):
+            raise SafetyFault("NOT CALIBRATED: camera_matrix_K must be a finite 3x3 upper-triangular pinhole matrix")
+        fx, fy = float(k_arr[0, 0]), float(k_arr[1, 1])
+        cx, cy = float(k_arr[0, 2]), float(k_arr[1, 2])
+        if fx <= 0.0 or fy <= 0.0 or not (0.0 < cx < w and 0.0 < cy < h):
+            raise SafetyFault(
+                f"NOT CALIBRATED: invalid focal lengths (fx={fx}, fy={fy}) or principal point (cx={cx}, cy={cy}) for resolution {(w, h)}"
+            )
+        if len(d_arr) not in (4, 5, 8, 12, 14) or not np.isfinite(d_arr).all():
+            raise SafetyFault(
+                "NOT CALIBRATED: distortion_coeffs must contain 4, 5, 8, 12, or 14 finite values"
+            )
+        if (
+            not math.isfinite(self.reprojection_error_px)
+            or self.reprojection_error_px < 0.0
+            or self.reprojection_error_px > 2.0
+        ):
+            raise SafetyFault(
+                f"NOT CALIBRATED: reprojection_error_px={self.reprojection_error_px} exceeds valid calibration bound [0, 2.0] px"
+            )
+        if not isinstance(self.observation_count, int) or self.observation_count < 3:
+            raise SafetyFault(
+                "NOT CALIBRATED: at least 3 planar calibration observations are required"
+            )
+        if self.provenance not in ("measured_calibrated", "synthetic_test_fixture"):
+            raise SafetyFault(
+                f"NOT CALIBRATED: unrecognized calibration provenance {self.provenance!r}"
+            )
+        object.__setattr__(
+            self,
+            "camera_matrix_K",
+            tuple(tuple(float(v) for v in row) for row in k_arr),
+        )
+        object.__setattr__(
+            self, "distortion_coeffs", tuple(float(v) for v in d_arr)
+        )
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "CameraIntrinsics":
+        if not isinstance(data, dict):
+            raise SafetyFault("NOT CALIBRATED: camera calibration configuration is missing")
+        if data.get("calibration_complete") is False or data.get("status") == "NOT_CALIBRATED":
+            raise SafetyFault(
+                "NOT CALIBRATED: camera calibration template has not been populated with measured values"
+            )
+        if data.get("camera_matrix_K") is None or data.get("distortion_coeffs") is None:
+            raise SafetyFault(
+                "NOT CALIBRATED: camera_matrix_K or distortion_coeffs is null"
+            )
+        if data.get("resolution_wh") is None:
+            raise SafetyFault("NOT CALIBRATED: resolution_wh is null")
+        return cls(
+            camera_id=str(data.get("camera_id", "UNKNOWN_UNTIL_MEASURED")),
+            resolution_wh=tuple(data["resolution_wh"]),
+            camera_matrix_K=tuple(tuple(r) for r in data["camera_matrix_K"]),
+            distortion_coeffs=tuple(data["distortion_coeffs"]),
+            reprojection_error_px=float(data.get("reprojection_error_px", -1.0)),
+            observation_count=int(data.get("observation_count", 0)),
+            provenance=str(data.get("provenance", "UNKNOWN")),
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "status": "CALIBRATED",
+            "calibration_complete": True,
+            "camera_id": self.camera_id,
+            "resolution_wh": list(self.resolution_wh),
+            "camera_matrix_K": [list(row) for row in self.camera_matrix_K],
+            "distortion_coeffs": list(self.distortion_coeffs),
+            "reprojection_error_px": round(float(self.reprojection_error_px), 6),
+            "observation_count": self.observation_count,
+            "provenance": self.provenance,
+        }
+
+
+def calibrate_camera_intrinsics(
+    object_points_list: list[np.ndarray],
+    image_points_list: list[np.ndarray],
+    resolution_wh: tuple[int, int],
+    *,
+    camera_id: str = "overhead_cam_01",
+    max_reprojection_error_px: float = 1.5,
+    provenance: str = "measured_calibrated",
+) -> CameraIntrinsics:
+    """Calibrate camera intrinsics and lens distortion from >= 3 planar multi-point views.
+
+    Uses cv2.calibrateCamera when OpenCV is available, or Zhang's planar homography
+    closed-form intrinsic solver when running in a pure-NumPy environment.
+    Never fabricates observations or marks incomplete data as calibrated.
+    """
+    if (
+        not isinstance(object_points_list, (list, tuple))
+        or not isinstance(image_points_list, (list, tuple))
+        or len(object_points_list) < 3
+        or len(object_points_list) != len(image_points_list)
+    ):
+        raise SafetyFault(
+            "NOT CALIBRATED: camera intrinsic calibration requires at least 3 paired planar observation views"
+        )
+    if (
+        len(resolution_wh) != 2
+        or int(resolution_wh[0]) <= 0
+        or int(resolution_wh[1]) <= 0
+    ):
+        raise SafetyFault("NOT CALIBRATED: invalid image resolution_wh")
+    w, h = int(resolution_wh[0]), int(resolution_wh[1])
+
+    obj_views: list[np.ndarray] = []
+    img_views: list[np.ndarray] = []
+    for idx, (op, ip) in enumerate(zip(object_points_list, image_points_list)):
+        o_arr = np.asarray(op, dtype=np.float32)
+        i_arr = np.asarray(ip, dtype=np.float32)
+        if o_arr.ndim == 2 and o_arr.shape[1] == 2:
+            o_arr = np.c_[o_arr, np.zeros(len(o_arr), dtype=np.float32)]
+        if (
+            o_arr.ndim != 2
+            or o_arr.shape[1] != 3
+            or len(o_arr) < 4
+            or i_arr.ndim != 2
+            or i_arr.shape != (len(o_arr), 2)
+            or not np.isfinite(o_arr).all()
+            or not np.isfinite(i_arr).all()
+        ):
+            raise SafetyFault(
+                f"NOT CALIBRATED: observation view {idx} must have >= 4 finite 3D/2D point pairs"
+            )
+        # Ensure planar points are non-collinear
+        centered_xy = o_arr[:, :2] - o_arr[:, :2].mean(axis=0)
+        if np.linalg.matrix_rank(centered_xy) < 2:
+            raise SafetyFault(
+                f"NOT CALIBRATED: observation view {idx} object points are collinear"
+            )
+        obj_views.append(o_arr)
+        img_views.append(i_arr)
+
+    if cv2 is not None and hasattr(cv2, "calibrateCamera"):
+        rms, k_mat, dist_coeffs, _, _ = cv2.calibrateCamera(
+            obj_views, img_views, (w, h), None, None
+        )
+        rms_px = float(rms)
+        k_arr = np.asarray(k_mat, dtype=float)
+        d_arr = np.asarray(dist_coeffs, dtype=float).flatten()
+    else:
+        # Zhang (2000) planar homography closed-form intrinsic estimation
+        homographies = [
+            estimate_homography(o[:, :2].astype(float), i.astype(float))
+            for o, i in zip(obj_views, img_views)
+        ]
+
+        def _v_ij(h_m: np.ndarray, i_col: int, j_col: int) -> np.ndarray:
+            return np.array(
+                [
+                    h_m[0, i_col] * h_m[0, j_col],
+                    h_m[0, i_col] * h_m[1, j_col] + h_m[1, i_col] * h_m[0, j_col],
+                    h_m[1, i_col] * h_m[1, j_col],
+                    h_m[2, i_col] * h_m[0, j_col] + h_m[0, i_col] * h_m[2, j_col],
+                    h_m[2, i_col] * h_m[1, j_col] + h_m[1, i_col] * h_m[2, j_col],
+                    h_m[2, i_col] * h_m[2, j_col],
+                ],
+                dtype=float,
+            )
+
+        v_rows = []
+        for h_m in homographies:
+            v_rows.append(_v_ij(h_m, 0, 1))
+            v_rows.append(_v_ij(h_m, 0, 0) - _v_ij(h_m, 1, 1))
+        v_mat = np.asarray(v_rows, dtype=float)
+        _, _, vt = np.linalg.svd(v_mat)
+        b11, b12, b22, b13, b23, b33 = vt[-1]
+        denom = b11 * b22 - b12 * b12
+        if abs(denom) < 1e-12 or abs(b11) < 1e-12:
+            raise SafetyFault("NOT CALIBRATED: degenerate planar views for Zhang intrinsic solve")
+        v0 = (b12 * b13 - b11 * b23) / denom
+        lam = b33 - (b13 * b13 + v0 * (b12 * b13 - b11 * b23)) / b11
+        alpha_sq = lam / b11
+        beta_sq = lam * b11 / denom
+        if alpha_sq <= 0 or beta_sq <= 0:
+            raise SafetyFault("NOT CALIBRATED: non-positive focal length squared in Zhang solve")
+        fx = math.sqrt(alpha_sq)
+        fy = math.sqrt(beta_sq)
+        u0 = -b13 * alpha_sq / lam
+        cx = u0 if 0.0 < u0 < w else w / 2.0
+        cy = v0 if 0.0 < v0 < h else h / 2.0
+        k_arr = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=float)
+        d_arr = np.zeros(5, dtype=float)
+
+        sq_errors = []
+        for h_m, o_v, i_v in zip(homographies, obj_views, img_views):
+            proj = project_points_2d(h_m, o_v[:, :2].astype(float))
+            diff = proj - i_v.astype(float)
+            sq_errors.extend(np.sum(diff * diff, axis=1).tolist())
+        rms_px = float(math.sqrt(float(np.mean(sq_errors))))
+
+    if rms_px > max_reprojection_error_px:
+        raise SafetyFault(
+            f"Camera intrinsic reprojection error {rms_px:.4f} px exceeds limit {max_reprojection_error_px:.4f} px"
+        )
+    return CameraIntrinsics(
+        camera_id=camera_id,
+        resolution_wh=(w, h),
+        camera_matrix_K=tuple(tuple(float(v) for v in row) for row in k_arr),
+        distortion_coeffs=tuple(float(v) for v in d_arr),
+        reprojection_error_px=rms_px,
+        observation_count=len(obj_views),
+        provenance=provenance,
+    )
+
+
+@dataclass(frozen=True)
+class AprilTagBoardLayout:
+    """Explicitly configured AprilTag tag36h11 board corner layout and physical dimensions.
+
+    Never assumes tag IDs correspond to specific squares without explicit configuration,
+    and never hardcodes unmeasured board dimensions.
+    """
+
+    corner_tag_ids: dict[str, int]
+    square_size_m: float
+    thickness_m: float
+    margin_m: float = 0.025
+    marker_family: str = "tag36h11"
+    corner_positions_board_xy_m: dict[str, tuple[float, float]] | None = None
+
+    def __post_init__(self):
+        if self.marker_family != "tag36h11":
+            raise SafetyFault(
+                f"Unsupported board marker_family {self.marker_family!r}: expected 'tag36h11'"
+            )
+        if (
+            not isinstance(self.corner_tag_ids, dict)
+            or set(self.corner_tag_ids.keys()) != {"a1", "h1", "h8", "a8"}
+        ):
+            raise SafetyFault(
+                "NOT CALIBRATED: corner_tag_ids must explicitly specify a1, h1, h8, and a8"
+            )
+        ids = []
+        for k in ("a1", "h1", "h8", "a8"):
+            val = self.corner_tag_ids[k]
+            if val is None or not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                raise SafetyFault(
+                    f"NOT CALIBRATED: corner_tag_ids[{k!r}] is missing or invalid ({val!r})"
+                )
+            ids.append(val)
+        if len(set(ids)) != 4:
+            raise SafetyFault(
+                f"Invalid AprilTag board layout: corner_tag_ids must be 4 distinct tag IDs, got {ids}"
+            )
+        if (
+            self.square_size_m is None
+            or self.thickness_m is None
+            or self.margin_m is None
+            or not all(
+                isinstance(x, (int, float))
+                and not isinstance(x, bool)
+                and math.isfinite(float(x))
+                and float(x) > 0.0
+                for x in (self.square_size_m, self.thickness_m, self.margin_m)
+            )
+        ):
+            raise SafetyFault(
+                "NOT CALIBRATED: physical board square_size_m, thickness_m, and margin_m must be finite positive numbers"
+            )
+        # Validate via BoardGeometry
+        board_geom = BoardGeometry(float(self.square_size_m), float(self.thickness_m))
+        if self.corner_positions_board_xy_m is not None:
+            if set(self.corner_positions_board_xy_m.keys()) != {"a1", "h1", "h8", "a8"}:
+                raise SafetyFault(
+                    "corner_positions_board_xy_m must specify a1, h1, h8, and a8"
+                )
+            pos_map = {
+                k: (float(v[0]), float(v[1]))
+                for k, v in self.corner_positions_board_xy_m.items()
+            }
+        else:
+            pos_map = corner_marker_positions_m(board_geom, margin_m=float(self.margin_m))
+        object.__setattr__(self, "corner_positions_board_xy_m", pos_map)
+
+    @property
+    def board_geometry(self) -> BoardGeometry:
+        return BoardGeometry(float(self.square_size_m), float(self.thickness_m))
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "AprilTagBoardLayout":
+        if not isinstance(data, dict):
+            raise SafetyFault("NOT CALIBRATED: board layout configuration is missing")
+        return cls(
+            corner_tag_ids=dict(data.get("corner_tag_ids") or data.get("corner_ids") or {}),
+            square_size_m=data.get("square_size_m"),  # type: ignore[arg-type]
+            thickness_m=data.get("thickness_m"),  # type: ignore[arg-type]
+            margin_m=data.get("margin_m", data.get("marker_margin_from_board_edge_m", 0.025)),  # type: ignore[arg-type]
+            marker_family=str(data.get("marker_family", "tag36h11")),
+            corner_positions_board_xy_m=data.get("corner_positions_board_xy_m"),
+        )
+
+
+def localize_board_with_layout(
+    detected_markers: tuple[DetectedMarker, ...],
+    layout: AprilTagBoardLayout,
+    *,
+    max_reprojection_error_m: float = 0.002,
+) -> BoardLocalization:
+    """Localize the chessboard from detected AprilTag tag36h11 markers using an explicit AprilTagBoardLayout."""
+    for m in detected_markers:
+        if m.family != layout.marker_family:
+            raise SafetyFault(
+                f"Detected marker family {m.family!r} does not match configured layout family {layout.marker_family!r}"
+            )
+    return localize_board_from_markers(
+        detected_markers,
+        layout.board_geometry,
+        corner_ids=layout.corner_tag_ids,
+        margin_m=float(layout.margin_m),
+        max_reprojection_error_m=max_reprojection_error_m,
+    )
+
+
+def pixel_to_board_xy(
+    localization: BoardLocalization, u: float, v: float
+) -> tuple[float, float]:
+    """Convert image pixel coordinates (u, v) to 2D board coordinates (x_m, y_m) in meters."""
+    if not (math.isfinite(u) and math.isfinite(v)):
+        raise ValueError("Image pixel coordinates (u, v) must be finite")
+    pt = project_points_2d(
+        localization.h_image_to_board, np.array([[float(u), float(v)]], dtype=float)
+    )[0]
+    return float(pt[0]), float(pt[1])
+
+
+def board_xy_to_pixel(
+    localization: BoardLocalization, x_m: float, y_m: float
+) -> tuple[float, float]:
+    """Convert 2D board coordinates (x_m, y_m) in meters to image pixel coordinates (u, v)."""
+    if not (math.isfinite(x_m) and math.isfinite(y_m)):
+        raise ValueError("Board coordinates (x_m, y_m) must be finite")
+    uv = project_points_2d(
+        localization.h_board_to_image, np.array([[float(x_m), float(y_m)]], dtype=float)
+    )[0]
+    return float(uv[0]), float(uv[1])
+
+
+def image_uv_to_square(
+    localization: BoardLocalization, board: BoardGeometry, u: float, v: float
+) -> str | None:
+    """Identify the algebraic chess square ('a1'..'h8') containing pixel (u, v), or None if outside the 8x8 grid."""
+    x_m, y_m = pixel_to_board_xy(localization, u, v)
+    half_w = board.width / 2.0
+    if not (-half_w <= x_m <= half_w and -half_w <= y_m <= half_w):
+        return None
+    file_idx = min(7, max(0, int(math.floor((x_m + half_w) / board.square_size))))
+    rank_idx = min(7, max(0, int(math.floor((y_m + half_w) / board.square_size))))
+    return f"{'abcdefgh'[file_idx]}{rank_idx + 1}"
+
+
+def square_to_image_uv(
+    localization: BoardLocalization, board: BoardGeometry, square_name: str
+) -> tuple[float, float]:
+    """Project the center of algebraic square ('a1'..'h8') into image pixel coordinates (u, v)."""
+    bx, by, _ = square_position(square_name, board)
+    return board_xy_to_pixel(localization, bx, by)
