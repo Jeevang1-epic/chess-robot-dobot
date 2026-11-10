@@ -17,6 +17,18 @@ from .commissioning import (
     discover_serial_ports,
     run_commissioning_preflight,
 )
+from .camera_pipeline import (
+    OverheadCameraObserver,
+    render_synthetic_overhead_board,
+)
+from .coordinator import AutonomousCoordinator
+from .dobot_adapter import (
+    DobotDriver,
+    DobotLimits,
+    DobotUSBTransport,
+    MockDobotSerial,
+)
+from chess_robot_core import BoardGeometry
 
 
 def load_fixture(path):
@@ -72,6 +84,13 @@ def main():
         help="Stop after passive telemetry even in dry_run mode",
     )
     preflight.add_argument("--output", type=Path, required=True)
+    dobot = commands.add_parser("dobot-dry-run")
+    dobot.add_argument("--config", type=Path, required=True)
+    dobot.add_argument("--fen", default=chess.STARTING_FEN)
+    dobot.add_argument("--moves", nargs="*", default=None)
+    dobot.add_argument("--stockfish", type=Path, default=None)
+    dobot.add_argument("--turns", type=int, default=1)
+    dobot.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "preflight":
         result = run_commissioning_preflight(
@@ -147,6 +166,99 @@ def main():
             "status": "MEASURED_UNQUALIFIED",
             "hardware_commands": 0,
         }
+    elif args.command == "dobot-dry-run":
+        cfg = json.loads(args.config.read_text(encoding="utf-8"))
+        if cfg.get("purpose") != "dobot_dry_run_autonomous_workflow":
+            raise ValueError(
+                "dobot-dry-run requires purpose 'dobot_dry_run_autonomous_workflow'"
+            )
+        board_cal = BoardCalibration(**cfg["board"])
+        planner = Planner(
+            board_cal,
+            {k: PieceSpec(**v) for k, v in cfg["pieces"].items()},
+            cfg["clearance_m"],
+            cfg["capture_slots"],
+        )
+        lim_cfg = dict(cfg["dobot_limits"])
+        for k in (
+            "j1_bounds_deg",
+            "j2_bounds_deg",
+            "j3_bounds_deg",
+            "j4_bounds_deg",
+            "coupling_j3_minus_j2_bounds_deg",
+            "radial_reach_mm",
+            "z_bounds_mm",
+        ):
+            lim_cfg[k] = tuple(lim_cfg[k])
+        dobot_limits = DobotLimits(**lim_cfg)
+        board = chess.Board(args.fen)
+        serial_sim = MockDobotSerial(
+            dobot_limits,
+            initial_xyz_mm=tuple(cfg["robot"]["initial_xyz_mm"]),
+            initial_r_deg=float(cfg["robot"]["initial_r_deg"]),
+        )
+        transport = DobotUSBTransport(
+            serial_sim, dobot_limits, allow_writes=True, clock=serial_sim.clock
+        )
+        driver = DobotDriver(
+            transport,
+            board,
+            planner,
+            end_effector_type=cfg["robot"]["end_effector_type"],
+            mode="dry_run",
+        )
+        board_geom = BoardGeometry(board_cal.square_size_m, board_cal.thickness_m)
+        cam_cfg = cfg["camera"]
+
+        def _frame_provider():
+            board_pieces = {
+                sq: p
+                for sq, p in driver.world.items()
+                if not sq.startswith("capture_")
+            }
+            img = render_synthetic_overhead_board(
+                board_pieces,
+                board_geom,
+                margin_m=float(cam_cfg["aruco_margin_m"]),
+                corner_ids=cam_cfg["corner_marker_ids"],
+            )
+            return driver.now(), img
+
+        observer = OverheadCameraObserver(
+            board_geom,
+            _frame_provider,
+            camera_id=cam_cfg["camera_id"],
+            minimum_confidence=float(cam_cfg["minimum_confidence"]),
+            max_reprojection_error_m=float(cam_cfg["max_reprojection_error_m"]),
+            margin_m=float(cam_cfg["aruco_margin_m"]),
+            corner_ids=cam_cfg["corner_marker_ids"],
+        )
+        log = EpisodeLog(args.output / "episode.jsonl")
+        try:
+            coordinator = AutonomousCoordinator(
+                board,
+                observer,
+                planner,
+                driver,
+                stockfish_path=args.stockfish,
+                log=log,
+            )
+            turn_results = []
+            if args.moves:
+                for uci in args.moves:
+                    turn_results.append(coordinator.run_turn(uci_override=uci))
+            else:
+                for _ in range(args.turns):
+                    turn_results.append(coordinator.run_turn())
+            result = {
+                "status": "DOBOT_DRY_RUN_ONLY",
+                "results": turn_results,
+                "binary_frames_sent": len(serial_sim.frames_received),
+                "dobot_commands": driver.commands,
+                "hardware_commands": 0,
+            }
+        finally:
+            log.close()
     else:
         planner, limits = load_fixture(args.config)
         board = chess.Board(args.fen)

@@ -59,7 +59,22 @@ Implementation contracts:
 | `execution` | Transactional mock session, final observed board agreement, latched recovery |
 | `lerobot_adapter` | Official 0.6.1 degree/percent transport, no automatic connection, writes disabled by default |
 | `commissioning` | Fail-closed OS serial discovery, environment checks, 9-stage commissioning gates and dry-run mock transport |
+| `dobot_adapter` | Dobot Magician V2 binary USB protocol, 4-DOF parallel-linkage FK/IK, alarms, workspace limits, gripper/suction |
+| `camera_pipeline` | Overhead 4-ArUco board localization, DLT homography, 64-square segmentation, piece recognition, camera-to-robot calibration |
+| `coordinator` | Closed-loop autonomous turn coordinator (`Observe -> Validate -> Decide -> Plan -> Execute -> Verify`) |
 | `observation` | Camera/board observation and recording metadata interfaces |
+
+For offline Dobot Magician + overhead ArUco camera + Stockfish autonomous dry-run (0 hardware commands):
+
+```bash
+export STOCKFISH_EXECUTABLE=/usr/games/stockfish  # or local Stockfish binary
+env -u PYTHONPATH chess-hardware dobot-dry-run \
+  --config software/chess_robot/config/dobot_dry_run.json \
+  --stockfish "$STOCKFISH_EXECUTABLE" --turns 2 \
+  --output .runtime/dobot-autonomous-dry-run-01
+```
+
+See [Dobot Magician architecture and commissioning requirements](../../docs/dobot-integration-01/README.md).
 
 For offline SO-101 preflight and passive port discovery (no serial port opened, no motor commands):
 
