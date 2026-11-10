@@ -10,7 +10,6 @@ import struct
 import time
 import numpy as np
 
-from .commissioning import SerialPortInfo, discover_serial_ports
 from .geometry import vector
 from .safety import Feedback, SafetyFault
 
@@ -142,9 +141,10 @@ def decode_packet(frame: bytes) -> tuple[int, int, bytes]:
 
 def discover_dobot_ports(
     *, dev_root="/dev", sys_tty_root="/sys/class/tty"
-) -> tuple[SerialPortInfo, ...]:
+):
     """Passively filter discovered OS serial ports for Dobot USB bridge identifiers."""
     from pathlib import Path
+    from .commissioning import discover_serial_ports
 
     all_ports = discover_serial_ports(dev_root=dev_root, sys_tty_root=sys_tty_root)
     matched = []
@@ -926,12 +926,52 @@ class DobotDriver:
         self.transport.stop()
 
 
+COORDINATE_FRAMES = ("camera", "board", "left_robot_base", "right_robot_base")
+
+
+def resolve_dual_dobot_ports_from_records(
+    port_records: list[dict] | tuple[dict, ...],
+    *,
+    left_serial: str = "598C001199",
+    right_serial: str = "58E9040942",
+) -> dict[str, str]:
+    """Resolve current OS port names for Left and Right Dobot arms by persistent USB serial number.
+
+    Prevents Left/Right arm swap if Windows or Linux reassigns COM/ttyUSB numbers after USB reconnection.
+    """
+    by_serial: dict[str, str] = {}
+    for rec in port_records:
+        ser = (
+            rec.get("serial_number")
+            or rec.get("usb_metadata", {}).get("serial")
+            or ""
+        ).strip()
+        dev = rec.get("device") or rec.get("path") or ""
+        if ser and dev:
+            by_serial[ser] = str(dev)
+    missing = []
+    if left_serial not in by_serial:
+        missing.append(f"left (serial={left_serial})")
+    if right_serial not in by_serial:
+        missing.append(f"right (serial={right_serial})")
+    if missing:
+        raise SafetyFault(
+            f"Unable to resolve dual Dobot ports by USB serial number; missing: {', '.join(missing)}"
+        )
+    if by_serial[left_serial] == by_serial[right_serial]:
+        raise SafetyFault("Left and Right Dobot serial numbers resolved to the same port")
+    return {
+        "left": by_serial[left_serial],
+        "right": by_serial[right_serial],
+    }
+
+
 @dataclass(frozen=True)
 class DualDobotWorkspaceConfig:
     """Explicit separation of Left (COM5) and Right (COM6) Dobot coordinate frames.
 
     Unmeasured transforms (`base_left_T_board`, `base_right_T_board`) remain None
-    until tomorrow's supervised board-touch and camera-to-robot calibration.
+    until supervised physical board-touch and camera-to-robot calibration.
     """
 
     left_port: str = "COM5"
@@ -947,6 +987,13 @@ class DualDobotWorkspaceConfig:
         if self.left_serial_number == self.right_serial_number:
             raise ValueError("Left and Right Dobot arms must have distinct USB serial numbers")
 
+    def is_arm_calibrated(self, arm_side: str) -> bool:
+        if arm_side == "left":
+            return self.base_left_T_board is not None
+        if arm_side == "right":
+            return self.base_right_T_board is not None
+        raise ValueError(f"Unknown Dobot arm side: {arm_side!r} (expected 'left' or 'right')")
+
     def require_arm_transform(self, arm_side: str) -> np.ndarray:
         if arm_side == "left":
             mat = self.base_left_T_board
@@ -956,10 +1003,122 @@ class DualDobotWorkspaceConfig:
             raise ValueError(f"Unknown Dobot arm side: {arm_side!r} (expected 'left' or 'right')")
         if mat is None:
             raise SafetyFault(
-                f"Dobot '{arm_side}' arm board transform (base_{arm_side}_T_board) is UNKNOWN / unmeasured"
+                f"NOT CALIBRATED: Dobot '{arm_side}' arm board transform (base_{arm_side}_T_board) is UNKNOWN / unmeasured"
             )
-        arr = np.asarray(mat, dtype=float)
-        if arr.shape != (4, 4) or not np.isfinite(arr).all():
-            raise SafetyFault(f"Invalid 4x4 transform for Dobot '{arm_side}' arm")
-        return arr
+        from .geometry import transform
+
+        try:
+            return transform(mat)
+        except Exception as exc:
+            raise SafetyFault(
+                f"Invalid rigid 4x4 transform for Dobot '{arm_side}' arm: {exc}"
+            ) from exc
+
+
+class DualDobotPerceptionMapper:
+    """Perception-only coordinate transformer across camera, board, left_robot_base, and right_robot_base.
+
+    Strictly prohibits physical robot motion or hardware register writes.
+    Fails closed with 'NOT CALIBRATED' whenever unmeasured calibration transforms are requested.
+    """
+
+    def __init__(
+        self,
+        workspace_config: DualDobotWorkspaceConfig | None = None,
+        *,
+        left_limits: DobotLimits | None = None,
+        right_limits: DobotLimits | None = None,
+    ):
+        self.workspace = workspace_config or DualDobotWorkspaceConfig()
+        self.left_limits = left_limits or DobotLimits()
+        self.right_limits = right_limits or DobotLimits()
+        self.allow_writes = False
+        self.hardware_commands = 0
+
+    def camera_to_board_xyz_m(
+        self, localization, u: float, v: float, *, z_board_m: float = 0.0
+    ) -> np.ndarray:
+        """Transform image pixel (u, v) into 3D board coordinates (x_m, y_m, z_board_m) in 'board' frame."""
+        if localization is None:
+            raise SafetyFault(
+                "NOT CALIBRATED: board localization is missing; cannot convert camera pixel to board coordinates"
+            )
+        if not (math.isfinite(u) and math.isfinite(v) and math.isfinite(z_board_m)):
+            raise SafetyFault("Non-finite camera pixel or board Z coordinate")
+        from .camera_pipeline import pixel_to_board_xy
+
+        x_m, y_m = pixel_to_board_xy(localization, float(u), float(v))
+        return np.array([x_m, y_m, float(z_board_m)], dtype=float)
+
+    def board_to_robot_mm(
+        self,
+        arm_side: str,
+        board_xyz_m,
+        *,
+        validate_workspace: bool = True,
+    ) -> np.ndarray:
+        """Transform 3D board point (meters) into 'left_robot_base' or 'right_robot_base' coordinates (mm).
+
+        Raises SafetyFault('NOT CALIBRATED: ...') if the arm's robot-to-board transform is unmeasured.
+        """
+        t_base_board = self.workspace.require_arm_transform(arm_side)
+        pt_board_m = vector(board_xyz_m, 3)
+        pt_base_m = t_base_board[:3, :3] @ pt_board_m + t_base_board[:3, 3]
+        pt_base_mm = pt_base_m * 1000.0
+        if validate_workspace:
+            limits = self.left_limits if arm_side == "left" else self.right_limits
+            limits.validate_cartesian_mm(
+                float(pt_base_mm[0]),
+                float(pt_base_mm[1]),
+                float(pt_base_mm[2]),
+                0.0,
+            )
+        return pt_base_mm
+
+    def board_to_left_robot_mm(
+        self, board_xyz_m, *, validate_workspace: bool = True
+    ) -> np.ndarray:
+        return self.board_to_robot_mm(
+            "left", board_xyz_m, validate_workspace=validate_workspace
+        )
+
+    def board_to_right_robot_mm(
+        self, board_xyz_m, *, validate_workspace: bool = True
+    ) -> np.ndarray:
+        return self.board_to_robot_mm(
+            "right", board_xyz_m, validate_workspace=validate_workspace
+        )
+
+    def milestone_readiness_report(
+        self,
+        *,
+        apriltag_detection_verified: bool = False,
+        camera_intrinsics=None,
+        board_localization=None,
+    ) -> dict:
+        """Report the distinct readiness states for Milestones A through E."""
+        cam_cal = camera_intrinsics is not None
+        board_loc = board_localization is not None
+        left_cal = self.workspace.is_arm_calibrated("left")
+        right_cal = self.workspace.is_arm_calibrated("right")
+        return {
+            "coordinate_frames": list(COORDINATE_FRAMES),
+            "milestones": {
+                "A_apriltag_detection_working": bool(apriltag_detection_verified),
+                "B_camera_calibration_completed": cam_cal,
+                "C_board_localization_completed": board_loc,
+                "D_robot_to_board_calibration_completed": bool(left_cal and right_cal),
+                "E_physical_chess_movement_validated": False,
+            },
+            "left_arm_status": "CALIBRATED" if left_cal else "NOT_CALIBRATED",
+            "right_arm_status": "CALIBRATED" if right_cal else "NOT_CALIBRATED",
+            "overall_calibration_status": (
+                "CALIBRATED"
+                if (cam_cal and board_loc and left_cal and right_cal)
+                else "NOT_CALIBRATED"
+            ),
+            "allow_writes": False,
+            "hardware_commands": 0,
+        }
+
 
