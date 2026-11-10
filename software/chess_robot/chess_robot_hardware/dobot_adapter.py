@@ -38,8 +38,34 @@ PTP_JUMP_XYZ = 0
 PTP_MOVJ_XYZ = 1
 PTP_MOVL_XYZ = 2
 
-# Known USB-UART bridge VID:PID pairs used by Dobot Magician (CP210x and CH340)
-DOBOT_USB_VID_PIDS = frozenset({("10c4", "ea60"), ("1a86", "7523")})
+# Known USB-UART bridge VID:PID pairs used by Dobot Magician (CP210x, CH340, and WCH CH9102)
+DOBOT_USB_VID_PIDS = frozenset(
+    {
+        ("10c4", "ea60"),  # Silicon Labs CP210x
+        ("1a86", "7523"),  # WCH CH340
+        ("1a86", "55d4"),  # WCH CH9102 (confirmed on physical Left COM5 and Right COM6 arms)
+    }
+)
+
+# Confirmed physical dual-Dobot Magician USB identities captured on 2026-11-10
+DOBOT_CONFIRMED_HARDWARE_ARMS = {
+    "left": {
+        "windows_port": "COM5",
+        "vid": "1a86",
+        "pid": "55d4",
+        "serial_number": "598C001199",
+        "usb_location": "1-2",
+        "description": "USB-Enhanced-SERIAL CH9102 (COM5)",
+    },
+    "right": {
+        "windows_port": "COM6",
+        "vid": "1a86",
+        "pid": "55d4",
+        "serial_number": "58E9040942",
+        "usb_location": "1-3",
+        "description": "USB-Enhanced-SERIAL CH9102 (COM6)",
+    },
+}
 
 # Nominal Dobot Magician link lengths in millimetres (parallel 4-bar linkage)
 DOBOT_REAR_ARM_MM = 135.0
@@ -130,6 +156,7 @@ def discover_dobot_ports(
             (vid, pid) in DOBOT_USB_VID_PIDS
             or "cp210" in link_names
             or "ch340" in link_names
+            or "ch9102" in link_names
             or "dobot" in link_names
             or "silicon_labs" in link_names
         ):
@@ -897,3 +924,42 @@ class DobotDriver:
     def stop(self) -> None:
         self.stopped = True
         self.transport.stop()
+
+
+@dataclass(frozen=True)
+class DualDobotWorkspaceConfig:
+    """Explicit separation of Left (COM5) and Right (COM6) Dobot coordinate frames.
+
+    Unmeasured transforms (`base_left_T_board`, `base_right_T_board`) remain None
+    until tomorrow's supervised board-touch and camera-to-robot calibration.
+    """
+
+    left_port: str = "COM5"
+    left_serial_number: str = "598C001199"
+    right_port: str = "COM6"
+    right_serial_number: str = "58E9040942"
+    base_left_T_board: np.ndarray | None = None
+    base_right_T_board: np.ndarray | None = None
+
+    def __post_init__(self):
+        if self.left_port == self.right_port:
+            raise ValueError("Left and Right Dobot arms must use distinct serial ports")
+        if self.left_serial_number == self.right_serial_number:
+            raise ValueError("Left and Right Dobot arms must have distinct USB serial numbers")
+
+    def require_arm_transform(self, arm_side: str) -> np.ndarray:
+        if arm_side == "left":
+            mat = self.base_left_T_board
+        elif arm_side == "right":
+            mat = self.base_right_T_board
+        else:
+            raise ValueError(f"Unknown Dobot arm side: {arm_side!r} (expected 'left' or 'right')")
+        if mat is None:
+            raise SafetyFault(
+                f"Dobot '{arm_side}' arm board transform (base_{arm_side}_T_board) is UNKNOWN / unmeasured"
+            )
+        arr = np.asarray(mat, dtype=float)
+        if arr.shape != (4, 4) or not np.isfinite(arr).all():
+            raise SafetyFault(f"Invalid 4x4 transform for Dobot '{arm_side}' arm")
+        return arr
+

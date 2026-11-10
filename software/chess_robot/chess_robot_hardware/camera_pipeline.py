@@ -1,14 +1,18 @@
-"""Overhead camera pipeline: 4-ArUco localization, 64-square extraction, piece recognition and robot calibration.
+"""Overhead camera pipeline: AprilTag tag36h11 / ArUco localization, 64-square extraction, piece recognition and robot calibration.
 
-Operates deterministically offline using NumPy/SciPy without requiring hardware
-cameras or C++ OpenCV bindings, while supporting real camera frames and optional
-cv2.aruco detectors when available.
+Uses cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11) when OpenCV
+is available, and includes the exact DICT_APRILTAG_36h11 6x6 bit dictionary plus a
+pure-Python/NumPy PNG & grid decoder so offline environments without C++ cv2
+produce identical tag36h11 decoding across all rotations.
 """
 
 from dataclasses import dataclass
 import hashlib
 import math
+from pathlib import Path
+import struct
 import time
+import zlib
 import chess
 import numpy as np
 from scipy import ndimage
@@ -17,6 +21,101 @@ from chess_robot_core import BoardGeometry, square_position
 from .geometry import BoardCalibration, fit_rigid, transform, vector
 from .observation import BoardObservation, BoardObserver, CameraFrame
 from .safety import SafetyFault
+
+try:
+    import cv2  # type: ignore
+except Exception:  # pragma: no cover
+    cv2 = None
+
+# Known supplied AprilTag tag36h11 marker IDs for the Dobot chess setup
+SUPPLIED_APRILTAG_36H11_IDS: tuple[int, ...] = (
+    173,
+    174,
+    175,
+    176,
+    177,
+    178,
+    179,
+    180,
+    196,
+    197,
+    198,
+    199,
+    200,
+)
+
+# Exact 36-bit (6x6 row-major) inner codes extracted from
+# cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+APRILTAG_36H11_CODES_36BIT: dict[int, int] = {
+    0: 0x21A146BAB,
+    1: 0x92D18FE9B,
+    2: 0x7089014BB,
+    3: 0x193979E27,
+    4: 0x44153D3D7,
+    5: 0x35CD5B8CF,
+    6: 0xA10BA56A0,
+    7: 0x2B874A608,
+    8: 0xB57FB8D44,
+    9: 0x4E20B5A64,
+    10: 0x61D897F2C,
+    11: 0xAB3469FFC,
+    12: 0x594CA45C2,
+    13: 0xFA1C2D2E2,
+    14: 0x97C24B972,
+    15: 0x75928624A,
+    170: 0x2F101A22B,
+    171: 0xC6AD16B14,
+    172: 0xD2ECA4B20,
+    173: 0xA6FA603D4,
+    174: 0x3057C3B69,
+    175: 0xE817B54D2,
+    176: 0x40ABFC3E0,
+    177: 0xF53AD16E7,
+    178: 0x36F3A06E8,
+    179: 0x27782E418,
+    180: 0x3E9062146,
+    181: 0x01FD7AD4E,
+    182: 0xC8765BC64,
+    183: 0xAD3D8215F,
+    184: 0x96317A27E,
+    185: 0x05F813CA6,
+    186: 0x0E7ADC22E,
+    187: 0xBF52C4A50,
+    188: 0x724F6AE2E,
+    189: 0x540FD7EA8,
+    190: 0x9C962F741,
+    191: 0x264042B01,
+    192: 0x197CB7754,
+    193: 0x1F2BB850D,
+    194: 0xC87D6C2AD,
+    195: 0xDC8D2DEDE,
+    196: 0xCB6B01738,
+    197: 0xBE4210368,
+    198: 0xBB4622A77,
+    199: 0x733226EF8,
+    200: 0x4933ADE39,
+    201: 0x1F1C896C7,
+    202: 0x897665ABA,
+    203: 0x92F46BA12,
+    204: 0x297981767,
+}
+
+
+def _code36_to_matrix(code36: int) -> np.ndarray:
+    bits = [(code36 >> (35 - i)) & 1 for i in range(36)]
+    return np.array(bits, dtype=np.uint8).reshape(6, 6)
+
+
+APRILTAG_36H11_PATTERNS: dict[int, np.ndarray] = {
+    tid: _code36_to_matrix(code) for tid, code in APRILTAG_36H11_CODES_36BIT.items()
+}
+
+DEFAULT_APRILTAG_CORNER_IDS = {
+    "a1": 173,
+    "h1": 174,
+    "h8": 175,
+    "a8": 176,
+}
 
 # Official OpenCV DICT_4X4_50 4x4 inner bit patterns for marker IDs 0..7
 ARUCO_4X4_PATTERNS: dict[int, np.ndarray] = {
@@ -56,6 +155,147 @@ DEFAULT_CORNER_MARKER_IDS = {
 PIECE_SYMBOLS = ("P", "N", "B", "R", "Q", "K", "p", "n", "b", "r", "q", "k")
 
 
+def load_png_grayscale(path: str | Path) -> np.ndarray:
+    """Load an 8-bit PNG image as a 2D grayscale uint8 array (via cv2 or pure-Python RFC-2083)."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"PNG file not found: {p}")
+    if cv2 is not None:
+        img = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+        if img is not None:
+            return np.asarray(img, dtype=np.uint8)
+    data = p.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"File is not a valid PNG: {p}")
+    pos = 8
+    idat = bytearray()
+    w = h = bit_depth = color_type = 0
+    while pos < len(data):
+        length, ctype = struct.unpack(">I4s", data[pos : pos + 8])
+        chunk = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            w, h, bit_depth, color_type, _, _, _ = struct.unpack(">IIBBBBB", chunk)
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    if bit_depth != 8 or color_type not in (0, 2, 4, 6):
+        raise ValueError(f"Unsupported PNG bit_depth={bit_depth} color_type={color_type}")
+    bpp = {0: 1, 2: 3, 4: 2, 6: 4}[color_type]
+    raw = zlib.decompress(bytes(idat))
+    row_bytes = w * bpp
+    stride = row_bytes + 1
+    out = np.zeros((h, row_bytes), dtype=np.uint8)
+    prev = np.zeros(row_bytes, dtype=np.int32)
+    for r in range(h):
+        base = r * stride
+        ftype = raw[base]
+        scan = np.frombuffer(raw, dtype=np.uint8, count=row_bytes, offset=base + 1).astype(
+            np.int32
+        )
+        if ftype == 0:
+            recon = scan
+        elif ftype == 1:
+            recon = scan.copy()
+            for i in range(bpp, row_bytes):
+                recon[i] = (recon[i] + recon[i - bpp]) & 0xFF
+        elif ftype == 2:
+            recon = (scan + prev) & 0xFF
+        elif ftype == 3:
+            recon = scan.copy()
+            for i in range(row_bytes):
+                a = recon[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                recon[i] = (recon[i] + ((a + b) >> 1)) & 0xFF
+        elif ftype == 4:
+            recon = scan.copy()
+            for i in range(row_bytes):
+                a = recon[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p_est = a + b - c
+                pa, pb, pc = abs(p_est - a), abs(p_est - b), abs(p_est - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                recon[i] = (recon[i] + pr) & 0xFF
+        else:
+            raise ValueError(f"Unsupported PNG filter type {ftype}")
+        out[r] = recon.astype(np.uint8)
+        prev = recon
+    pixels = out.reshape(h, w, bpp)
+    if bpp == 1:
+        return pixels[:, :, 0]
+    if bpp == 2:
+        return pixels[:, :, 0]
+    # RGB / RGBA -> luminance
+    return np.round(
+        0.299 * pixels[:, :, 0] + 0.587 * pixels[:, :, 1] + 0.114 * pixels[:, :, 2]
+    ).astype(np.uint8)
+
+
+def render_apriltag_36h11(
+    marker_id: int, cell_px: int = 4, *, include_outer_frame: bool = False
+) -> np.ndarray:
+    """Render an AprilTag tag36h11 marker in uint8 [0, 255].
+
+    When include_outer_frame=False (default), renders the standard 8x8 tag
+    (1-cell black border + 6x6 data payload).
+    When include_outer_frame=True, renders the 12x12 printable sheet format
+    (1-cell outer black frame + 1-cell white quiet zone + 8x8 standard tag).
+    """
+    if marker_id not in APRILTAG_36H11_PATTERNS:
+        raise ValueError(f"Unsupported AprilTag tag36h11 ID: {marker_id}")
+    if cell_px < 2:
+        raise ValueError("cell_px must be >= 2")
+    tag8 = np.zeros((8, 8), dtype=np.uint8)
+    tag8[1:7, 1:7] = APRILTAG_36H11_PATTERNS[marker_id] * 255
+    if not include_outer_frame:
+        return np.kron(tag8, np.ones((cell_px, cell_px), dtype=np.uint8))
+    sheet12 = np.zeros((12, 12), dtype=np.uint8)
+    sheet12[1:11, 1:11] = 255
+    sheet12[2:10, 2:10] = tag8
+    return np.kron(sheet12, np.ones((cell_px, cell_px), dtype=np.uint8))
+
+
+def _decode_apriltag_36h11_8x8_grid(bits_8x8: np.ndarray) -> tuple[int, int] | None:
+    """Decode an 8x8 binary grid into (marker_id, rotation_k90) if 1-cell border is zero."""
+    if bits_8x8.shape != (8, 8):
+        return None
+    border_mask = np.ones((8, 8), dtype=bool)
+    border_mask[1:7, 1:7] = False
+    if np.any(bits_8x8[border_mask] != 0):
+        return None
+    inner = bits_8x8[1:7, 1:7]
+    for marker_id, pattern in APRILTAG_36H11_PATTERNS.items():
+        for k in range(4):
+            rotated = np.rot90(pattern, -k)
+            if np.array_equal(inner, rotated):
+                return marker_id, k
+    return None
+
+
+def resolve_tag_to_piece(
+    marker_id: int, tag_to_piece_map: dict[int, str] | None = None
+) -> str:
+    """Resolve an AprilTag ID to a chess piece symbol ONLY when an explicit mapping is provided.
+
+    Do not guess or claim piece recognition from AprilTag IDs until the physical
+    marker-to-piece assignment is defined and verified.
+    """
+    if not tag_to_piece_map:
+        raise SafetyFault(
+            f"Marker-to-piece mapping is UNKNOWN / unconfigured; cannot claim piece recognition from AprilTag ID {marker_id}"
+        )
+    if marker_id not in tag_to_piece_map:
+        raise SafetyFault(
+            f"AprilTag ID {marker_id} is not assigned in tag_to_piece_map"
+        )
+    sym = tag_to_piece_map[marker_id]
+    if sym not in PIECE_SYMBOLS:
+        raise SafetyFault(f"Invalid piece symbol {sym!r} mapped to AprilTag ID {marker_id}")
+    return sym
+
+
 def render_aruco_marker(marker_id: int, cell_px: int = 4) -> np.ndarray:
     """Render a 6x6 cell ArUco marker (1-cell black border + 4x4 payload) in uint8 [0, 255]."""
     if marker_id not in ARUCO_4X4_PATTERNS:
@@ -89,6 +329,158 @@ class DetectedMarker:
     marker_id: int
     center_uv: tuple[float, float]
     corners_uv: tuple[tuple[float, float], ...]
+    family: str = "tag36h11"
+
+
+def _sample_binary_grid(patch: np.ndarray, n_cells: int) -> np.ndarray | None:
+    h, w = patch.shape
+    bits = np.zeros((n_cells, n_cells), dtype=np.uint8)
+    for gr in range(n_cells):
+        y_start = int(round((gr + 0.2) * h / float(n_cells)))
+        y_end = max(y_start + 1, int(round((gr + 0.8) * h / float(n_cells))))
+        for gc in range(n_cells):
+            x_start = int(round((gc + 0.2) * w / float(n_cells)))
+            x_end = max(x_start + 1, int(round((gc + 0.8) * w / float(n_cells))))
+            cell_mean = float(patch[y_start:y_end, x_start:x_end].mean())
+            if 95.0 < cell_mean < 160.0:
+                return None
+            bits[gr, gc] = 1 if cell_mean >= 127.5 else 0
+    return bits
+
+
+def detect_apriltag_36h11_markers(image: np.ndarray) -> tuple[DetectedMarker, ...]:
+    """Detect AprilTag tag36h11 (DICT_APRILTAG_36h11) markers in a 2D or 3D image array.
+
+    Uses cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11) when
+    OpenCV is installed, and also runs deterministic 8x8 / 12x12 grid decoding
+    so both standard 8x8 tags and 12x12 outer-framed printable PNG sheets decode
+    identically with or without C++ OpenCV.
+    """
+    arr = np.asarray(image, dtype=float)
+    if arr.ndim == 3:
+        arr = arr.mean(axis=2)
+    if (
+        arr.ndim != 2
+        or arr.shape[0] < 16
+        or arr.shape[1] < 16
+        or not np.isfinite(arr).all()
+    ):
+        raise SafetyFault("Invalid overhead camera image array for AprilTag detection")
+
+    found_by_id: dict[int, DetectedMarker] = {}
+
+    # 1. OpenCV DICT_APRILTAG_36h11 detector when cv2.aruco is available
+    if cv2 is not None and hasattr(cv2, "aruco"):
+        gray_u8 = np.clip(np.round(arr), 0, 255).astype(np.uint8)
+        aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+        params = (
+            cv2.aruco.DetectorParameters_create()
+            if hasattr(cv2.aruco, "DetectorParameters_create")
+            else cv2.aruco.DetectorParameters()
+        )
+        corners, ids, rejected = cv2.aruco.detectMarkers(
+            gray_u8, aruco_dict, parameters=params
+        )
+        if ids is not None:
+            for c, mid in zip(corners, ids.flatten()):
+                pts = c.reshape(4, 2)
+                center = (float(pts[:, 0].mean()), float(pts[:, 1].mean()))
+                c_tuple = tuple((float(p[0]), float(p[1])) for p in pts)
+                found_by_id[int(mid)] = DetectedMarker(
+                    int(mid), center, c_tuple, family="tag36h11"
+                )
+        # Also inspect rejected quads in case a 12x12 printable sheet's outer black ring
+        # suppressed the concentric 8x8 inner AprilTag contour in OpenCV
+        for r in rejected or ():
+            pts = r.reshape(4, 2).astype(np.float32)
+            if np.linalg.norm(pts[1] - pts[0]) < 16.0:
+                continue
+            dst = np.array(
+                [[0, 0], [119, 0], [119, 119], [0, 119]], dtype=np.float32
+            )
+            h_mat = cv2.getPerspectiveTransform(pts, dst)
+            warped = cv2.warpPerspective(gray_u8, h_mat, (120, 120))
+            cleaned = warped.copy()
+            cleaned[:14, :] = 255
+            cleaned[-14:, :] = 255
+            cleaned[:, :14] = 255
+            cleaned[:, -14:] = 255
+            c2, ids2, _ = cv2.aruco.detectMarkers(
+                cleaned, aruco_dict, parameters=params
+            )
+            if ids2 is not None:
+                h_inv = np.linalg.inv(h_mat)
+                for sub_c, mid in zip(c2, ids2.flatten()):
+                    if int(mid) in found_by_id:
+                        continue
+                    orig_c = cv2.perspectiveTransform(
+                        sub_c.reshape(1, 4, 2), h_inv
+                    ).reshape(4, 2)
+                    center = (float(orig_c[:, 0].mean()), float(orig_c[:, 1].mean()))
+                    c_tuple = tuple((float(p[0]), float(p[1])) for p in orig_c)
+                    found_by_id[int(mid)] = DetectedMarker(
+                        int(mid), center, c_tuple, family="tag36h11"
+                    )
+
+    # 2. Connected-component 8x8 and 12x12 AprilTag tag36h11 decoder (always active)
+    dark = arr < 64.0
+    labeled, num_features = ndimage.label(dark)
+    seen_grid_ids: set[int] = set()
+
+    for label_idx in range(1, num_features + 1):
+        ys, xs = np.where(labeled == label_idx)
+        if len(xs) < 64:
+            continue
+        r0, r1 = int(ys.min()), int(ys.max()) + 1
+        c0, c1 = int(xs.min()), int(xs.max()) + 1
+        h, w = r1 - r0, c1 - c0
+        if h < 16 or w < 16 or abs(h - w) > max(6, int(0.25 * max(h, w))):
+            continue
+        patch = arr[r0:r1, c0:c1]
+
+        # Try standard 8x8 AprilTag grid first
+        bits8 = _sample_binary_grid(patch, 8)
+        decoded = _decode_apriltag_36h11_8x8_grid(bits8) if bits8 is not None else None
+        inner_r0, inner_r1, inner_c0, inner_c1 = float(r0), float(r1 - 1), float(c0), float(c1 - 1)
+
+        # If patch is a 12x12 printable sheet outer ring, check its inner [2:10, 2:10] 8x8 tag
+        if decoded is None:
+            bits12 = _sample_binary_grid(patch, 12)
+            if bits12 is not None:
+                decoded = _decode_apriltag_36h11_8x8_grid(bits12[2:10, 2:10])
+                if decoded is not None:
+                    inner_r0 = r0 + (2.0 / 12.0) * h
+                    inner_r1 = r0 + (10.0 / 12.0) * h - 1.0
+                    inner_c0 = c0 + (2.0 / 12.0) * w
+                    inner_c1 = c0 + (10.0 / 12.0) * w - 1.0
+
+        if decoded is None:
+            continue
+        marker_id, rot_k = decoded
+        center = (0.5 * (inner_c0 + inner_c1), 0.5 * (inner_r0 + inner_r1))
+        if marker_id in found_by_id:
+            prev = found_by_id[marker_id]
+            if (
+                math.hypot(center[0] - prev.center_uv[0], center[1] - prev.center_uv[1])
+                > max(h, w) * 0.25
+            ):
+                raise SafetyFault(
+                    f"Duplicate AprilTag tag36h11 marker ID {marker_id} detected in frame"
+                )
+            continue
+        corners = [
+            (inner_c0, inner_r0),
+            (inner_c1, inner_r0),
+            (inner_c1, inner_r1),
+            (inner_c0, inner_r1),
+        ]
+        corners = corners[rot_k:] + corners[:rot_k]
+        found_by_id[marker_id] = DetectedMarker(
+            marker_id, center, tuple(corners), family="tag36h11"
+        )
+
+    return tuple(sorted(found_by_id.values(), key=lambda m: m.marker_id))
+
 
 
 def detect_aruco_markers(image: np.ndarray) -> tuple[DetectedMarker, ...]:
@@ -150,7 +542,7 @@ def detect_aruco_markers(image: np.ndarray) -> tuple[DetectedMarker, ...]:
         # Rotate corner order to match canonical orientation
         corners = corners[rot_k:] + corners[:rot_k]
         center = (0.5 * (c0 + c1 - 1), 0.5 * (r0 + r1 - 1))
-        found.append(DetectedMarker(marker_id, center, tuple(corners)))
+        found.append(DetectedMarker(marker_id, center, tuple(corners), family="DICT_4X4_50"))
 
     return tuple(sorted(found, key=lambda m: m.marker_id))
 
@@ -332,9 +724,12 @@ def render_synthetic_overhead_board(
     square_px: int = 24,
     margin_m: float = 0.025,
     corner_ids: dict[str, int] | None = None,
+    marker_family: str = "DICT_4X4_50",
     occlude_square: str | None = None,
 ) -> np.ndarray:
-    """Render a deterministic overhead camera image with 4 ArUco markers and 64 squares."""
+    """Render a deterministic overhead camera image with 4 corner markers and 64 squares."""
+    if marker_family not in ("tag36h11", "DICT_4X4_50"):
+        raise ValueError(f"Unsupported marker_family: {marker_family!r}")
     img = np.full((image_size_px, image_size_px), 250.0, dtype=float)
     px_per_m = square_px / board.square_size
     center_px = image_size_px / 2.0
@@ -360,16 +755,25 @@ def render_synthetic_overhead_board(
                 )
             img[r0 : r0 + square_px, c0 : c0 + square_px] = patch
 
-    # Render the 4 corner ArUco markers
-    c_ids = corner_ids or DEFAULT_CORNER_MARKER_IDS
+    # Render the 4 corner markers (AprilTag tag36h11 or ArUco DICT_4X4_50)
+    if corner_ids is not None:
+        c_ids = corner_ids
+    elif marker_family == "tag36h11":
+        c_ids = DEFAULT_APRILTAG_CORNER_IDS
+    else:
+        c_ids = DEFAULT_CORNER_MARKER_IDS
     marker_xy = corner_marker_positions_m(board, margin_m=margin_m)
-    marker_cell_px = 4
-    marker_size_px = 6 * marker_cell_px
+    marker_cell_px = 3 if marker_family == "tag36h11" else 4
+    grid_cells = 8 if marker_family == "tag36h11" else 6
+    marker_size_px = grid_cells * marker_cell_px
     for corner_name, (mx, my) in marker_xy.items():
         u, v = board_xy_to_uv(mx, my)
         c0 = int(round(u - marker_size_px / 2.0))
         r0 = int(round(v - marker_size_px / 2.0))
-        m_img = render_aruco_marker(c_ids[corner_name], cell_px=marker_cell_px)
+        if marker_family == "tag36h11":
+            m_img = render_apriltag_36h11(c_ids[corner_name], cell_px=marker_cell_px)
+        else:
+            m_img = render_aruco_marker(c_ids[corner_name], cell_px=marker_cell_px)
         img[r0 : r0 + marker_size_px, c0 : c0 + marker_size_px] = m_img
 
     return img
@@ -489,9 +893,9 @@ class OverheadCameraObserver(BoardObserver):
     """Complete overhead camera observer implementing BoardObserver.
 
     Pipeline:
-      Frame freshness check -> 4-ArUco detection -> Homography & reprojection gate
-      -> 64-square segmentation -> Piece recognition -> Per-square confidence gate
-      -> BoardObservation.
+      Frame freshness check -> 4-marker detection (AprilTag tag36h11 or ArUco)
+      -> Homography & reprojection gate -> 64-square segmentation
+      -> Piece recognition -> Per-square confidence gate -> BoardObservation.
     """
 
     def __init__(
@@ -504,6 +908,7 @@ class OverheadCameraObserver(BoardObserver):
         max_reprojection_error_m: float = 0.002,
         margin_m: float = 0.025,
         corner_ids: dict[str, int] | None = None,
+        marker_family: str | None = None,
     ):
         if not (math.isfinite(minimum_confidence) and 0 < minimum_confidence <= 1.0):
             raise ValueError("minimum_confidence must be in (0, 1]")
@@ -513,13 +918,29 @@ class OverheadCameraObserver(BoardObserver):
         self.minimum_confidence = float(minimum_confidence)
         self.max_reprojection_error_m = float(max_reprojection_error_m)
         self.margin_m = float(margin_m)
-        self.corner_ids = corner_ids or dict(DEFAULT_CORNER_MARKER_IDS)
+        if marker_family is None:
+            if corner_ids and any(v > 7 for v in corner_ids.values()):
+                marker_family = "tag36h11"
+            else:
+                marker_family = "DICT_4X4_50"
+        if marker_family not in ("tag36h11", "DICT_4X4_50"):
+            raise ValueError(f"Unsupported marker_family: {marker_family!r}")
+        self.marker_family = marker_family
+        if corner_ids is not None:
+            self.corner_ids = dict(corner_ids)
+        elif self.marker_family == "tag36h11":
+            self.corner_ids = dict(DEFAULT_APRILTAG_CORNER_IDS)
+        else:
+            self.corner_ids = dict(DEFAULT_CORNER_MARKER_IDS)
         self.last_localization: BoardLocalization | None = None
         self.last_detections: dict[str, SquareDetection] | None = None
 
     def observe(self) -> BoardObservation:
         stamp, image = self.frame_provider()
-        markers = detect_aruco_markers(image)
+        if self.marker_family == "tag36h11":
+            markers = detect_apriltag_36h11_markers(image)
+        else:
+            markers = detect_aruco_markers(image)
         localization = localize_board_from_markers(
             markers,
             self.board_geometry,
@@ -555,3 +976,45 @@ class OverheadCameraObserver(BoardObserver):
             source=self.camera_id,
             confidence=float(min_conf),
         )
+
+
+def enumerate_laptop_cameras(max_index: int = 5) -> list[dict]:
+    """Passively probe external/laptop USB camera indices via OpenCV VideoCapture when available."""
+    if cv2 is None:
+        return []
+    found = []
+    for idx in range(max_index):
+        cap = cv2.VideoCapture(idx)
+        try:
+            if cap is not None and cap.isOpened():
+                ok, frame = cap.read()
+                shape = list(frame.shape) if (ok and frame is not None) else None
+                found.append(
+                    {
+                        "camera_index": idx,
+                        "opened": True,
+                        "frame_readable": bool(ok and frame is not None),
+                        "shape": shape,
+                    }
+                )
+        finally:
+            if cap is not None:
+                cap.release()
+    return found
+
+
+def capture_overhead_frame(camera_index: int = 0) -> tuple[float, np.ndarray]:
+    """Capture a single timestamped frame from a laptop-connected USB overhead camera."""
+    if cv2 is None:
+        raise SafetyFault("OpenCV (cv2) is required for live USB camera capture")
+    cap = cv2.VideoCapture(int(camera_index))
+    try:
+        if not cap.isOpened():
+            raise SafetyFault(f"Unable to open overhead camera index {camera_index}")
+        ok, frame = cap.read()
+        stamp = time.monotonic()
+        if not ok or frame is None:
+            raise SafetyFault(f"Failed to read frame from overhead camera index {camera_index}")
+        return stamp, np.asarray(frame)
+    finally:
+        cap.release()

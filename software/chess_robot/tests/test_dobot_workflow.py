@@ -10,23 +10,32 @@ from scipy.spatial.transform import Rotation
 
 from chess_robot_core import BoardGeometry
 from chess_robot_hardware.camera_pipeline import (
+    APRILTAG_36H11_PATTERNS,
     ARUCO_4X4_PATTERNS,
+    DEFAULT_APRILTAG_CORNER_IDS,
+    SUPPLIED_APRILTAG_36H11_IDS,
     OverheadCameraObserver,
     calibrate_camera_to_robot,
+    detect_apriltag_36h11_markers,
     detect_aruco_markers,
+    load_png_grayscale,
     localize_board_from_markers,
+    render_apriltag_36h11,
     render_aruco_marker,
     render_synthetic_overhead_board,
+    resolve_tag_to_piece,
 )
 from chess_robot_hardware.chess_logic import occupancy
 from chess_robot_hardware.coordinator import AutonomousCoordinator
 from chess_robot_hardware.dobot_adapter import (
     CMD_GET_POSE,
+    DOBOT_CONFIRMED_HARDWARE_ARMS,
     DobotAlarmState,
     DobotDriver,
     DobotKinematics,
     DobotLimits,
     DobotUSBTransport,
+    DualDobotWorkspaceConfig,
     MockDobotSerial,
     compute_checksum,
     decode_packet,
@@ -417,3 +426,94 @@ def test_cli_dobot_dry_run(tmp_path):
     assert len(summary["results"]) == 2
     assert summary["hardware_commands"] == 0
     assert summary["binary_frames_sent"] > 20
+
+
+@pytest.mark.parametrize("expected_id", SUPPLIED_APRILTAG_36H11_IDS)
+def test_supplied_apriltag_36h11_pngs_and_rotations(expected_id):
+    sample_dir = ROOT.parents[1] / "docs/dobot-integration-01/apriltag_36h11_samples"
+    png_path = sample_dir / f"tag36h11_{expected_id}.png"
+    assert png_path.is_file(), f"Missing supplied AprilTag PNG: {png_path}"
+
+    img = load_png_grayscale(png_path)
+    assert img.shape == (1056, 816)
+
+    # Every 90-degree rotation (0, 90, 180, 270 deg) must decode the exact same tag36h11 ID
+    for rot_k in range(4):
+        rotated = np.rot90(img, k=rot_k)
+        detected = detect_apriltag_36h11_markers(rotated)
+        assert len(detected) == 1
+        assert detected[0].family == "tag36h11"
+        assert detected[0].marker_id == expected_id
+
+
+def test_apriltag_36h11_board_localization_and_piece_mapping_guard():
+    board_geom = BoardGeometry(0.02, 0.01)
+    board = chess.Board()
+    img = render_synthetic_overhead_board(
+        occupancy(board),
+        board_geom,
+        marker_family="tag36h11",
+        corner_ids=DEFAULT_APRILTAG_CORNER_IDS,
+    )
+    markers = detect_apriltag_36h11_markers(img)
+    assert [m.marker_id for m in markers] == [173, 174, 175, 176]
+    assert all(m.family == "tag36h11" for m in markers)
+
+    observer = OverheadCameraObserver(
+        board_geom,
+        lambda: (10.0, img),
+        corner_ids=DEFAULT_APRILTAG_CORNER_IDS,
+        marker_family="tag36h11",
+    )
+    obs = observer.observe()
+    obs.verify(occupancy(board), now=10.1)
+    assert len(obs.pieces) == 32
+
+    # Must not claim piece identity from AprilTag ID when mapping is UNKNOWN / None
+    with pytest.raises(SafetyFault, match="UNKNOWN / unconfigured"):
+        resolve_tag_to_piece(177, None)
+    assert resolve_tag_to_piece(177, {177: "N"}) == "N"
+
+
+def test_live_captured_dual_dobot_hardware_snapshot_and_dual_frames():
+    snap_path = (
+        ROOT.parents[1]
+        / "docs/dobot-integration-01/live-hardware-snapshot-20261110.json"
+    )
+    assert snap_path.is_file()
+    snap = json.loads(snap_path.read_text(encoding="utf-8"))
+    ports_by_dev = {p["device"]: p for p in snap["com_ports_discovered"]}
+
+    # Verify firmware wrist-center FK matches live COM5 (left) and COM6 (right) telemetry to < 0.001 mm
+    wrist_kin = DobotKinematics(
+        DobotLimits(tool_offset_r_mm=0.0, radial_reach_mm=(80.0, 282.0))
+    )
+    for side, expected_port, expected_ser in (
+        ("left", "COM5", "598C001199"),
+        ("right", "COM6", "58E9040942"),
+    ):
+        arm = snap["arms"][side]
+        assert arm["port"] == expected_port
+        assert arm["motion_commands_sent"] == 0
+        assert arm["write_commands_sent"] == 0
+        assert ports_by_dev[expected_port]["serial_number"] == expected_ser
+        assert arm["connected"] is True
+        assert arm["active_alarm_bits"] == []
+        assert len(arm["pose_samples"]) == 5
+        for s in arm["pose_samples"]:
+            fk_x, fk_y, fk_z, _ = wrist_kin.fk_mm(
+                s["j1"], s["j2"], s["j3"], s["j4"]
+            )
+            assert fk_x == pytest.approx(s["x"], abs=1e-3)
+            assert fk_y == pytest.approx(s["y"], abs=1e-3)
+            assert fk_z == pytest.approx(s["z"], abs=1e-3)
+
+    # DualDobotWorkspaceConfig must separate Left and Right frames and fail closed while unmeasured
+    dual_cfg = DualDobotWorkspaceConfig()
+    assert dual_cfg.left_port == DOBOT_CONFIRMED_HARDWARE_ARMS["left"]["windows_port"]
+    assert dual_cfg.right_port == DOBOT_CONFIRMED_HARDWARE_ARMS["right"]["windows_port"]
+    with pytest.raises(SafetyFault, match="UNKNOWN / unmeasured"):
+        dual_cfg.require_arm_transform("left")
+    with pytest.raises(SafetyFault, match="UNKNOWN / unmeasured"):
+        dual_cfg.require_arm_transform("right")
+
