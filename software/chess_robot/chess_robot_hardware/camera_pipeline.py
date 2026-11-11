@@ -73,6 +73,26 @@ APRILTAG_36H11_CODES_36BIT: dict[int, int] = {
     13: 0xFA1C2D2E2,
     14: 0x97C24B972,
     15: 0x75928624A,
+    16: 0x1CAAFE99A,
+    17: 0x3236DDC16,
+    18: 0x884E527D6,
+    19: 0x5771A8C7E,
+    20: 0xF52925B81,
+    21: 0x2E59CC1A1,
+    22: 0x7FA58AB31,
+    23: 0xEB43384F9,
+    24: 0x3913D5345,
+    25: 0xD79B1A3B5,
+    26: 0x0DFBE768D,
+    27: 0x5CD7A031D,
+    28: 0xB9C8F7A4B,
+    29: 0x46987E06B,
+    30: 0x6E0C5D527,
+    31: 0x5BC567BB4,
+    32: 0x1E6302BC2,
+    33: 0x8AC7D046A,
+    34: 0xA65FE2326,
+    35: 0x5400EB616,
     170: 0x2F101A22B,
     171: 0xC6AD16B14,
     172: 0xD2ECA4B20,
@@ -108,6 +128,17 @@ APRILTAG_36H11_CODES_36BIT: dict[int, int] = {
     202: 0x897665ABA,
     203: 0x92F46BA12,
     204: 0x297981767,
+    205: 0xAD702CF8D,
+    206: 0x473198B90,
+    207: 0xEC2E8E06B,
+    208: 0x36A1D6980,
+    209: 0xA5CE8650F,
+    210: 0x637870348,
+    211: 0xF3AB41D46,
+    212: 0xE6032A8B5,
+    213: 0x4C11EEC73,
+    214: 0x261DE50D6,
+    215: 0x296616E32,
 }
 
 
@@ -454,7 +485,7 @@ def detect_apriltag_36h11_markers(image: np.ndarray) -> tuple[DetectedMarker, ..
                 )
         # Also inspect rejected quads in case a 12x12 printable sheet's outer black ring
         # suppressed the concentric 8x8 inner AprilTag contour in OpenCV
-        for r in rejected or ():
+        for r in (rejected or ()) if not found_by_id else ():
             pts = r.reshape(4, 2).astype(np.float32)
             if np.linalg.norm(pts[1] - pts[0]) < 16.0:
                 continue
@@ -1726,6 +1757,21 @@ class CameraIntrinsics:
             "provenance": self.provenance,
         }
 
+    def pixel_to_normalized_ray(self, u: float, v: float) -> np.ndarray:
+        """Convert image pixel (u, v) to a 3D ray [x_norm, y_norm, 1.0] in the camera frame.
+
+        Note: A single 2D pixel + intrinsics only determines a ray; 3D board or robot
+        coordinates require an explicit calibrated plane/board transform and 3D robot extrinsics.
+        """
+        if not (math.isfinite(u) and math.isfinite(v)):
+            raise SafetyFault("Non-finite pixel coordinates for ray projection")
+        k_arr = np.asarray(self.camera_matrix_K, dtype=float)
+        fx, fy = k_arr[0, 0], k_arr[1, 1]
+        cx, cy = k_arr[0, 2], k_arr[1, 2]
+        x_n = (float(u) - cx) / fx
+        y_n = (float(v) - cy) / fy
+        return np.array([x_n, y_n, 1.0], dtype=float)
+
 
 def calibrate_camera_intrinsics(
     object_points_list: list[np.ndarray],
@@ -2011,3 +2057,568 @@ def square_to_image_uv(
     """Project the center of algebraic square ('a1'..'h8') into image pixel coordinates (u, v)."""
     bx, by, _ = square_position(square_name, board)
     return board_xy_to_pixel(localization, bx, by)
+
+
+PIECE_TYPE_BY_SYMBOL: dict[str, str] = {
+    "p": "pawn",
+    "n": "knight",
+    "b": "bishop",
+    "r": "rook",
+    "q": "queen",
+    "k": "king",
+}
+
+
+def _is_valid_algebraic_square_name(sq: str) -> bool:
+    return (
+        isinstance(sq, str)
+        and len(sq) == 2
+        and sq[0] in "abcdefgh"
+        and sq[1] in "12345678"
+    )
+
+
+@dataclass(frozen=True)
+class PieceTagRecord:
+    """Explicit mapping of a single movable AprilTag ID to a physical chess piece."""
+
+    tag_id: int
+    symbol: str
+    color: str
+    piece_type: str
+    starting_square: str | None = None
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.tag_id, int)
+            or isinstance(self.tag_id, bool)
+            or self.tag_id < 0
+            or self.tag_id not in APRILTAG_36H11_PATTERNS
+        ):
+            raise SafetyFault(
+                f"Invalid or unsupported AprilTag tag36h11 ID in PieceTagRecord: {self.tag_id!r}"
+            )
+        if self.symbol not in PIECE_SYMBOLS:
+            raise SafetyFault(
+                f"Invalid chess piece symbol {self.symbol!r} for AprilTag ID {self.tag_id}"
+            )
+        expected_color = "white" if self.symbol.isupper() else "black"
+        if self.color != expected_color:
+            raise SafetyFault(
+                f"Conflicting piece color {self.color!r} for AprilTag ID {self.tag_id} "
+                f"(symbol {self.symbol!r} requires {expected_color!r})"
+            )
+        expected_type = PIECE_TYPE_BY_SYMBOL[self.symbol.lower()]
+        if self.piece_type != expected_type:
+            raise SafetyFault(
+                f"Conflicting piece_type {self.piece_type!r} for AprilTag ID {self.tag_id} "
+                f"(symbol {self.symbol!r} requires {expected_type!r})"
+            )
+        if self.starting_square is not None and not _is_valid_algebraic_square_name(
+            self.starting_square
+        ):
+            raise SafetyFault(
+                f"Invalid starting_square {self.starting_square!r} for AprilTag ID {self.tag_id}"
+            )
+
+    def to_dict(self) -> dict:
+        return {
+            "tag_id": self.tag_id,
+            "symbol": self.symbol,
+            "color": self.color,
+            "piece_type": self.piece_type,
+            "starting_square": self.starting_square,
+        }
+
+
+@dataclass(frozen=True)
+class ObservedPieceTag:
+    """Observed movable piece AprilTag localized onto an algebraic board square."""
+
+    tag_id: int
+    symbol: str
+    color: str
+    piece_type: str
+    square: str
+    center_uv: tuple[float, float]
+    board_xy_m: tuple[float, float]
+    square_offset_m: float
+    orientation_deg: float
+
+    def to_dict(self) -> dict:
+        return {
+            "tag_id": self.tag_id,
+            "symbol": self.symbol,
+            "color": self.color,
+            "piece_type": self.piece_type,
+            "square": self.square,
+            "center_uv": [round(self.center_uv[0], 3), round(self.center_uv[1], 3)],
+            "board_xy_m": [round(self.board_xy_m[0], 6), round(self.board_xy_m[1], 6)],
+            "square_offset_m": round(self.square_offset_m, 6),
+            "orientation_deg": round(self.orientation_deg, 2),
+        }
+
+
+@dataclass(frozen=True)
+class AprilTagIdentityRegistry:
+    """Strict AprilTag identity registry separating fixed board corners from movable chess pieces.
+
+    Rules enforced:
+      1. Fixed board-reference corner IDs (a1, h1, h8, a8) and movable piece IDs must be strictly disjoint.
+      2. Piece identities are never inferred from raw tag ID numbers; every movable piece tag must be
+         explicitly registered with validated symbol, color ('white'/'black'), and piece_type.
+      3. Duplicate tag IDs, duplicate starting squares, or illegal king/side piece counts are rejected.
+      4. Unverified / UNKNOWN provenance is rejected fail-closed.
+    """
+
+    board_corner_ids: dict[str, int]
+    piece_tags: dict[int, PieceTagRecord]
+    provenance: str = "UNKNOWN_UNTIL_MEASURED"
+
+    def __post_init__(self):
+        if self.provenance not in ("measured_verified", "synthetic_test_fixture"):
+            raise SafetyFault(
+                f"NOT CALIBRATED: AprilTagIdentityRegistry provenance {self.provenance!r} is unverified"
+            )
+        if (
+            not isinstance(self.board_corner_ids, dict)
+            or set(self.board_corner_ids.keys()) != {"a1", "h1", "h8", "a8"}
+        ):
+            raise SafetyFault(
+                "AprilTagIdentityRegistry board_corner_ids must specify exact corners a1, h1, h8, and a8"
+            )
+        corner_id_list: list[int] = []
+        for corner, cid in self.board_corner_ids.items():
+            if (
+                not isinstance(cid, int)
+                or isinstance(cid, bool)
+                or cid < 0
+                or cid not in APRILTAG_36H11_PATTERNS
+            ):
+                raise SafetyFault(
+                    f"Invalid board corner AprilTag ID for {corner!r}: {cid!r}"
+                )
+            corner_id_list.append(cid)
+        if len(set(corner_id_list)) != 4:
+            raise SafetyFault(
+                f"Conflicting AprilTag assignment: board_corner_ids must be 4 distinct IDs, got {corner_id_list}"
+            )
+
+        if not isinstance(self.piece_tags, dict) or len(self.piece_tags) == 0:
+            raise SafetyFault(
+                "NOT CALIBRATED: AprilTagIdentityRegistry piece_tags mapping is empty or missing"
+            )
+        normalized_pieces: dict[int, PieceTagRecord] = {}
+        seen_starting_squares: dict[str, int] = {}
+        white_count = 0
+        black_count = 0
+        white_kings = 0
+        black_kings = 0
+
+        for raw_key, rec in self.piece_tags.items():
+            if isinstance(rec, dict):
+                rec = PieceTagRecord(
+                    tag_id=int(rec.get("tag_id", raw_key)),
+                    symbol=str(rec["symbol"]),
+                    color=str(
+                        rec.get(
+                            "color",
+                            "white" if str(rec["symbol"]).isupper() else "black",
+                        )
+                    ),
+                    piece_type=str(
+                        rec.get(
+                            "piece_type",
+                            PIECE_TYPE_BY_SYMBOL.get(str(rec["symbol"]).lower(), ""),
+                        )
+                    ),
+                    starting_square=rec.get("starting_square"),
+                )
+            elif not isinstance(rec, PieceTagRecord):
+                raise SafetyFault(f"Invalid PieceTagRecord entry for key {raw_key!r}")
+            tid = int(raw_key)
+            if tid != rec.tag_id:
+                raise SafetyFault(
+                    f"Conflicting AprilTag key {tid} vs PieceTagRecord.tag_id {rec.tag_id}"
+                )
+            if tid in normalized_pieces:
+                raise SafetyFault(f"Duplicate piece AprilTag ID {tid} in registry")
+            if rec.starting_square is not None:
+                if rec.starting_square in seen_starting_squares:
+                    raise SafetyFault(
+                        f"Conflicting starting_square {rec.starting_square!r} assigned to tags "
+                        f"{seen_starting_squares[rec.starting_square]} and {tid}"
+                    )
+                seen_starting_squares[rec.starting_square] = tid
+            if rec.color == "white":
+                white_count += 1
+                if rec.symbol == "K":
+                    white_kings += 1
+            else:
+                black_count += 1
+                if rec.symbol == "k":
+                    black_kings += 1
+            normalized_pieces[tid] = rec
+
+        overlap = set(corner_id_list) & set(normalized_pieces.keys())
+        if overlap:
+            raise SafetyFault(
+                f"Conflicting AprilTag assignment: tag ID(s) {sorted(overlap)} assigned to both "
+                "fixed board corners and movable pieces"
+            )
+        if white_count > 16 or black_count > 16 or white_kings > 1 or black_kings > 1:
+            raise SafetyFault(
+                f"Invalid chess piece tag counts in registry (white={white_count}, black={black_count}, "
+                f"white_kings={white_kings}, black_kings={black_kings})"
+            )
+        object.__setattr__(self, "board_corner_ids", dict(self.board_corner_ids))
+        object.__setattr__(self, "piece_tags", normalized_pieces)
+
+    def is_corner_tag(self, tag_id: int) -> bool:
+        return tag_id in self.board_corner_ids.values()
+
+    def is_piece_tag(self, tag_id: int) -> bool:
+        return tag_id in self.piece_tags
+
+    def lookup_piece(self, tag_id: int) -> PieceTagRecord:
+        if self.is_corner_tag(tag_id):
+            raise SafetyFault(
+                f"AprilTag ID {tag_id} is a fixed board-reference corner tag, not a movable piece"
+            )
+        if tag_id not in self.piece_tags:
+            raise SafetyFault(
+                f"AprilTag ID {tag_id} is not registered in AprilTagIdentityRegistry"
+            )
+        return self.piece_tags[tag_id]
+
+    def reconstruct_board_state(
+        self,
+        detected_markers: tuple[DetectedMarker, ...],
+        localization: BoardLocalization,
+        board_geometry: BoardGeometry,
+        *,
+        max_square_center_offset_m: float | None = None,
+        expected_piece_tag_ids: set[int] | None = None,
+    ) -> tuple[dict[str, str], tuple[ObservedPieceTag, ...]]:
+        """Reconstruct verified board occupancy and piece-tag records from detected AprilTags.
+
+        Fails closed on:
+          - Missing corner reference tags
+          - Unregistered or conflicting tag IDs
+          - Piece tags outside the 8x8 board or drifted off square centers
+          - Multiple piece tags occupying the same square
+          - Missing expected active piece tags
+        """
+        by_id = {m.marker_id: m for m in detected_markers}
+        missing_corners = [
+            corner
+            for corner, cid in self.board_corner_ids.items()
+            if cid not in by_id
+        ]
+        if missing_corners:
+            raise SafetyFault(
+                f"Missing fixed board-reference AprilTag corner(s): {missing_corners}"
+            )
+
+        corner_set = set(self.board_corner_ids.values())
+        max_offset = (
+            0.38 * board_geometry.square_size
+            if max_square_center_offset_m is None
+            else float(max_square_center_offset_m)
+        )
+        pieces_by_square: dict[str, str] = {}
+        square_tag_owner: dict[str, int] = {}
+        observed_list: list[ObservedPieceTag] = []
+        seen_piece_ids: set[int] = set()
+
+        for m in sorted(detected_markers, key=lambda x: x.marker_id):
+            if m.marker_id in corner_set:
+                continue
+            if m.marker_id not in self.piece_tags:
+                raise SafetyFault(
+                    f"Unregistered AprilTag ID {m.marker_id} detected on chessboard; "
+                    "refusing to infer piece identity from raw ID"
+                )
+            rec = self.piece_tags[m.marker_id]
+            bx, by = pixel_to_board_xy(localization, m.center_uv[0], m.center_uv[1])
+            sq = image_uv_to_square(
+                localization, board_geometry, m.center_uv[0], m.center_uv[1]
+            )
+            if sq is None:
+                raise SafetyFault(
+                    f"Board drift or displaced piece tag: AprilTag {m.marker_id} ({rec.symbol}) "
+                    f"localized outside 8x8 grid at ({bx:.4f}, {by:.4f}) m"
+                )
+            sq_cx, sq_cy, _ = square_position(sq, board_geometry)
+            offset_m = float(math.hypot(bx - sq_cx, by - sq_cy))
+            if offset_m > max_offset:
+                raise SafetyFault(
+                    f"Board/piece drift detected: AprilTag {m.marker_id} ({rec.symbol}) on square {sq} "
+                    f"is offset by {offset_m:.4f} m > max {max_offset:.4f} m"
+                )
+            if sq in pieces_by_square:
+                prev_tid = square_tag_owner[sq]
+                raise SafetyFault(
+                    f"Conflicting AprilTag square assignment: both tag {prev_tid} and tag {m.marker_id} "
+                    f"map to square {sq}"
+                )
+            pieces_by_square[sq] = rec.symbol
+            square_tag_owner[sq] = m.marker_id
+            seen_piece_ids.add(m.marker_id)
+            observed_list.append(
+                ObservedPieceTag(
+                    tag_id=m.marker_id,
+                    symbol=rec.symbol,
+                    color=rec.color,
+                    piece_type=rec.piece_type,
+                    square=sq,
+                    center_uv=m.center_uv,
+                    board_xy_m=(bx, by),
+                    square_offset_m=offset_m,
+                    orientation_deg=m.orientation_deg,
+                )
+            )
+
+        if expected_piece_tag_ids is not None:
+            missing_pieces = sorted(set(expected_piece_tag_ids) - seen_piece_ids)
+            if missing_pieces:
+                raise SafetyFault(
+                    f"Missing expected movable piece AprilTag ID(s): {missing_pieces}"
+                )
+
+        return pieces_by_square, tuple(observed_list)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "AprilTagIdentityRegistry":
+        if not isinstance(data, dict):
+            raise SafetyFault("NOT CALIBRATED: AprilTagIdentityRegistry data is missing")
+        raw_pieces = data.get("piece_tags") or {}
+        parsed_pieces = {int(k): v for k, v in raw_pieces.items()}
+        return cls(
+            board_corner_ids=dict(data.get("board_corner_ids") or {}),
+            piece_tags=parsed_pieces,
+            provenance=str(data.get("provenance", "UNKNOWN_UNTIL_MEASURED")),
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "provenance": self.provenance,
+            "board_corner_ids": dict(self.board_corner_ids),
+            "piece_tags": {
+                str(tid): rec.to_dict() for tid, rec in sorted(self.piece_tags.items())
+            },
+        }
+
+
+def build_synthetic_starting_apriltag_registry(
+    *,
+    corner_ids: dict[str, int] | None = None,
+) -> tuple[AprilTagIdentityRegistry, dict[str, int]]:
+    """Construct a complete, disjoint 36-tag synthetic fixture registry (4 corners + 32 starting chess pieces).
+
+    Uses corner IDs {a1: 173, h1: 174, h8: 175, a8: 176}, white piece IDs 1..16 on ranks 1..2,
+    and black piece IDs 177..192 on ranks 7..8. Marked explicitly as 'synthetic_test_fixture'.
+    """
+    c_ids = dict(corner_ids or DEFAULT_APRILTAG_CORNER_IDS)
+    white_back = [
+        ("a1", "R"),
+        ("b1", "N"),
+        ("c1", "B"),
+        ("d1", "Q"),
+        ("e1", "K"),
+        ("f1", "B"),
+        ("g1", "N"),
+        ("h1", "R"),
+    ]
+    white_pawns = [(f"{f}2", "P") for f in "abcdefgh"]
+    black_pawns = [(f"{f}7", "p") for f in "abcdefgh"]
+    black_back = [
+        ("a8", "r"),
+        ("b8", "n"),
+        ("c8", "b"),
+        ("d8", "q"),
+        ("e8", "k"),
+        ("f8", "b"),
+        ("g8", "n"),
+        ("h8", "r"),
+    ]
+    piece_tags: dict[int, PieceTagRecord] = {}
+    square_to_tag: dict[str, int] = {}
+
+    for idx, (sq, sym) in enumerate(white_back + white_pawns, start=1):
+        rec = PieceTagRecord(
+            tag_id=idx,
+            symbol=sym,
+            color="white",
+            piece_type=PIECE_TYPE_BY_SYMBOL[sym.lower()],
+            starting_square=sq,
+        )
+        piece_tags[idx] = rec
+        square_to_tag[sq] = idx
+
+    for offset, (sq, sym) in enumerate(black_pawns + black_back):
+        tid = 177 + offset
+        rec = PieceTagRecord(
+            tag_id=tid,
+            symbol=sym,
+            color="black",
+            piece_type=PIECE_TYPE_BY_SYMBOL[sym.lower()],
+            starting_square=sq,
+        )
+        piece_tags[tid] = rec
+        square_to_tag[sq] = tid
+
+    registry = AprilTagIdentityRegistry(
+        board_corner_ids=c_ids,
+        piece_tags=piece_tags,
+        provenance="synthetic_test_fixture",
+    )
+    return registry, square_to_tag
+
+
+def render_synthetic_apriltag_chessboard(
+    square_to_tag_id: dict[str, int],
+    registry: AprilTagIdentityRegistry,
+    layout: AprilTagBoardLayout,
+    *,
+    image_size_px: int = 640,
+    square_px: int = 56,
+    tag_cell_px: int = 4,
+    omit_tag_ids: set[int] | tuple[int, ...] = (),
+    square_xy_offsets_m: dict[str, tuple[float, float]] | None = None,
+    corner_uv_offsets_px: dict[str, tuple[float, float]] | None = None,
+    extra_tags_uv: list[tuple[int, float, float]] | None = None,
+) -> np.ndarray:
+    """Render a synthetic overhead chessboard where both the 4 fixed corners and all active pieces carry tag36h11 markers."""
+    board = layout.board_geometry
+    img = np.full((image_size_px, image_size_px), 248.0, dtype=float)
+    px_per_m = square_px / board.square_size
+    center_px = image_size_px / 2.0
+    omitted = set(omit_tag_ids)
+
+    def board_xy_to_uv(x_m: float, y_m: float) -> tuple[float, float]:
+        return center_px + x_m * px_per_m, center_px - y_m * px_per_m
+
+    # Draw subtle alternating chessboard squares in light gray so piece tags have clean quiet zones
+    for f_idx, f in enumerate("abcdefgh"):
+        for r_idx, r in enumerate("12345678"):
+            sq = f"{f}{r}"
+            bx, by, _ = square_position(sq, board)
+            u, v = board_xy_to_uv(bx, by)
+            c0 = int(round(u - square_px / 2.0))
+            r0 = int(round(v - square_px / 2.0))
+            bg = 235.0 if (f_idx + r_idx) % 2 == 1 else 215.0
+            img[r0 : r0 + square_px, c0 : c0 + square_px] = bg
+
+    marker_size_px = 8 * tag_cell_px
+    quiet_px = tag_cell_px
+
+    def _stamp_tag(tid: int, u: float, v: float) -> None:
+        if tid in omitted:
+            return
+        tag_img = render_apriltag_36h11(tid, cell_px=tag_cell_px)
+        c0 = int(round(u - marker_size_px / 2.0))
+        r0 = int(round(v - marker_size_px / 2.0))
+        q0_r = max(0, r0 - quiet_px)
+        q1_r = min(image_size_px, r0 + marker_size_px + quiet_px)
+        q0_c = max(0, c0 - quiet_px)
+        q1_c = min(image_size_px, c0 + marker_size_px + quiet_px)
+        img[q0_r:q1_r, q0_c:q1_c] = 255.0
+        img[r0 : r0 + marker_size_px, c0 : c0 + marker_size_px] = tag_img
+
+    # 1. Fixed corner reference AprilTags
+    corner_xy = corner_marker_positions_m(board, margin_m=float(layout.margin_m))
+    for corner_name, (mx, my) in corner_xy.items():
+        cid = registry.board_corner_ids[corner_name]
+        u, v = board_xy_to_uv(mx, my)
+        if corner_uv_offsets_px and corner_name in corner_uv_offsets_px:
+            du, dv = corner_uv_offsets_px[corner_name]
+            u += float(du)
+            v += float(dv)
+        _stamp_tag(cid, u, v)
+
+    # 2. Movable piece AprilTags on board squares
+    for sq, tid in sorted(square_to_tag_id.items()):
+        if sq.startswith("capture_"):
+            continue
+        bx, by, _ = square_position(sq, board)
+        if square_xy_offsets_m and sq in square_xy_offsets_m:
+            dx, dy = square_xy_offsets_m[sq]
+            bx += float(dx)
+            by += float(dy)
+        u, v = board_xy_to_uv(bx, by)
+        _stamp_tag(tid, u, v)
+
+    # 3. Optional extra injected tags (for conflict/unregistered tag rejection tests)
+    for tid, u, v in extra_tags_uv or ():
+        _stamp_tag(tid, float(u), float(v))
+
+    return img
+
+
+class AprilTagBoardStateObserver(BoardObserver):
+    """End-to-end AprilTag tag36h11 board & piece state observer.
+
+    Pipeline:
+      1. Acquire frame (timestamp, image)
+      2. Detect all AprilTag tag36h11 markers
+      3. Localize board homography from the 4 fixed corner reference tags
+      4. Reconstruct piece occupancy via strict AprilTagIdentityRegistry
+      5. Return verified BoardObservation + record per-tag diagnostics
+    """
+
+    def __init__(
+        self,
+        layout: AprilTagBoardLayout,
+        registry: AprilTagIdentityRegistry,
+        frame_provider,
+        *,
+        camera_id: str = "overhead_apriltag_cam_01",
+        max_reprojection_error_m: float = 0.003,
+        max_square_center_offset_m: float | None = None,
+        expected_piece_tag_ids_provider=None,
+    ):
+        if dict(layout.corner_tag_ids) != dict(registry.board_corner_ids):
+            raise SafetyFault(
+                "AprilTagBoardLayout.corner_tag_ids must match AprilTagIdentityRegistry.board_corner_ids"
+            )
+        self.layout = layout
+        self.registry = registry
+        self.frame_provider = frame_provider
+        self.camera_id = camera_id
+        self.max_reprojection_error_m = float(max_reprojection_error_m)
+        self.max_square_center_offset_m = max_square_center_offset_m
+        self.expected_piece_tag_ids_provider = expected_piece_tag_ids_provider
+        self.last_markers: tuple[DetectedMarker, ...] = ()
+        self.last_localization: BoardLocalization | None = None
+        self.last_observed_piece_tags: tuple[ObservedPieceTag, ...] = ()
+
+    def observe(self) -> BoardObservation:
+        stamp, image = self.frame_provider()
+        markers = detect_apriltag_36h11_markers(image)
+        localization = localize_board_with_layout(
+            markers,
+            self.layout,
+            max_reprojection_error_m=self.max_reprojection_error_m,
+        )
+        expected_ids = (
+            self.expected_piece_tag_ids_provider()
+            if self.expected_piece_tag_ids_provider is not None
+            else None
+        )
+        pieces, observed_tags = self.registry.reconstruct_board_state(
+            markers,
+            localization,
+            self.layout.board_geometry,
+            max_square_center_offset_m=self.max_square_center_offset_m,
+            expected_piece_tag_ids=expected_ids,
+        )
+        self.last_markers = markers
+        self.last_localization = localization
+        self.last_observed_piece_tags = observed_tags
+        return BoardObservation(
+            stamp=float(stamp),
+            pieces=pieces,
+            source=self.camera_id,
+            confidence=1.0,
+        )
