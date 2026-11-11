@@ -3,8 +3,16 @@
 from dataclasses import dataclass
 from typing import Protocol
 import math
-import chess
 from .safety import SafetyFault
+
+
+def _is_valid_algebraic_square(square: str) -> bool:
+    return (
+        isinstance(square, str)
+        and len(square) == 2
+        and square[0] in "abcdefgh"
+        and square[1] in "12345678"
+    )
 
 
 @dataclass(frozen=True)
@@ -29,7 +37,8 @@ class BoardObservation:
         ):
             raise SafetyFault("Uncertain board observation")
         for square, piece in self.pieces.items():
-            chess.parse_square(square)
+            if not _is_valid_algebraic_square(square):
+                raise ValueError(f"Invalid square name: {square!r}")
             if piece not in "PNBRQKpnbrqk" or len(piece) != 1:
                 raise SafetyFault("Unknown observed piece")
         if self.pieces != expected:

@@ -1,0 +1,72 @@
+{
+  "_WARNING": "DO NOT MARK ANY GATE passed=true WITHOUT RECORDED MEASURED EVIDENCE AND HUMAN VERIFICATION AT CAMPUS",
+  "milestone_status": "SOFTWARE_INTEGRATED_DRY_RUN_VERIFIED_NOT_PHYSICAL_AUTONOMY_CERTIFIED",
+  "hardware_execution_authorized": false,
+  "all_gates_passed": false,
+  "gates": {
+    "measured_camera_intrinsics": {
+      "gate_name": "measured_camera_intrinsics",
+      "status": "NOT_PASSED",
+      "passed": false,
+      "evidence_path": null,
+      "verified_by": null,
+      "notes": "Requires physical checkerboard capture on overhead USB camera and reprojection error <= 1.5 px"
+    },
+    "fixed_board_corners_and_dimensions": {
+      "gate_name": "fixed_board_corners_and_dimensions",
+      "status": "NOT_PASSED",
+      "passed": false,
+      "evidence_path": null,
+      "verified_by": null,
+      "notes": "Requires measured physical square_size_m, thickness_m, margin_m, and affixed corner AprilTag IDs (a1, h1, h8, a8)"
+    },
+    "dual_robot_base_transforms": {
+      "gate_name": "dual_robot_base_transforms",
+      "status": "NOT_PASSED",
+      "passed": false,
+      "evidence_path": null,
+      "verified_by": null,
+      "notes": "Requires 3D touch-off fit + >=2 held-out 3D points for base_left_T_board (598C001199) and base_right_T_board (58E9040942)"
+    },
+    "gripper_and_tool_offsets": {
+      "gate_name": "gripper_and_tool_offsets",
+      "status": "NOT_PASSED",
+      "passed": false,
+      "evidence_path": null,
+      "verified_by": null,
+      "notes": "Requires measured radial_offset_mm, z_offset_mm, and wrist_r_offset_deg for Left and Right Dobot end-effectors"
+    },
+    "verified_safe_workspace_limits": {
+      "gate_name": "verified_safe_workspace_limits",
+      "status": "NOT_PASSED",
+      "passed": false,
+      "evidence_path": null,
+      "verified_by": null,
+      "notes": "Requires physical verification of min_safe_z_mm above tabletop, radial reach bounds, and static obstacle clearances"
+    },
+    "supervised_single_arm_test": {
+      "gate_name": "supervised_single_arm_test",
+      "status": "NOT_PASSED",
+      "passed": false,
+      "evidence_path": null,
+      "verified_by": null,
+      "notes": "Requires human-supervised single-arm hover and square touch trial with emergency cutoff ready"
+    },
+    "supervised_two_arm_scheduling": {
+      "gate_name": "supervised_two_arm_scheduling",
+      "status": "NOT_PASSED",
+      "passed": false,
+      "evidence_path": null,
+      "verified_by": null,
+      "notes": "Requires human-supervised verification of Left/Right safe park poses and shared-zone mutual exclusion"
+    },
+    "end_to_end_perception_verification": {
+      "gate_name": "end_to_end_perception_verification",
+      "status": "NOT_PASSED",
+      "passed": false,
+      "evidence_path": null,
+      "verified_by": null,
+      "notes": "Requires live overhead AprilTag board + piece identity registry reconstruction verified against physical chess position"
+    }
+  }
+}

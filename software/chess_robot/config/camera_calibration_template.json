@@ -1,0 +1,26 @@
+{
+  "_WARNING": "DO NOT SET calibration_complete=true UNTIL ACTUAL CAMERA OBSERVATIONS AND PHYSICAL BOARD MEASUREMENTS ARE RECORDED",
+  "status": "NOT_CALIBRATED",
+  "calibration_complete": false,
+  "camera_id": "UNKNOWN_UNTIL_MEASURED",
+  "resolution_wh": null,
+  "camera_matrix_K": null,
+  "distortion_coeffs": null,
+  "reprojection_error_px": null,
+  "observation_count": 0,
+  "provenance": "UNKNOWN_UNTIL_MEASURED",
+  "board_layout": {
+    "marker_family": "tag36h11",
+    "opencv_dictionary": "cv2.aruco.DICT_APRILTAG_36h11",
+    "supplied_tag_ids": [173, 174, 175, 176, 177, 178, 179, 180, 196, 197, 198, 199, 200],
+    "corner_tag_ids": {
+      "a1": null,
+      "h1": null,
+      "h8": null,
+      "a8": null
+    },
+    "square_size_m": null,
+    "thickness_m": null,
+    "margin_m": null
+  }
+}
