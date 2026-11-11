@@ -2732,7 +2732,8 @@ class SingleDobotCommissioningController:
                 + (after_pose.z_mm - float(target["z_mm"])) ** 2
             )
             return {
-                "status": "GUARDED_FREE_SPACE_STEP_COMPLETED",
+                "status": "CONTROLLER_STEP_ACKED_PHYSICAL_MOVEMENT_UNVERIFIED",
+                "physical_movement_status": "PHYSICAL_MOVEMENT_UNVERIFIED",
                 "arm_side": self.connected_arm_side,
                 "port": self.connected_port,
                 "serial_number": self.connected_serial,
@@ -2756,8 +2757,8 @@ class SingleDobotCommissioningController:
                     "j3_deg": round(after_pose.j3_deg, 4),
                     "j4_deg": round(after_pose.j4_deg, 4),
                 },
-                "measured_delta_xyz_mm": list(measured_delta),
-                "endpoint_tracking_error_mm": round(tracking_err, 4),
+                "controller_estimated_delta_xyz_mm": list(measured_delta),
+                "controller_tracking_error_mm": round(tracking_err, 4),
                 "alarms_after_hex": alarms_after.raw_bytes.hex(),
                 "motion_commands_sent": 1,
             }
