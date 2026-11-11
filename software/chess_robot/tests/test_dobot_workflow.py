@@ -1592,11 +1592,12 @@ def test_single_dobot_com5_commissioning_controller_and_guarded_5mm_step():
         workspace_clear=True,
         clock=sim_exec.clock,
     )
-    assert exec_res["status"] == "GUARDED_FREE_SPACE_STEP_COMPLETED"
+    assert exec_res["status"] == "CONTROLLER_STEP_ACKED_PHYSICAL_MOVEMENT_UNVERIFIED"
+    assert exec_res["physical_movement_status"] == "PHYSICAL_MOVEMENT_UNVERIFIED"
     assert exec_res["motion_commands_sent"] == 1
     assert exec_res["after_pose_mm_deg"]["z_mm"] == pytest.approx(18.6217, abs=1e-2)
-    assert exec_res["measured_delta_xyz_mm"][2] == pytest.approx(5.0, abs=1e-2)
-    assert exec_res["endpoint_tracking_error_mm"] < 0.05
+    assert exec_res["controller_estimated_delta_xyz_mm"][2] == pytest.approx(5.0, abs=1e-2)
+    assert exec_res["controller_tracking_error_mm"] < 0.05
 
 
 
