@@ -1600,5 +1600,52 @@ def test_single_dobot_com5_commissioning_controller_and_guarded_5mm_step():
     assert exec_res["controller_tracking_error_mm"] < 0.05
 
 
+def test_open_dobot_serial_no_reset_and_readonly_power_controller_status():
+    from chess_robot_hardware.dobot_adapter import (
+        MockDobotSerial,
+        SingleDobotCommissioningController,
+        open_dobot_serial_no_reset,
+    )
+
+    events = []
+
+    class FakePySerial:
+        def __init__(self):
+            self.port = None
+            self.baudrate = None
+            self.timeout = None
+            self.dtr = True
+            self.rts = True
+            self.opened_with_dtr_rts = None
+
+        def open(self):
+            self.opened_with_dtr_rts = (self.dtr, self.rts)
+            events.append(("open", self.port, self.baudrate, self.dtr, self.rts))
+
+    ser = open_dobot_serial_no_reset("COM5", baudrate=115200, timeout=0.8, serial_factory=FakePySerial)
+    assert ser.opened_with_dtr_rts == (False, False)
+    assert events == [("open", "COM5", 115200, False, False)]
+
+    ctrl = SingleDobotCommissioningController()
+    sim = MockDobotSerial(
+        ctrl.limits,
+        initial_xyz_mm=(174.7582, 0.0, -2.9721),
+        initial_r_deg=0.0,
+    )
+    diag = ctrl.inspect_power_and_controller_status_readonly(sim, clock=sim.clock)
+    assert diag["status"] == "READ_ONLY_CONTROLLER_DIAGNOSTICS_CAPTURED"
+    assert diag["physical_movement_status"] == "PHYSICAL_MOVEMENT_UNVERIFIED"
+    assert diag["eeprom_device_sn"] == "DT1426010297"
+    assert diag["firmware_version"] == "4.0.5"
+    assert diag["mcu_uptime_ticks_ms"] > 0
+    assert diag["end_effector_bias_xyz_mm"] == [59.7, 0.0, 0.0]
+    assert diag["hardware_telemetry_limitations"]["dtr_rts_reset_prevention_required"] is True
+    assert diag["hardware_telemetry_limitations"]["motor_12v_power_telemetry_supported_by_firmware"] is False
+    assert diag["hardware_telemetry_limitations"]["get_pose_proves_physical_motor_movement"] is False
+    assert diag["write_commands_sent"] == 0
+    assert diag["motion_commands_sent"] == 0
+
+
+
 
 
