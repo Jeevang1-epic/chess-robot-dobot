@@ -15,10 +15,22 @@ from .safety import Feedback, SafetyFault
 
 # Official Dobot Magician V2 protocol framing constants
 HEADER_BYTES = b"\xaa\xaa"
+CMD_GET_DEVICE_SN = 0
+CMD_GET_DEVICE_NAME = 1
+CMD_GET_DEVICE_VERSION = 2
+CMD_GET_DEVICE_WITH_L = 3
+CMD_GET_DEVICE_TIME = 4
+CMD_GET_DEVICE_ID = 5
 CMD_GET_POSE = 10
 CMD_GET_ALARMS_STATE = 20
 CMD_CLEAR_ALL_ALARMS_STATE = 21
+CMD_GET_HOME_PARAMS = 30
 CMD_SET_HOME_CMD = 31
+CMD_GET_HHT_TRIG_MODE = 40
+CMD_GET_HHT_TRIG_OUTPUT_ENABLED = 41
+CMD_GET_HHT_TRIG_OUTPUT = 42
+CMD_GET_ARM_ORIENTATION = 50
+CMD_GET_END_EFFECTOR_PARAMS = 60
 CMD_SET_END_EFFECTOR_SUCTION_CUP = 62
 CMD_SET_END_EFFECTOR_GRIPPER = 63
 CMD_SET_PTP_JOINT_PARAMS = 80
@@ -52,8 +64,20 @@ RIGHT_DOBOT_USB_SERIAL = "58E9040942"
 
 READ_ONLY_DOBOT_CMD_IDS = frozenset(
     {
+        CMD_GET_DEVICE_SN,
+        CMD_GET_DEVICE_NAME,
+        CMD_GET_DEVICE_VERSION,
+        CMD_GET_DEVICE_WITH_L,
+        CMD_GET_DEVICE_TIME,
+        CMD_GET_DEVICE_ID,
         CMD_GET_POSE,
         CMD_GET_ALARMS_STATE,
+        CMD_GET_HOME_PARAMS,
+        CMD_GET_HHT_TRIG_MODE,
+        CMD_GET_HHT_TRIG_OUTPUT_ENABLED,
+        CMD_GET_HHT_TRIG_OUTPUT,
+        CMD_GET_ARM_ORIENTATION,
+        CMD_GET_END_EFFECTOR_PARAMS,
         CMD_GET_QUEUED_CMD_CURRENT_INDEX,
     }
 )
@@ -555,6 +579,35 @@ class MockDobotSerial:
             resp_params = struct.pack("<Q", self.queued_index)
         elif cmd_id == CMD_GET_QUEUED_CMD_CURRENT_INDEX:
             resp_params = struct.pack("<Q", self.executed_index)
+        elif cmd_id == CMD_GET_DEVICE_SN:
+            resp_params = b"DT1426010297\x00"
+        elif cmd_id == CMD_GET_DEVICE_NAME:
+            resp_params = b"\x00"
+        elif cmd_id == CMD_GET_DEVICE_VERSION:
+            resp_params = bytes([4, 0, 5, 3, 0, 0, 0, 0, 0, 0, 4, 0, 5, 0])
+        elif cmd_id == CMD_GET_DEVICE_WITH_L:
+            resp_params = b"\x00"
+        elif cmd_id == CMD_GET_DEVICE_TIME:
+            resp_params = struct.pack("<I", int(self.now_s * 1000.0))
+        elif cmd_id == CMD_GET_DEVICE_ID:
+            resp_params = struct.pack("<3I", 1312501153, 422580868, 892809544)
+        elif cmd_id == CMD_GET_HOME_PARAMS:
+            resp_params = struct.pack("<4f", 259.104, 0.0, -8.485, 0.0)
+        elif cmd_id == CMD_GET_HHT_TRIG_MODE:
+            resp_params = b"\x00"
+        elif cmd_id == CMD_GET_HHT_TRIG_OUTPUT_ENABLED:
+            resp_params = b"\x01"
+        elif cmd_id == CMD_GET_HHT_TRIG_OUTPUT:
+            resp_params = b"\x00"
+        elif cmd_id == CMD_GET_ARM_ORIENTATION:
+            resp_params = b"\x00"
+        elif cmd_id == CMD_GET_END_EFFECTOR_PARAMS:
+            resp_params = struct.pack(
+                "<3f",
+                float(self.limits.tool_offset_r_mm),
+                0.0,
+                float(self.limits.tool_offset_z_mm),
+            )
         elif cmd_id == CMD_SET_QUEUED_CMD_FORCE_STOP_EXEC:
             self.force_stopped = True
             self.queue_running = False
@@ -2331,6 +2384,32 @@ class DobotCommissioningChecklist:
         return self.to_dict()
 
 
+def open_dobot_serial_no_reset(
+    port: str,
+    *,
+    baudrate: int = 115200,
+    timeout: float = 0.8,
+    serial_factory=None,
+):
+    """Open a Dobot USB serial port with DTR=False and RTS=False before opening.
+
+    Prevents WCH CH9102 / CH340 / CP210x USB-UART bridges from asserting hardware
+    reset on the Dobot STM32 MCU when opening/closing the serial port.
+    """
+    if serial_factory is None:
+        import serial  # type: ignore
+
+        serial_factory = serial.Serial
+    ser = serial_factory()
+    ser.port = str(port)
+    ser.baudrate = int(baudrate)
+    ser.timeout = float(timeout)
+    ser.dtr = False
+    ser.rts = False
+    ser.open()
+    return ser
+
+
 class SingleDobotCommissioningController:
     """Supervised single-arm commissioning controller for the connected Left Dobot Magician (COM5).
 
@@ -2467,6 +2546,113 @@ class SingleDobotCommissioningController:
             "motion_commands_sent": 0,
             "hardware_commands": 0,
         }
+
+    def inspect_power_and_controller_status_readonly(
+        self,
+        serial_stream,
+        *,
+        clock=time.monotonic,
+    ) -> dict:
+        """Query read-only STM32 MCU identity, uptime, HHT trigger, TCP bias, alarms, and pose without any writes.
+
+        Explicitly documents that Dobot V2 firmware has no 12V motor power sense register
+        and that changing GET_POSE values never prove physical motor motion without independent
+        camera or gravity-tilt verification.
+        """
+        transport = DobotUSBTransport(
+            serial_stream,
+            self.limits,
+            allow_writes=False,
+            mode="readonly_check",
+            clock=clock,
+        )
+        try:
+            _, _, sn_raw = transport._transact(CMD_GET_DEVICE_SN, rw=False, is_queued=False)
+            device_sn = sn_raw.rstrip(b"\x00").decode("ascii", errors="replace")
+
+            _, _, ver_raw = transport._transact(CMD_GET_DEVICE_VERSION, rw=False, is_queued=False)
+            fw_ver = (
+                f"{ver_raw[0]}.{ver_raw[1]}.{ver_raw[2]}"
+                if len(ver_raw) >= 3
+                else ver_raw.hex()
+            )
+
+            _, _, time_raw = transport._transact(CMD_GET_DEVICE_TIME, rw=False, is_queued=False)
+            mcu_uptime_ticks_ms = (
+                int(struct.unpack("<I", time_raw)[0]) if len(time_raw) == 4 else -1
+            )
+
+            _, _, uid_raw = transport._transact(CMD_GET_DEVICE_ID, rw=False, is_queued=False)
+            stm32_uid_u32 = (
+                list(struct.unpack("<3I", uid_raw)) if len(uid_raw) == 12 else []
+            )
+
+            _, _, ee_raw = transport._transact(
+                CMD_GET_END_EFFECTOR_PARAMS, rw=False, is_queued=False
+            )
+            ee_bias_mm = (
+                [round(v, 4) for v in struct.unpack("<3f", ee_raw)]
+                if len(ee_raw) == 12
+                else []
+            )
+
+            _, _, hht_en_raw = transport._transact(
+                CMD_GET_HHT_TRIG_OUTPUT_ENABLED, rw=False, is_queued=False
+            )
+            hht_trig_enabled = bool(hht_en_raw[0]) if len(hht_en_raw) >= 1 else False
+
+            _, _, hht_out_raw = transport._transact(
+                CMD_GET_HHT_TRIG_OUTPUT, rw=False, is_queued=False
+            )
+            hht_trig_output = bool(hht_out_raw[0]) if len(hht_out_raw) >= 1 else False
+
+            alarms = transport.get_alarms()
+            pose = transport.get_pose()
+            queue_idx = transport.get_queued_cmd_index()
+
+            return {
+                "status": "READ_ONLY_CONTROLLER_DIAGNOSTICS_CAPTURED",
+                "physical_movement_status": "PHYSICAL_MOVEMENT_UNVERIFIED",
+                "arm_side": self.connected_arm_side,
+                "port": self.connected_port,
+                "usb_serial_number": self.connected_serial,
+                "eeprom_device_sn": device_sn,
+                "firmware_version": fw_ver,
+                "stm32_uid_u32": stm32_uid_u32,
+                "stm32_uid_hex": uid_raw.hex(),
+                "mcu_uptime_ticks_ms": mcu_uptime_ticks_ms,
+                "mcu_uptime_s": round(mcu_uptime_ticks_ms / 1000.0, 3)
+                if mcu_uptime_ticks_ms >= 0
+                else None,
+                "end_effector_bias_xyz_mm": ee_bias_mm,
+                "hht_trig_output_enabled": hht_trig_enabled,
+                "hht_trig_output_active": hht_trig_output,
+                "alarms_hex": alarms.raw_bytes.hex(),
+                "active_alarm_indices": list(alarms.active_indices),
+                "queued_cmd_current_index": queue_idx,
+                "pose_mm_deg": {
+                    "x_mm": round(pose.x_mm, 4),
+                    "y_mm": round(pose.y_mm, 4),
+                    "z_mm": round(pose.z_mm, 4),
+                    "r_deg": round(pose.r_deg, 4),
+                    "j1_deg": round(pose.j1_deg, 4),
+                    "j2_deg": round(pose.j2_deg, 4),
+                    "j3_deg": round(pose.j3_deg, 4),
+                    "j4_deg": round(pose.j4_deg, 4),
+                },
+                "hardware_telemetry_limitations": {
+                    "dtr_rts_reset_prevention_required": True,
+                    "usb_5v_powers_mcu_and_tilt_sensors_when_12v_off": True,
+                    "motor_12v_power_telemetry_supported_by_firmware": False,
+                    "get_pose_proves_physical_motor_movement": False,
+                    "independent_verification_required": "FIXED_MVS_CAMERA_OR_VISUAL_REFERENCE",
+                },
+                "write_commands_sent": 0,
+                "motion_commands_sent": 0,
+            }
+        finally:
+            if getattr(serial_stream, "is_open", False):
+                serial_stream.close()
 
     def plan_guarded_free_space_step_mm(
         self,
@@ -2702,14 +2888,14 @@ class SingleDobotCommissioningController:
             acc_mm_s2 = min(float(spd.get("accel_xyz_mm_s2", 15.0)), self.max_guarded_speed_mm_s)
             ratio_pct = min(float(spd.get("velocity_ratio_pct", 15.0)), 25.0)
 
-            # Set conservative PTP coordinate speed/accel and common ratio
+            # Set conservative PTP coordinate speed/accel and common ratio (queued ctrl=0x03)
             coord_params = struct.pack("<4f", vel_mm_s, 15.0, acc_mm_s2, 15.0)
             transport._transact(
-                CMD_SET_PTP_COORDINATE_PARAMS, rw=True, is_queued=False, params=coord_params
+                CMD_SET_PTP_COORDINATE_PARAMS, rw=True, is_queued=True, params=coord_params
             )
             common_params = struct.pack("<2f", ratio_pct, ratio_pct)
             transport._transact(
-                CMD_SET_PTP_COMMON_PARAMS, rw=True, is_queued=False, params=common_params
+                CMD_SET_PTP_COMMON_PARAMS, rw=True, is_queued=True, params=common_params
             )
 
             target = plan["target_pose_mm_deg"]
