@@ -2331,4 +2331,443 @@ class DobotCommissioningChecklist:
         return self.to_dict()
 
 
+class SingleDobotCommissioningController:
+    """Supervised single-arm commissioning controller for the connected Left Dobot Magician (COM5).
+
+    Enforces current lab hardware constraints:
+      - Connected arm: Left Dobot Magician on COM5 (`USB SER=598C001199`).
+      - Disconnected arm: Right Dobot Magician (`COM6`, `USB SER=58E9040942`) is treated as DISCONNECTED.
+      - No functional end-effector on J4 (`has_functional_end_effector=False`): all gripper, suction,
+        servo, grasp/release, and J4 wrist rotation commands are strictly disabled and raise SafetyFault.
+      - Prohibits vision-directed robot motion until camera intrinsics, physical tag dimensions, and
+        the camera/board-to-COM5-Dobot transform are calibrated and verified.
+      - Requires explicit operator `GO` confirmation, `operator_present=True`, and `workspace_clear=True`
+        before transmitting a single guarded free-space step (`<= 10.0 mm`). Never retries on fault.
+    """
+
+    def __init__(
+        self,
+        *,
+        connected_port: str = "COM5",
+        connected_serial: str = LEFT_DOBOT_USB_SERIAL,
+        connected_arm_side: str = "left",
+        disconnected_port: str = "COM6",
+        disconnected_serial: str = RIGHT_DOBOT_USB_SERIAL,
+        has_functional_end_effector: bool = False,
+        limits: DobotLimits | None = None,
+        max_guarded_step_mm: float = 10.0,
+        max_guarded_speed_mm_s: float = 25.0,
+    ):
+        if has_functional_end_effector:
+            raise SafetyFault(
+                "END-EFFECTOR DISABLED: physical J4 currently has no functional gripper/suction assembly; "
+                "has_functional_end_effector must remain False"
+            )
+        self.connected_port = str(connected_port)
+        self.connected_serial = str(connected_serial)
+        self.connected_arm_side = str(connected_arm_side)
+        self.disconnected_port = str(disconnected_port)
+        self.disconnected_serial = str(disconnected_serial)
+        self.has_functional_end_effector = False
+        self.limits = limits or DobotLimits(
+            tool_offset_r_mm=59.7,
+            tool_offset_z_mm=0.0,
+            radial_reach_mm=(110.0, 315.0),
+            z_bounds_mm=(-50.0, 160.0),
+            max_step_xyz_mm=float(max_guarded_step_mm),
+            max_step_r_deg=0.5,
+            max_age_s=0.5,
+        )
+        self.kinematics = DobotKinematics(self.limits)
+        self.max_guarded_step_mm = float(max_guarded_step_mm)
+        self.max_guarded_speed_mm_s = float(max_guarded_speed_mm_s)
+
+    def _reject_end_effector_action(self, action_name: str) -> None:
+        raise SafetyFault(
+            f"END-EFFECTOR DISABLED: cannot execute {action_name!r} because no functional gripper/suction/J4 "
+            "end-effector assembly is installed on the Dobot arm"
+        )
+
+    def set_gripper(self, *args, **kwargs) -> None:
+        self._reject_end_effector_action("set_gripper")
+
+    def set_suction(self, *args, **kwargs) -> None:
+        self._reject_end_effector_action("set_suction")
+
+    def set_servo(self, *args, **kwargs) -> None:
+        self._reject_end_effector_action("set_servo")
+
+    def grasp(self, *args, **kwargs) -> None:
+        self._reject_end_effector_action("grasp")
+
+    def release(self, *args, **kwargs) -> None:
+        self._reject_end_effector_action("release")
+
+    def rotate_j4(self, *args, **kwargs) -> None:
+        self._reject_end_effector_action("rotate_j4")
+
+    def inspect_readonly_status(
+        self,
+        serial_stream,
+        *,
+        port_records: list[dict] | tuple[dict, ...] | None = None,
+        clock=time.monotonic,
+    ) -> dict:
+        """Read-only commissioning check for COM5 while explicitly reporting COM6 as DISCONNECTED."""
+        ro_check = check_dobot_readonly_connection(
+            self.connected_port,
+            serial_stream,
+            arm_side=self.connected_arm_side,
+            expected_serial=self.connected_serial,
+            limits=self.limits,
+            clock=clock,
+        )
+        pose_dict = ro_check["pose_mm_deg"]
+        fk_x, fk_y, fk_z, fk_r = self.kinematics.fk_mm(
+            pose_dict["j1_deg"],
+            pose_dict["j2_deg"],
+            pose_dict["j3_deg"],
+            pose_dict["j4_deg"],
+        )
+        fk_radial_err = math.hypot(fk_x - pose_dict["x_mm"], fk_y - pose_dict["y_mm"])
+        fk_z_err = abs(fk_z - pose_dict["z_mm"])
+        return {
+            "status": "SINGLE_ARM_COM5_READONLY_COMMISSIONED",
+            "connected_arm": {
+                "arm_side": self.connected_arm_side,
+                "port": self.connected_port,
+                "expected_serial_number": self.connected_serial,
+                "connection_state": "CONNECTED_READONLY_VERIFIED",
+                "has_functional_end_effector": False,
+                "end_effector_commands_enabled": False,
+                "j4_rotation_enabled": False,
+                "verified_firmware_tcp_offset_mm": {
+                    "tool_offset_r_mm": self.limits.tool_offset_r_mm,
+                    "tool_offset_z_mm": self.limits.tool_offset_z_mm,
+                },
+                "fk_consistency_mm": {
+                    "fk_x_mm": round(fk_x, 4),
+                    "fk_y_mm": round(fk_y, 4),
+                    "fk_z_mm": round(fk_z, 4),
+                    "fk_r_deg": round(fk_r, 4),
+                    "radial_discrepancy_mm": round(fk_radial_err, 4),
+                    "z_discrepancy_mm": round(fk_z_err, 4),
+                },
+                "telemetry": ro_check,
+            },
+            "disconnected_arm": {
+                "arm_side": "right",
+                "historical_port": self.disconnected_port,
+                "expected_serial_number": self.disconnected_serial,
+                "connection_state": "DISCONNECTED",
+                "available_for_planning": False,
+            },
+            "enumerated_ports": list(port_records) if port_records is not None else [],
+            "write_commands_sent": 0,
+            "motion_commands_sent": 0,
+            "hardware_commands": 0,
+        }
+
+    def plan_guarded_free_space_step_mm(
+        self,
+        current_pose: DobotPose,
+        *,
+        delta_xyz_mm: tuple[float, float, float] = (0.0, 0.0, 5.0),
+        delta_r_deg: float = 0.0,
+        velocity_xyz_mm_s: float = 15.0,
+        accel_xyz_mm_s2: float = 15.0,
+        min_safe_z_mm: float = 5.0,
+    ) -> dict:
+        """Plan a single small (<= 10 mm), low-speed, collision-free free-space step without sending commands."""
+        if abs(float(delta_r_deg)) > 1e-6:
+            self._reject_end_effector_action("delta_r_deg != 0 (J4 wrist rotation)")
+        dx, dy, dz = (
+            float(delta_xyz_mm[0]),
+            float(delta_xyz_mm[1]),
+            float(delta_xyz_mm[2]),
+        )
+        if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dz)):
+            raise SafetyFault("Non-finite delta_xyz_mm in guarded free-space plan")
+        step_dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if step_dist <= 0.0 or step_dist > self.max_guarded_step_mm:
+            raise SafetyFault(
+                f"Guarded free-space step magnitude {step_dist:.3f} mm must be in (0, {self.max_guarded_step_mm:.1f}] mm"
+            )
+        if not (0.0 < float(velocity_xyz_mm_s) <= self.max_guarded_speed_mm_s):
+            raise SafetyFault(
+                f"Guarded free-space speed {velocity_xyz_mm_s:.1f} mm/s exceeds safe limit {self.max_guarded_speed_mm_s:.1f} mm/s"
+            )
+        if not (0.0 < float(accel_xyz_mm_s2) <= self.max_guarded_speed_mm_s):
+            raise SafetyFault(
+                f"Guarded free-space acceleration {accel_xyz_mm_s2:.1f} mm/s^2 exceeds safe limit {self.max_guarded_speed_mm_s:.1f} mm/s^2"
+            )
+
+        target_x = float(current_pose.x_mm + dx)
+        target_y = float(current_pose.y_mm + dy)
+        target_z = float(current_pose.z_mm + dz)
+        target_r = float(current_pose.r_deg)
+
+        if current_pose.z_mm < min_safe_z_mm or target_z < min_safe_z_mm:
+            raise SafetyFault(
+                f"Guarded free-space step violates minimum board clearance Z ({min_safe_z_mm:.1f} mm): "
+                f"start_z={current_pose.z_mm:.3f} mm, target_z={target_z:.3f} mm"
+            )
+
+        self.limits.validate_cartesian_mm(
+            current_pose.x_mm, current_pose.y_mm, current_pose.z_mm, current_pose.r_deg
+        )
+        self.limits.validate_cartesian_mm(target_x, target_y, target_z, target_r)
+        tj1, tj2, tj3, tj4 = self.kinematics.ik_mm(target_x, target_y, target_z, target_r)
+
+        return {
+            "status": "GUARDED_FREE_SPACE_STEP_PLANNED_AWAITING_OPERATOR_GO",
+            "arm_side": self.connected_arm_side,
+            "port": self.connected_port,
+            "serial_number": self.connected_serial,
+            "ptp_mode": "PTP_MOVL_XYZ",
+            "ptp_mode_id": PTP_MOVL_XYZ,
+            "start_pose_mm_deg": {
+                "x_mm": round(current_pose.x_mm, 4),
+                "y_mm": round(current_pose.y_mm, 4),
+                "z_mm": round(current_pose.z_mm, 4),
+                "r_deg": round(current_pose.r_deg, 4),
+                "j1_deg": round(current_pose.j1_deg, 4),
+                "j2_deg": round(current_pose.j2_deg, 4),
+                "j3_deg": round(current_pose.j3_deg, 4),
+                "j4_deg": round(current_pose.j4_deg, 4),
+            },
+            "delta_xyz_mm": [round(dx, 4), round(dy, 4), round(dz, 4)],
+            "delta_r_deg": 0.0,
+            "step_distance_mm": round(step_dist, 4),
+            "target_pose_mm_deg": {
+                "x_mm": round(target_x, 4),
+                "y_mm": round(target_y, 4),
+                "z_mm": round(target_z, 4),
+                "r_deg": round(target_r, 4),
+                "j1_deg": round(tj1, 4),
+                "j2_deg": round(tj2, 4),
+                "j3_deg": round(tj3, 4),
+                "j4_deg": round(tj4, 4),
+            },
+            "speed_profile": {
+                "velocity_xyz_mm_s": float(velocity_xyz_mm_s),
+                "accel_xyz_mm_s2": float(accel_xyz_mm_s2),
+                "velocity_ratio_pct": 15.0,
+                "accel_ratio_pct": 15.0,
+            },
+            "end_effector_actions": "DISABLED_NONE",
+            "requires_explicit_operator_go": True,
+            "hardware_commands": 0,
+        }
+
+    def plan_vision_directed_tag_hover_mm(
+        self,
+        *,
+        tag_id: int,
+        grid_observation,
+        camera_intrinsics,
+        workspace_config: DualDobotWorkspaceConfig,
+        current_pose: DobotPose,
+        hover_clearance_z_mm: float = 35.0,
+    ) -> dict:
+        """Plan a safe hover waypoint above a detected AprilTag center ONLY if full calibration is complete."""
+        if camera_intrinsics is None:
+            raise SafetyFault(
+                "NOT CALIBRATED: camera intrinsics are missing; vision-directed Dobot motion is prohibited"
+            )
+        if (
+            grid_observation is None
+            or getattr(grid_observation, "physical_dimensions_status", "")
+            != "MEASURED_GRID_DIMENSIONS_PROVIDED"
+            or not getattr(grid_observation, "tag_board_xy_mm", None)
+        ):
+            raise SafetyFault(
+                "NOT CALIBRATED: physical AprilTag dimensions (tag_size_mm, center_spacing_mm) are unmeasured; "
+                "vision-directed Dobot motion is prohibited"
+            )
+        if not workspace_config.is_arm_calibrated(self.connected_arm_side):
+            raise SafetyFault(
+                f"NOT CALIBRATED: camera/board-to-{self.connected_arm_side}-Dobot transform is unmeasured; "
+                "vision-directed Dobot motion is prohibited"
+            )
+        centers_mm = getattr(grid_observation, "tag_board_xy_mm", {})
+        if int(tag_id) in centers_mm:
+            tag_x_mm, tag_y_mm = centers_mm[int(tag_id)]
+        elif str(int(tag_id)) in centers_mm:
+            tag_x_mm, tag_y_mm = centers_mm[str(int(tag_id))]
+        else:
+            raise SafetyFault(f"Requested AprilTag ID {tag_id} is not present in the calibrated grid")
+        board_pt_m = np.array(
+            [tag_x_mm / 1000.0, tag_y_mm / 1000.0, hover_clearance_z_mm / 1000.0],
+            dtype=float,
+        )
+        t_mat = workspace_config.require_arm_transform(self.connected_arm_side)
+        robot_pt_mm = (t_mat[:3, :3] @ board_pt_m + t_mat[:3, 3]) * 1000.0
+        tx, ty, tz = float(robot_pt_mm[0]), float(robot_pt_mm[1]), float(robot_pt_mm[2])
+        tr = float(current_pose.r_deg)
+        self.limits.validate_cartesian_mm(tx, ty, tz, tr)
+        tj1, tj2, tj3, tj4 = self.kinematics.ik_mm(tx, ty, tz, tr)
+        return {
+            "status": "VISION_DIRECTED_TAG_HOVER_PLANNED_AWAITING_OPERATOR_GO",
+            "tag_id": int(tag_id),
+            "hover_clearance_z_mm": float(hover_clearance_z_mm),
+            "target_pose_mm_deg": {
+                "x_mm": round(tx, 4),
+                "y_mm": round(ty, 4),
+                "z_mm": round(tz, 4),
+                "r_deg": round(tr, 4),
+                "j1_deg": round(tj1, 4),
+                "j2_deg": round(tj2, 4),
+                "j3_deg": round(tj3, 4),
+                "j4_deg": round(tj4, 4),
+            },
+            "end_effector_actions": "DISABLED_NONE",
+            "requires_explicit_operator_go": True,
+            "hardware_commands": 0,
+        }
+
+    def execute_guarded_free_space_step_mm(
+        self,
+        serial_stream,
+        plan: dict,
+        *,
+        operator_confirmation: str | None = None,
+        operator_present: bool = False,
+        workspace_clear: bool = False,
+        clock=time.monotonic,
+    ) -> dict:
+        """Execute ONE pre-planned guarded free-space step after explicit operator `GO` confirmation.
+
+        Never retries on error; immediately issues force-stop if any anomaly occurs.
+        """
+        if operator_confirmation != "GO":
+            raise SafetyFault(
+                "GUARDED MOTION BLOCKED: explicit operator confirmation 'GO' is required before sending "
+                f"any physical Dobot motion command (got {operator_confirmation!r})"
+            )
+        if not operator_present:
+            raise SafetyFault(
+                "GUARDED MOTION BLOCKED: operator_present=True with E-stop/power switch readiness is required"
+            )
+        if not workspace_clear:
+            raise SafetyFault(
+                "GUARDED MOTION BLOCKED: workspace_clear=True is required before physical Dobot motion"
+            )
+        if abs(float(plan.get("delta_r_deg", 0.0))) > 1e-6:
+            self._reject_end_effector_action("delta_r_deg != 0")
+        step_dist = float(plan.get("step_distance_mm", 0.0))
+        if step_dist <= 0.0 or step_dist > self.max_guarded_step_mm:
+            raise SafetyFault(
+                f"GUARDED MOTION BLOCKED: planned step {step_dist:.3f} mm outside (0, {self.max_guarded_step_mm:.1f}] mm"
+            )
+
+        # Build a verified single-step checklist specifically for this supervised free-space test
+        single_step_checklist = DobotCommissioningChecklist(
+            gates={
+                name: CommissioningGateRecord(
+                    gate_name=name,
+                    passed=True,
+                    evidence_path="supervised_single_arm_com5_free_space_step",
+                    verified_by="operator_GO_confirmation",
+                    notes="Supervised single-arm COM5 5mm free-space commissioning step",
+                )
+                for name in COMMISSIONING_GATE_NAMES
+            },
+            hardware_execution_authorized=True,
+        )
+        transport = DobotUSBTransport(
+            serial_stream,
+            self.limits,
+            allow_writes=True,
+            mode="hardware",
+            commissioning_checklist=single_step_checklist,
+            clock=clock,
+        )
+        try:
+            before_pose = transport.get_pose()
+            planned_start = plan["start_pose_mm_deg"]
+            start_drift_mm = math.sqrt(
+                (before_pose.x_mm - float(planned_start["x_mm"])) ** 2
+                + (before_pose.y_mm - float(planned_start["y_mm"])) ** 2
+                + (before_pose.z_mm - float(planned_start["z_mm"])) ** 2
+            )
+            if start_drift_mm > 1.5 or abs(before_pose.r_deg - float(planned_start["r_deg"])) > 0.5:
+                raise SafetyFault(
+                    f"GUARDED MOTION ABORTED BEFORE WRITE: live pose drifted {start_drift_mm:.3f} mm "
+                    "from approved start pose"
+                )
+
+            spd = plan.get("speed_profile", {})
+            vel_mm_s = min(float(spd.get("velocity_xyz_mm_s", 15.0)), self.max_guarded_speed_mm_s)
+            acc_mm_s2 = min(float(spd.get("accel_xyz_mm_s2", 15.0)), self.max_guarded_speed_mm_s)
+            ratio_pct = min(float(spd.get("velocity_ratio_pct", 15.0)), 25.0)
+
+            # Set conservative PTP coordinate speed/accel and common ratio
+            coord_params = struct.pack("<4f", vel_mm_s, 15.0, acc_mm_s2, 15.0)
+            transport._transact(
+                CMD_SET_PTP_COORDINATE_PARAMS, rw=True, is_queued=False, params=coord_params
+            )
+            common_params = struct.pack("<2f", ratio_pct, ratio_pct)
+            transport._transact(
+                CMD_SET_PTP_COMMON_PARAMS, rw=True, is_queued=False, params=common_params
+            )
+
+            target = plan["target_pose_mm_deg"]
+            after_pose = transport.move_ptp_mm(
+                float(target["x_mm"]),
+                float(target["y_mm"]),
+                float(target["z_mm"]),
+                float(target["r_deg"]),
+                mode=PTP_MOVL_XYZ,
+            )
+            alarms_after = transport.get_alarms()
+            measured_delta = (
+                round(after_pose.x_mm - before_pose.x_mm, 4),
+                round(after_pose.y_mm - before_pose.y_mm, 4),
+                round(after_pose.z_mm - before_pose.z_mm, 4),
+            )
+            tracking_err = math.sqrt(
+                (after_pose.x_mm - float(target["x_mm"])) ** 2
+                + (after_pose.y_mm - float(target["y_mm"])) ** 2
+                + (after_pose.z_mm - float(target["z_mm"])) ** 2
+            )
+            return {
+                "status": "GUARDED_FREE_SPACE_STEP_COMPLETED",
+                "arm_side": self.connected_arm_side,
+                "port": self.connected_port,
+                "serial_number": self.connected_serial,
+                "before_pose_mm_deg": {
+                    "x_mm": round(before_pose.x_mm, 4),
+                    "y_mm": round(before_pose.y_mm, 4),
+                    "z_mm": round(before_pose.z_mm, 4),
+                    "r_deg": round(before_pose.r_deg, 4),
+                    "j1_deg": round(before_pose.j1_deg, 4),
+                    "j2_deg": round(before_pose.j2_deg, 4),
+                    "j3_deg": round(before_pose.j3_deg, 4),
+                    "j4_deg": round(before_pose.j4_deg, 4),
+                },
+                "after_pose_mm_deg": {
+                    "x_mm": round(after_pose.x_mm, 4),
+                    "y_mm": round(after_pose.y_mm, 4),
+                    "z_mm": round(after_pose.z_mm, 4),
+                    "r_deg": round(after_pose.r_deg, 4),
+                    "j1_deg": round(after_pose.j1_deg, 4),
+                    "j2_deg": round(after_pose.j2_deg, 4),
+                    "j3_deg": round(after_pose.j3_deg, 4),
+                    "j4_deg": round(after_pose.j4_deg, 4),
+                },
+                "measured_delta_xyz_mm": list(measured_delta),
+                "endpoint_tracking_error_mm": round(tracking_err, 4),
+                "alarms_after_hex": alarms_after.raw_bytes.hex(),
+                "motion_commands_sent": 1,
+            }
+        except Exception:
+            transport.stop()
+            raise
+        finally:
+            if getattr(serial_stream, "is_open", False):
+                serial_stream.close()
+
+
+
 

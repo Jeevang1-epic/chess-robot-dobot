@@ -1375,4 +1375,229 @@ def test_commissioning_checklist_gates_fail_closed_without_evidence():
         )
 
 
+def test_temporary_4x4_apriltag_grid_observation_and_uncalibrated_guard():
+    from chess_robot_hardware.camera_pipeline import (
+        TEMPORARY_VISION_KIT_TAG_IDS,
+        analyze_apriltag_frame,
+        observe_temporary_apriltag_grid,
+    )
+
+    assert TEMPORARY_VISION_KIT_TAG_IDS == tuple(range(181, 197))
+
+    # Render a synthetic image with the exact 4x4 grid arrangement observed on the MVS camera:
+    # Row 0: [184, 188, 192, 196]
+    # Row 1: [183, 187, 191, 195]
+    # Row 2: [182, 186, 190, 194]
+    # Row 3: [181, 185, 189, 193]
+    expected_grid = (
+        (184, 188, 192, 196),
+        (183, 187, 191, 195),
+        (182, 186, 190, 194),
+        (181, 185, 189, 193),
+    )
+    canvas = np.full((1500, 1800), 240, dtype=np.uint8)
+    for r_idx, row_ids in enumerate(expected_grid):
+        for c_idx, tid in enumerate(row_ids):
+            tile = render_apriltag_36h11(tid, cell_px=18)
+            y0 = 100 + r_idx * 340
+            x0 = 150 + c_idx * 340
+            canvas[y0 : y0 + tile.shape[0], x0 : x0 + tile.shape[1]] = tile
+
+    rep = analyze_apriltag_frame(canvas, timestamp_s=1.0, frame_index=0)
+    assert rep.detected_count == 16
+
+    # Without measured physical dimensions, status must remain NOT_CALIBRATED_MISSING_PHYSICAL_DIMENSIONS
+    obs_uncal = observe_temporary_apriltag_grid(rep.markers)
+    assert obs_uncal.detected_tag_ids == tuple(range(181, 197))
+    assert obs_uncal.missing_tag_ids == ()
+    assert obs_uncal.grid_id_matrix == expected_grid
+    assert obs_uncal.physical_dimensions_status == "NOT_CALIBRATED_MISSING_PHYSICAL_DIMENSIONS"
+    assert obs_uncal.tag_board_xy_mm is None
+
+    # With measured physical dimensions, millimeter coordinates are populated
+    obs_cal = observe_temporary_apriltag_grid(
+        rep.markers, tag_size_mm=24.0, center_spacing_mm=34.0
+    )
+    assert obs_cal.physical_dimensions_status == "MEASURED_GRID_DIMENSIONS_PROVIDED"
+    assert obs_cal.tag_board_xy_mm[184] == (0.0, 0.0)
+    assert obs_cal.tag_board_xy_mm[196] == (102.0, 0.0)
+    assert obs_cal.tag_board_xy_mm[181] == (0.0, 102.0)
+    assert obs_cal.tag_board_xy_mm[193] == (102.0, 102.0)
+
+
+def test_single_dobot_com5_commissioning_controller_and_guarded_5mm_step():
+    from chess_robot_hardware.camera_pipeline import (
+        CameraIntrinsics,
+        TemporaryAprilTagGridObservation,
+    )
+    from chess_robot_hardware.dobot_adapter import (
+        DobotPose,
+        SingleDobotCommissioningController,
+    )
+
+    # Attempting to instantiate with has_functional_end_effector=True must fail closed
+    with pytest.raises(SafetyFault, match="END-EFFECTOR DISABLED"):
+        SingleDobotCommissioningController(has_functional_end_effector=True)
+
+    ctrl = SingleDobotCommissioningController(connected_port="COM5")
+    assert ctrl.has_functional_end_effector is False
+
+    # All gripper, suction, servo, grasp, release, and J4 rotation commands must fail closed
+    for method in (
+        ctrl.set_gripper,
+        ctrl.set_suction,
+        ctrl.set_servo,
+        ctrl.grasp,
+        ctrl.release,
+        ctrl.rotate_j4,
+    ):
+        with pytest.raises(SafetyFault, match="END-EFFECTOR DISABLED"):
+            method()
+
+    # Live read-only inspection on MockDobotSerial matching real COM5 pose
+    sim = MockDobotSerial(
+        ctrl.limits,
+        initial_xyz_mm=(113.7452, 182.5718, 13.6217),
+        initial_r_deg=58.0757,
+        device_sn="598C001199",
+        device_name="LeftDobot",
+    )
+    ro_report = ctrl.inspect_readonly_status(sim, clock=sim.clock)
+    assert ro_report["status"] == "SINGLE_ARM_COM5_READONLY_COMMISSIONED"
+    assert ro_report["connected_arm"]["port"] == "COM5"
+    assert ro_report["connected_arm"]["expected_serial_number"] == "598C001199"
+    assert ro_report["connected_arm"]["end_effector_commands_enabled"] is False
+    assert ro_report["disconnected_arm"]["historical_port"] == "COM6"
+    assert ro_report["disconnected_arm"]["connection_state"] == "DISCONNECTED"
+    assert ro_report["disconnected_arm"]["available_for_planning"] is False
+    assert ro_report["write_commands_sent"] == 0
+    assert ro_report["motion_commands_sent"] == 0
+
+    live_pose = DobotPose(
+        113.7452,
+        182.5718,
+        13.6217,
+        58.0757,
+        58.0757,
+        24.8224,
+        47.8049,
+        0.0,
+        0.0,
+        0.01,
+    )
+
+    # Rejects wrist rotation or step > 10 mm
+    with pytest.raises(SafetyFault, match="END-EFFECTOR DISABLED"):
+        ctrl.plan_guarded_free_space_step_mm(live_pose, delta_r_deg=2.0)
+    with pytest.raises(SafetyFault, match="must be in"):
+        ctrl.plan_guarded_free_space_step_mm(live_pose, delta_xyz_mm=(0.0, 0.0, 15.0))
+
+    # Plans the exact +5.0 mm upward free-space move
+    plan = ctrl.plan_guarded_free_space_step_mm(
+        live_pose, delta_xyz_mm=(0.0, 0.0, 5.0), velocity_xyz_mm_s=15.0, accel_xyz_mm_s2=15.0
+    )
+    assert plan["status"] == "GUARDED_FREE_SPACE_STEP_PLANNED_AWAITING_OPERATOR_GO"
+    assert plan["step_distance_mm"] == 5.0
+    assert plan["target_pose_mm_deg"]["z_mm"] == pytest.approx(18.6217, abs=1e-3)
+    assert plan["requires_explicit_operator_go"] is True
+    assert plan["hardware_commands"] == 0
+
+    # Vision-directed hover must fail closed until intrinsics + tag dimensions + robot transform are calibrated
+    uncal_ws = DualDobotWorkspaceConfig()
+    with pytest.raises(SafetyFault, match="NOT CALIBRATED: camera intrinsics"):
+        ctrl.plan_vision_directed_tag_hover_mm(
+            tag_id=184,
+            grid_observation=None,
+            camera_intrinsics=None,
+            workspace_config=uncal_ws,
+            current_pose=live_pose,
+        )
+
+    intr = CameraIntrinsics(
+        camera_id="mvs_cam",
+        resolution_wh=(2592, 1944),
+        camera_matrix_K=((2800.0, 0.0, 1296.0), (0.0, 2800.0, 972.0), (0.0, 0.0, 1.0)),
+        distortion_coeffs=(0.0, 0.0, 0.0, 0.0, 0.0),
+        reprojection_error_px=0.25,
+        observation_count=5,
+        provenance="measured_calibrated",
+    )
+    uncal_grid = TemporaryAprilTagGridObservation(
+        rows=4,
+        cols=4,
+        expected_tag_ids=tuple(range(181, 197)),
+        detected_tag_ids=tuple(range(181, 197)),
+        missing_tag_ids=(),
+        grid_id_matrix=(
+            (184, 188, 192, 196),
+            (183, 187, 191, 195),
+            (182, 186, 190, 194),
+            (181, 185, 189, 193),
+        ),
+        tag_grid_rc={184: (0, 0)},
+        tag_centers_uv={184: (500.0, 200.0)},
+        tag_orientations_deg={184: 0.0},
+        tag_side_lengths_px={184: 243.0},
+        mean_tag_side_px=243.0,
+        mean_pitch_u_px=345.0,
+        mean_pitch_v_px=347.0,
+        physical_dimensions_status="NOT_CALIBRATED_MISSING_PHYSICAL_DIMENSIONS",
+        tag_board_xy_mm=None,
+    )
+    with pytest.raises(SafetyFault, match="NOT CALIBRATED: physical AprilTag dimensions"):
+        ctrl.plan_vision_directed_tag_hover_mm(
+            tag_id=184,
+            grid_observation=uncal_grid,
+            camera_intrinsics=intr,
+            workspace_config=uncal_ws,
+            current_pose=live_pose,
+        )
+
+    # Guarded execution must block without explicit operator 'GO', operator_present=True, and workspace_clear=True
+    sim_exec = MockDobotSerial(
+        ctrl.limits,
+        initial_xyz_mm=(113.7452, 182.5718, 13.6217),
+        initial_r_deg=58.0757,
+        device_sn="598C001199",
+        device_name="LeftDobot",
+    )
+    with pytest.raises(SafetyFault, match="explicit operator confirmation 'GO' is required"):
+        ctrl.execute_guarded_free_space_step_mm(
+            sim_exec,
+            plan,
+            operator_confirmation="yes",
+            operator_present=True,
+            workspace_clear=True,
+            clock=sim_exec.clock,
+        )
+    assert len(sim_exec.frames_received) == 0
+
+    with pytest.raises(SafetyFault, match="operator_present=True"):
+        ctrl.execute_guarded_free_space_step_mm(
+            sim_exec,
+            plan,
+            operator_confirmation="GO",
+            operator_present=False,
+            workspace_clear=True,
+            clock=sim_exec.clock,
+        )
+    assert len(sim_exec.frames_received) == 0
+
+    # When explicit 'GO', operator_present=True, and workspace_clear=True are all provided, executes the single 5 mm step
+    exec_res = ctrl.execute_guarded_free_space_step_mm(
+        sim_exec,
+        plan,
+        operator_confirmation="GO",
+        operator_present=True,
+        workspace_clear=True,
+        clock=sim_exec.clock,
+    )
+    assert exec_res["status"] == "GUARDED_FREE_SPACE_STEP_COMPLETED"
+    assert exec_res["motion_commands_sent"] == 1
+    assert exec_res["after_pose_mm_deg"]["z_mm"] == pytest.approx(18.6217, abs=1e-2)
+    assert exec_res["measured_delta_xyz_mm"][2] == pytest.approx(5.0, abs=1e-2)
+    assert exec_res["endpoint_tracking_error_mm"] < 0.05
+
+
+
 

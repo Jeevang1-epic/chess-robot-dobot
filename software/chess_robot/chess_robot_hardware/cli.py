@@ -17,6 +17,7 @@ from .camera_pipeline import (
     cv2,
     draw_apriltag_overlay,
     localize_board_with_layout,
+    observe_temporary_apriltag_grid,
     render_synthetic_overhead_board,
     save_png_image,
 )
@@ -27,6 +28,7 @@ from .dobot_adapter import (
     DobotUSBTransport,
     DualDobotPerceptionMapper,
     MockDobotSerial,
+    SingleDobotCommissioningController,
     check_dobot_readonly_connection,
     discover_dual_dobot_arms,
 )
@@ -46,6 +48,9 @@ def run_camera_verification(
     board_layout_path: Path | None = None,
     capture_factory=None,
     finalize_only: bool = False,
+    temp_grid_4x4: bool = False,
+    tag_size_mm: float | None = None,
+    center_spacing_mm: float | None = None,
 ) -> dict:
     """Run live or headless AprilTag tag36h11 camera verification without touching any robot hardware.
 
@@ -99,10 +104,14 @@ def run_camera_verification(
     termination_reason = "finalize_existing_log" if finalize_only else "end_of_stream"
     limit = max_frames if max_frames > 0 else (1 if config.source_type == "image" else 0)
     win_name = "Dobot AprilTag tag36h11 Verification (S=Screenshot, Q=Quit)"
+    mvs_device_dict: dict | None = None
+    last_grid_observation = None
 
     if not finalize_only:
         source = CameraSource(config, capture_factory=capture_factory)
         source.open()
+        if source.mvs_device_info is not None:
+            mvs_device_dict = source.mvs_device_info.to_dict()
         try:
             with detections_jsonl.open("a", encoding="utf-8") as log_fp:
                 while True:
@@ -140,6 +149,12 @@ def run_camera_verification(
                         calibration_status=calibration_status,
                         board_localization_status=board_loc_status,
                     )
+                    if temp_grid_4x4 and report.detected_count > 0:
+                        last_grid_observation = observe_temporary_apriltag_grid(
+                            report.markers,
+                            tag_size_mm=tag_size_mm,
+                            center_spacing_mm=center_spacing_mm,
+                        )
                     for m in report.markers:
                         key = str(m.marker_id)
                         per_tag_counts[key] = per_tag_counts.get(key, 0) + 1
@@ -220,6 +235,10 @@ def run_camera_verification(
         "marker_family": "tag36h11",
         "opencv_dictionary": "cv2.aruco.DICT_APRILTAG_36h11",
         "source_type": config.source_type,
+        "mvs_camera_device": mvs_device_dict,
+        "temporary_apriltag_grid_4x4": (
+            last_grid_observation.to_dict() if last_grid_observation is not None else None
+        ),
         "frames_processed": len(frame_reports),
         "unique_tags_detected": sorted(int(k) for k in per_tag_counts.keys()),
         "per_tag_detection_counts": per_tag_counts,
@@ -281,6 +300,13 @@ def main():
     vcam = commands.add_parser("verify-camera")
     vcam.add_argument("--camera-index", type=int, default=0)
     vcam.add_argument("--windows-camera", action="store_true")
+    vcam.add_argument("--mvs-camera", action="store_true")
+    vcam.add_argument("--mvs-serial", default=None)
+    vcam.add_argument("--exposure-us", type=float, default=20000.0)
+    vcam.add_argument("--gain-db", type=float, default=8.0)
+    vcam.add_argument("--temp-grid-4x4", action="store_true")
+    vcam.add_argument("--tag-size-mm", type=float, default=None)
+    vcam.add_argument("--center-spacing-mm", type=float, default=None)
     vcam.add_argument("--image", "--image-path", dest="image", type=Path, default=None)
     vcam.add_argument("--video", type=Path, default=None)
     vcam.add_argument("--width", type=int, default=640)
@@ -326,6 +352,14 @@ def main():
         help="Run read-only connection check against dual MockDobotSerial streams",
     )
     ro_dobots.add_argument("--output", type=Path, required=True)
+    com5_ro = commands.add_parser("commission-com5-readonly")
+    com5_ro.add_argument(
+        "--mock",
+        action="store_true",
+        help="Run single-arm COM5 commissioning check against MockDobotSerial",
+    )
+    com5_ro.add_argument("--port", default="COM5")
+    com5_ro.add_argument("--output", type=Path, required=True)
     checklist_cmd = commands.add_parser("commissioning-checklist")
     checklist_cmd.add_argument(
         "--checklist",
@@ -388,6 +422,9 @@ def main():
         elif args.video is not None:
             src_type = "video"
             in_path = args.video
+        elif args.mvs_camera:
+            src_type = "mvs"
+            in_path = None
         elif args.windows_camera:
             src_type = "windows_webcam"
             in_path = None
@@ -404,6 +441,9 @@ def main():
             backend=args.backend,
             output_dir=args.output,
             record_frames=args.record_frames,
+            exposure_time_us=args.exposure_us,
+            gain_db=args.gain_db,
+            mvs_serial_number=args.mvs_serial,
         )
         save_scr = (
             True
@@ -419,6 +459,9 @@ def main():
             intrinsics_path=args.intrinsics,
             board_layout_path=args.board_layout,
             finalize_only=args.finalize_only,
+            temp_grid_4x4=args.temp_grid_4x4,
+            tag_size_mm=args.tag_size_mm,
+            center_spacing_mm=args.center_spacing_mm,
         )
         print(json.dumps(result, indent=2))
         return
@@ -484,6 +527,43 @@ def main():
             "write_commands_sent": 0,
             "hardware_commands": 0,
         }
+    elif args.command == "commission-com5-readonly":
+        ctrl = SingleDobotCommissioningController(connected_port=args.port)
+        if args.mock:
+            sim_stream = MockDobotSerial(
+                ctrl.limits,
+                initial_xyz_mm=(113.7452, 182.5718, 13.6217),
+                initial_r_deg=58.0757,
+                device_sn="598C001199",
+                device_name="LeftDobot",
+            )
+            ro_status = ctrl.inspect_readonly_status(
+                sim_stream, clock=sim_stream.clock
+            )
+            from .dobot_adapter import DobotPose
+
+            p = ro_status["connected_arm"]["telemetry"]["pose_mm_deg"]
+            live_pose = DobotPose(
+                p["x_mm"],
+                p["y_mm"],
+                p["z_mm"],
+                p["r_deg"],
+                p["j1_deg"],
+                p["j2_deg"],
+                p["j3_deg"],
+                p["j4_deg"],
+                0.0,
+                0.01,
+            )
+            step_plan = ctrl.plan_guarded_free_space_step_mm(
+                live_pose, delta_xyz_mm=(0.0, 0.0, 5.0)
+            )
+            ro_status["guarded_free_space_5mm_plan"] = step_plan
+            result = ro_status
+        else:
+            raise SafetyFault(
+                "commission-com5-readonly requires --mock in offline CLI mode or an injected live serial stream"
+            )
     elif args.command == "commissioning-checklist":
         checklist = DobotCommissioningChecklist.from_json(args.checklist)
         result = checklist.summary()
