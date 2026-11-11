@@ -89,7 +89,9 @@ def run_camera_verification(
                 continue
             existing_rep = json.loads(line)
             frame_reports.append(existing_rep)
-            for tid in existing_rep.get("tag_ids", []):
+            for tid in existing_rep.get(
+                "tag_ids", existing_rep.get("detected_tag_ids", [])
+            ):
                 key = str(int(tid))
                 per_tag_counts[key] = per_tag_counts.get(key, 0) + 1
 

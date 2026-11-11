@@ -42,6 +42,7 @@ class AutonomousCoordinator:
         self.max_observation_age_s = float(max_observation_age_s)
         self.minimum_confidence = float(minimum_confidence)
         self.blocked = False
+        self.hardware_commands = 0
 
     def run_turn(self, *, uci_override: str | None = None) -> dict:
         if self.blocked:
@@ -297,6 +298,7 @@ class DualDobotAutonomousCoordinator:
         self.max_observation_age_s = float(max_observation_age_s)
         self.minimum_confidence = float(minimum_confidence)
         self.blocked = False
+        self.hardware_commands = 0
 
     def _driver_for(self, arm_side: str) -> DobotDriver:
         return self.left_driver if arm_side == "left" else self.right_driver
@@ -684,18 +686,18 @@ def build_synthetic_dual_dobot_demo_system(
 
     t_left = np.array(
         [
-            [1.0, 0.0, 0.0, 0.215],
+            [1.0, 0.0, 0.0, 0.230],
             [0.0, 1.0, 0.0, 0.015],
-            [0.0, 0.0, 1.0, -0.020],
+            [0.0, 0.0, 1.0, -0.025],
             [0.0, 0.0, 0.0, 1.0],
         ],
         dtype=float,
     )
     t_right = np.array(
         [
-            [1.0, 0.0, 0.0, 0.215],
+            [1.0, 0.0, 0.0, 0.230],
             [0.0, 1.0, 0.0, -0.015],
-            [0.0, 0.0, 1.0, -0.020],
+            [0.0, 0.0, 1.0, -0.025],
             [0.0, 0.0, 0.0, 1.0],
         ],
         dtype=float,

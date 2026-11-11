@@ -826,3 +826,553 @@ def test_cli_verify_camera_headless_and_screenshot(tmp_path):
     assert summary["serial_connections_opened"] == 0
 
 
+def test_apriltag_identity_registry_disjoint_sets_and_validation():
+    from chess_robot_hardware.camera_pipeline import (
+        AprilTagIdentityRegistry,
+        PieceTagRecord,
+        build_synthetic_starting_apriltag_registry,
+    )
+
+    registry, sq_to_tag = build_synthetic_starting_apriltag_registry()
+    assert len(registry.board_corner_ids) == 4
+    assert len(registry.piece_tags) == 32
+    assert set(registry.board_corner_ids.values()).isdisjoint(registry.piece_tags.keys())
+    assert len(sq_to_tag) == 32
+    assert registry.lookup_piece(sq_to_tag["e2"]).color == "white"
+    assert registry.lookup_piece(sq_to_tag["e7"]).color == "black"
+
+    # Overlapping corner and piece tag IDs must fail closed
+    with pytest.raises(SafetyFault, match="both fixed board corners and movable pieces"):
+        AprilTagIdentityRegistry(
+            board_corner_ids={"a1": 173, "h1": 174, "h8": 175, "a8": 176},
+            piece_tags={
+                173: PieceTagRecord(
+                    tag_id=173,
+                    symbol="P",
+                    color="white",
+                    piece_type="pawn",
+                    starting_square="a2",
+                )
+            },
+            provenance="synthetic_test_fixture",
+        )
+
+    # Unverified provenance must fail closed
+    with pytest.raises(SafetyFault, match="NOT CALIBRATED"):
+        AprilTagIdentityRegistry(
+            board_corner_ids={"a1": 173, "h1": 174, "h8": 175, "a8": 176},
+            piece_tags=registry.piece_tags,
+            provenance="unverified_guess",
+        )
+
+    # Mismatched color vs case of symbol must fail closed
+    with pytest.raises(SafetyFault, match="Conflicting piece color"):
+        PieceTagRecord(
+            tag_id=190,
+            symbol="P",
+            color="black",
+            piece_type="pawn",
+            starting_square="a2",
+        )
+
+    # Unregistered tag ID or corner tag used as piece tag must fail closed
+    with pytest.raises(SafetyFault, match="fixed board-reference corner tag"):
+        registry.lookup_piece(173)
+    with pytest.raises(SafetyFault, match="not registered"):
+        registry.lookup_piece(999)
+
+
+def test_dry_run_safety_boundary_blocks_non_mock_transports_and_uncommissioned_hardware(dobot_fixture):
+    from chess_robot_hardware.dobot_adapter import (
+        DobotCommissioningChecklist,
+    )
+
+    _, planner, dobot_limits = dobot_fixture
+
+    class _FakeOSHardwareSerial:
+        """Simulates a real OS serial port object (not MockDobotSerial, exposes fileno)."""
+
+        is_open = True
+
+        def fileno(self) -> int:
+            return 42
+
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def read(self, size: int = 1) -> bytes:
+            return b""
+
+        def close(self) -> None:
+            self.is_open = False
+
+    fake_os_serial = _FakeOSHardwareSerial()
+
+    # 1. Dry-run mode in DobotUSBTransport must block writes on non-MockDobotSerial streams
+    with pytest.raises(SafetyFault, match="DRY-RUN SAFETY BOUNDARY VIOLATION"):
+        DobotUSBTransport(fake_os_serial, dobot_limits, allow_writes=True, mode="dry_run")
+
+    # 2. Hardware mode with allow_writes=True must be locked unless a verified DobotCommissioningChecklist passes all 8 gates
+    with pytest.raises(SafetyFault, match="HARDWARE WRITE LOCKED"):
+        DobotUSBTransport(fake_os_serial, dobot_limits, allow_writes=True, mode="hardware")
+
+    incomplete_checklist = DobotCommissioningChecklist.default_uncalibrated()
+    with pytest.raises(SafetyFault, match="HARDWARE COMMISSIONING INCOMPLETE"):
+        DobotUSBTransport(
+            fake_os_serial,
+            dobot_limits,
+            allow_writes=True,
+            mode="hardware",
+            commissioning_checklist=incomplete_checklist,
+        )
+
+    # 3. Even if a MockDobotSerial is mutated after init to lose its mock marker or gain a fileno(),
+    # DobotDriver(mode='dry_run') blocks waypoint execution before any packet is sent.
+    board = chess.Board()
+    serial_sim = MockDobotSerial(dobot_limits)
+    transport = DobotUSBTransport(
+        serial_sim, dobot_limits, allow_writes=True, mode="dry_run", clock=serial_sim.clock
+    )
+    driver = DobotDriver(
+        transport, board, planner, end_effector_type="suction", mode="dry_run"
+    )
+    serial_sim._is_mock_dobot_serial = False
+    with pytest.raises(SafetyFault, match="DRY-RUN SAFETY BOUNDARY VIOLATION"):
+        driver.execute_stage_point(np.array([0.20, 0.0, 0.05]), None)
+
+
+def test_windows_usb_serial_discovery_and_readonly_connection_check():
+    from chess_robot_hardware.dobot_adapter import (
+        CMD_SET_PTP_CMD,
+        ReadOnlySerialGuard,
+        check_dobot_readonly_connection,
+        discover_dual_dobot_arms,
+        encode_packet,
+        enumerate_dobot_serial_devices,
+    )
+
+    class _FakePySerialPortInfo:
+        def __init__(self, device, description, hwid, vid=0x1A86, pid=0x55D4, serial_number=None, location=None):
+            self.device = device
+            self.name = device
+            self.description = description
+            self.hwid = hwid
+            self.vid = vid
+            self.pid = pid
+            self.serial_number = serial_number
+            self.location = location
+            self.manufacturer = "wch.cn"
+            self.product = "USB-Enhanced-SERIAL CH9102"
+
+    # Simulate Windows pyserial enumeration where serial number is embedded in USB hwid string
+    # and Windows reassigned COM5/COM6 to COM11/COM12
+    fake_ports = [
+        _FakePySerialPortInfo(
+            "COM11",
+            "USB-Enhanced-SERIAL CH9102 (COM11)",
+            "USB VID:PID=1A86:55D4 SER=598C001199 LOCATION=1-2",
+            location="1-2",
+        ),
+        _FakePySerialPortInfo(
+            "COM12",
+            "USB-Enhanced-SERIAL CH9102 (COM12)",
+            "USB VID:PID=1A86:55D4 SER=58E9040942 LOCATION=1-3",
+            location="1-3",
+        ),
+    ]
+    enumerated = enumerate_dobot_serial_devices(
+        comports_provider=lambda: fake_ports,
+        dev_root=Path("/nonexistent_dev_root"),
+    )
+    assert len(enumerated) == 2
+    disc = discover_dual_dobot_arms(
+        comports_provider=lambda: fake_ports,
+        strict=True,
+    )
+    assert disc["status"] == "DUAL_DOBOT_USB_SERIAL_DISCOVERED"
+    assert disc["both_arms_discovered"] is True
+    assert disc["left_arm"]["resolved_port"] == "COM11"
+    assert disc["left_arm"]["port_reassigned_from_historical"] is True
+    assert disc["right_arm"]["resolved_port"] == "COM12"
+    assert disc["right_arm"]["port_reassigned_from_historical"] is True
+    assert disc["serial_connections_opened"] == 0
+    assert disc["hardware_commands"] == 0
+
+    # Read-only connection check must read pose/alarms/queue index and close stream with 0 writes
+    limits = DobotLimits()
+    sim = MockDobotSerial(limits, initial_xyz_mm=(210.0, 5.0, 80.0), initial_r_deg=1.5)
+    ro_report = check_dobot_readonly_connection(
+        "COM11",
+        sim,
+        arm_side="left",
+        expected_serial="598C001199",
+        limits=limits,
+        clock=sim.clock,
+    )
+    assert ro_report["status"] == "READ_ONLY_CONNECTION_VERIFIED"
+    assert ro_report["write_commands_sent"] == 0
+    assert ro_report["motion_commands_sent"] == 0
+    assert ro_report["read_queries_sent"] >= 3
+    assert sim.is_open is False
+
+    # ReadOnlySerialGuard must immediately block any write/queued command packet
+    sim2 = MockDobotSerial(limits)
+    guard = ReadOnlySerialGuard(sim2)
+    ptp_pkt = encode_packet(
+        CMD_SET_PTP_CMD,
+        rw=True,
+        is_queued=True,
+        params=b"\x01" + b"\x00" * 16,
+    )
+    with pytest.raises(SafetyFault, match="READ-ONLY CONNECTION CHECK GUARD"):
+        guard.write(ptp_pkt)
+    assert guard.blocked_writes == 1
+
+
+def test_dual_dobot_task_allocation_ownership_relay_obstacles_and_tcp_calibration():
+    from chess_robot_hardware.coordinator import build_synthetic_dual_dobot_demo_system
+    from chess_robot_hardware.dobot_adapter import (
+        DualDobotPerceptionMapper,
+        DualDobotWorkspaceConfig,
+        DualDobotWorkspaceOwnership,
+        ToolCenterPointOffset,
+        WorkspaceObstacle,
+        calibrate_board_to_robot_arm,
+    )
+    from chess_robot_hardware.chess_logic import MoveIntent, Transfer
+
+    # 1. 2D-only board calibration points must be rejected (never assume flat 2D observation gives 3D geometry)
+    pts_2d = [[0.0, 0.0], [0.1, 0.0], [0.0, 0.1]]
+    pts_3d = [[0.2, 0.0, 0.0], [0.3, 0.0, 0.0], [0.2, 0.1, 0.0]]
+    with pytest.raises(SafetyFault, match="3D"):
+        calibrate_board_to_robot_arm(
+            pts_2d,
+            pts_3d,
+            heldout_board_3d_m=[[0.05, 0.05, 0.0], [0.1, 0.1, 0.0]],
+            heldout_base_3d_m=[[0.25, 0.05, 0.0], [0.3, 0.1, 0.0]],
+            arm_side="left",
+        )
+
+    # Coplanar board points with held-out 3D verification succeed; uncalibrated TCP fails closed
+    board_pts = [[0.0, 0.0, 0.0], [0.14, 0.0, 0.0], [0.0, 0.14, 0.0], [0.14, 0.14, 0.0]]
+    base_pts = [[0.18, -0.07, -0.01], [0.32, -0.07, -0.01], [0.18, 0.07, -0.01], [0.32, 0.07, -0.01]]
+    ho_board = [[0.04, 0.04, 0.0], [0.10, 0.10, 0.0]]
+    ho_base = [[0.22, -0.03, -0.01], [0.28, 0.03, -0.01]]
+    cal_res = calibrate_board_to_robot_arm(
+        board_pts,
+        base_pts,
+        heldout_board_3d_m=ho_board,
+        heldout_base_3d_m=ho_base,
+        max_error_m=0.002,
+        arm_side="left",
+        provenance="measured_calibrated",
+    )
+    assert cal_res["provenance"] == "measured_calibrated"
+    t_mat = np.array(cal_res["base_left_T_board"], dtype=float)
+
+    uncal_tcp = ToolCenterPointOffset()
+    with pytest.raises(SafetyFault, match="NOT CALIBRATED"):
+        uncal_tcp.require_calibrated()
+
+    cal_tcp = ToolCenterPointOffset(
+        end_effector_type="suction",
+        radial_offset_mm=59.7,
+        z_offset_mm=-12.0,
+        wrist_r_offset_deg=5.0,
+        provenance="measured_calibrated",
+    )
+    ws = DualDobotWorkspaceConfig(
+        base_left_T_board=t_mat,
+        base_right_T_board=t_mat,
+        left_tcp_offset=cal_tcp,
+        right_tcp_offset=cal_tcp,
+        provenance="measured_calibrated",
+    )
+    mapper = DualDobotPerceptionMapper(ws)
+    pt_mm, r_deg = mapper.board_to_robot_tcp_mm("left", [0.0, 0.0, 0.0])
+    assert pt_mm == pytest.approx([180.0, -70.0, -10.0])
+    assert r_deg == pytest.approx(5.0)
+
+    # 2. Cross-court move (c1 -> f4) automatically decomposes into a two-arm relay via a free shared square
+    from chess_robot_hardware.chess_logic import legal_intent
+
+    demo = build_synthetic_dual_dobot_demo_system(
+        fen="rnbqkbnr/pppppppp/8/8/8/3P4/PPP1PPPP/RNBQKBNR w KQkq - 0 1"
+    )
+    dual_planner = demo["dual_planner"]
+    board = demo["coordinator"].board
+    intent_relay = legal_intent(board, "c1f4")
+    relay_plan = dual_planner.plan_turn(intent_relay, occupancy(board))
+    assert len(relay_plan.assignments) == 2
+    assert relay_plan.assignments[0].assigned_arm == "left"
+    assert relay_plan.assignments[0].is_relay_subtransfer is True
+    assert relay_plan.assignments[1].assigned_arm == "right"
+    assert relay_plan.assignments[1].is_relay_subtransfer is True
+    assert relay_plan.assignments[0].transfer.destination == relay_plan.assignments[1].transfer.source
+
+    # 3. Static obstacle collision risk must fail closed during planning
+    obs_demo = build_synthetic_dual_dobot_demo_system(
+        obstacles=(
+            WorkspaceObstacle(
+                name="camera_mast_post",
+                frame="board",
+                center_xy_m=(0.01, -0.01),
+                z_min_m=-0.05,
+                z_max_m=0.15,
+                radius_m=0.06,
+            ),
+        )
+    )
+    with pytest.raises(SafetyFault, match="static obstacle"):
+        obs_demo["coordinator"].run_turn(uci_override="e2e4")
+
+    # 4. Inaccessible square / cross-court move without shared relay square must fail closed
+    from chess_robot_hardware.dobot_adapter import ALL_64_SQUARES
+
+    left_half = frozenset(s for s in ALL_64_SQUARES if s[0] in "abcd")
+    right_half = frozenset(s for s in ALL_64_SQUARES if s[0] in "efgh")
+    own_no_shared = DualDobotWorkspaceOwnership(
+        left_exclusive_squares=left_half,
+        right_exclusive_squares=right_half,
+        shared_mutex_squares=frozenset(),
+    )
+    inacc_demo = build_synthetic_dual_dobot_demo_system(
+        fen="rnbqkbnr/pppppppp/8/8/8/3P4/PPP1PPPP/RNBQKBNR w KQkq - 0 1",
+        ownership_override=own_no_shared,
+    )
+    with pytest.raises(SafetyFault, match="Inaccessible"):
+        inacc_demo["coordinator"].run_turn(uci_override="c1f4")
+
+
+def test_end_to_end_synthetic_dual_dobot_apriltag_turn_and_all_rejections():
+    from chess_robot_hardware.coordinator import build_synthetic_dual_dobot_demo_system
+    from chess_robot_hardware.dobot_adapter import DualDobotWorkspaceConfig
+
+    # 1. Full end-to-end autonomous 2-ply demonstration (White e2e4 via Right arm + Black a7a6 via Left arm)
+    demo = build_synthetic_dual_dobot_demo_system()
+    coord = demo["coordinator"]
+
+    res_w = coord.run_turn(uci_override="e2e4")
+    assert res_w["status"] == "DRY_RUN_DUAL_DOBOT_TURN_VERIFIED"
+    assert res_w["move"] == "e2e4"
+    assert res_w["assignments"][0]["arm"] == "right"
+    assert coord.board.piece_at(chess.E4).symbol() == "P"
+
+    res_b = coord.run_turn(uci_override="a7a6")
+    assert res_b["status"] == "DRY_RUN_DUAL_DOBOT_TURN_VERIFIED"
+    assert res_b["move"] == "a7a6"
+    assert res_b["assignments"][0]["arm"] == "left"
+    assert coord.board.piece_at(chess.A6).symbol() == "p"
+    assert coord.hardware_commands == 0
+
+    # Also verify cross-court relay execution commits end-to-end (c1 -> f4 via shared square)
+    relay_demo = build_synthetic_dual_dobot_demo_system(
+        fen="rnbqkbnr/pppp1ppp/4p3/8/8/3P4/PPP1PPPP/RNBQKBNR w KQkq - 0 1"
+    )
+    res_relay = relay_demo["coordinator"].run_turn(uci_override="c1f4")
+    assert res_relay["status"] == "DRY_RUN_DUAL_DOBOT_TURN_VERIFIED"
+    assert len(res_relay["assignments"]) == 2
+    assert relay_demo["coordinator"].board.piece_at(chess.F4).symbol() == "B"
+
+    # 2. All required rejection scenarios: verify SafetyFault is raised AND board FEN is NEVER updated
+    rejection_cases = [
+        # Missing corner tag
+        (
+            {"omit_pre_tags": (173,)},
+            "e2e4",
+            "Missing required board",
+        ),
+        # Missing piece tag
+        (
+            {"omit_pre_tags": (181,)},
+            "e2e4",
+            "Missing expected movable piece AprilTag",
+        ),
+        # Conflicting/unregistered tag assignment on board
+        (
+            {"extra_pre_tags_uv": [(170, 450.0, 450.0)]},
+            "e2e4",
+            "Unregistered AprilTag ID",
+        ),
+        # Conflicting/wrong square tag placement on board (d2 tag displaced onto empty square d3)
+        (
+            {"pre_square_xy_offsets_m": {"d2": (0.0, 0.02)}},
+            "e2e4",
+            "Observed board disagrees",
+        ),
+        # Stale camera frame
+        (
+            {"stale_frame_lag_s": 1.2},
+            "e2e4",
+            "(?i)stale",
+        ),
+        # Board corner drift / high homography reprojection error
+        (
+            {"pre_corner_uv_offsets_px": {"a1": (28.0, -22.0)}},
+            "e2e4",
+            "(?i)(reprojection error|drift)",
+        ),
+        # Piece off-center drift on square
+        (
+            {"pre_square_xy_offsets_m": {"e2": (0.0, 0.0085)}},
+            "e2e4",
+            "Board/piece drift detected",
+        ),
+        # Occupied destination square (non-capture move onto occupied square)
+        (
+            {},
+            "g1e2",
+            "Illegal move",
+        ),
+        # Illegal chess move
+        (
+            {},
+            "e2e5",
+            "Illegal move",
+        ),
+        # Missing robot-to-board calibration
+        (
+            {"workspace_override": DualDobotWorkspaceConfig()},
+            "e2e4",
+            "NOT CALIBRATED",
+        ),
+        # Robot collision risk (standby right arm not parked when turn begins)
+        (
+            {"unpark_right_arm": True},
+            "a2a3",
+            "not at its configured safe park pose",
+        ),
+        # Unsuccessful grasp during execution
+        (
+            {"right_faults": ("grasp",)},
+            "e2e4",
+            "Grasp verification failed",
+        ),
+        # Unsuccessful placement / support verification fault
+        (
+            {"right_faults": ("support",)},
+            "e2e4",
+            "Support verification failed",
+        ),
+        # Post-move camera verification failure (piece still observed at source square)
+        (
+            {"corrupt_post_move_Revert_source": True},
+            "e2e4",
+            "Observed board disagrees",
+        ),
+    ]
+
+    for kwargs, uci_move, expected_match in rejection_cases:
+        case_demo = build_synthetic_dual_dobot_demo_system(**kwargs)
+        case_coord = case_demo["coordinator"]
+        fen_before = case_coord.board.fen()
+        with pytest.raises((SafetyFault, ValueError), match=expected_match):
+            case_coord.run_turn(uci_override=uci_move)
+        assert case_coord.board.fen() == fen_before
+        assert case_coord.hardware_commands == 0
+
+
+def test_live_camera_clean_shutdown_and_log_preservation(tmp_path):
+    from chess_robot_hardware.cli import run_camera_verification
+
+    out_dir = tmp_path / "live_cam_interrupt"
+    out_dir.mkdir(parents=True)
+    det_path = out_dir / "detections.jsonl"
+
+    # Seed an existing detection line to verify it is preserved and never truncated
+    existing_record = {
+        "frame_index": 0,
+        "timestamp_s": 1.0,
+        "resolution_wh": [240, 240],
+        "status": "TAGS_DETECTED",
+        "detected_tag_ids": [174],
+        "tag_centers_uv": {"174": [100.0, 100.0]},
+        "tag_orientations_deg": {"174": 0.0},
+        "board_localized": False,
+        "board_reprojection_error_px": None,
+    }
+    det_path.write_text(json.dumps(existing_record) + "\n", encoding="utf-8")
+
+    # Build a fake webcam that yields 1 valid AprilTag frame and then raises KeyboardInterrupt (Ctrl+C)
+    frame_img = np.full((240, 240), 240, dtype=np.uint8)
+    tag175 = render_apriltag_36h11(175, cell_px=12)
+    frame_img[40 : 40 + tag175.shape[0], 40 : 40 + tag175.shape[1]] = tag175
+
+    class _InterruptingCap:
+        def __init__(self):
+            self.opened = True
+            self.released = False
+            self.reads = 0
+
+        def isOpened(self):
+            return self.opened
+
+        def read(self):
+            self.reads += 1
+            if self.reads == 1:
+                return True, frame_img.copy()
+            raise KeyboardInterrupt("Simulated Ctrl+C during live camera loop")
+
+        def set(self, *_):
+            return True
+
+        def release(self):
+            self.released = True
+            self.opened = False
+
+    cap_instance = _InterruptingCap()
+    cfg = CameraInputConfig(source_type="webcam", camera_index=0, output_dir=out_dir)
+    summary = run_camera_verification(
+        cfg,
+        output_dir=out_dir,
+        headless=True,
+        max_frames=10,
+        capture_factory=lambda _: cap_instance,
+    )
+
+    assert cap_instance.released is True
+    assert summary["completion_status"] == "INTERRUPTED"
+    assert summary["termination_reason"] == "keyboard_interrupt"
+    assert summary["frames_processed"] == 2
+    assert summary["unique_tags_detected"] == [174, 175]
+    assert (out_dir / "result.json").is_file()
+    lines = [
+        line
+        for line in det_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(lines) == 2
+
+
+def test_commissioning_checklist_gates_fail_closed_without_evidence():
+    from chess_robot_hardware.dobot_adapter import (
+        COMMISSIONING_GATE_NAMES,
+        CommissioningGateRecord,
+        DobotCommissioningChecklist,
+    )
+
+    checklist_path = ROOT / "config/dobot_commissioning_checklist.json"
+    checklist = DobotCommissioningChecklist.from_json(checklist_path)
+    assert checklist.all_gates_passed is False
+    assert len(checklist.unpassed_gates) == 8
+    with pytest.raises(SafetyFault, match="HARDWARE COMMISSIONING INCOMPLETE"):
+        checklist.require_all_gates_passed()
+
+    # Marking any gate passed=True without both evidence_path and verified_by must fail closed
+    with pytest.raises(SafetyFault, match="cannot be marked passed=True without"):
+        CommissioningGateRecord(
+            gate_name=COMMISSIONING_GATE_NAMES[0],
+            passed=True,
+            evidence_path=None,
+            verified_by="operator",
+        )
+    with pytest.raises(SafetyFault, match="cannot be marked passed=True without"):
+        CommissioningGateRecord(
+            gate_name=COMMISSIONING_GATE_NAMES[0],
+            passed=True,
+            evidence_path="docs/evidence.json",
+            verified_by="",
+        )
+
+
+

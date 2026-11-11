@@ -623,6 +623,7 @@ class DobotUSBTransport:
         allow_writes: bool = False,
         mode: str = "dry_run",
         hardware_checklist=None,
+        commissioning_checklist=None,
         clock=time.monotonic,
     ):
         if type(allow_writes) is not bool:
@@ -634,6 +635,11 @@ class DobotUSBTransport:
         if serial_stream is None or not getattr(serial_stream, "is_open", False):
             raise SafetyFault("Open Dobot serial stream required")
         is_mock = _is_mock_serial_stream(serial_stream)
+        checklist = (
+            hardware_checklist
+            if hardware_checklist is not None
+            else commissioning_checklist
+        )
         self._hardware_writes_authorized = False
         if allow_writes:
             if mode == "readonly_check":
@@ -646,14 +652,12 @@ class DobotUSBTransport:
                     "cannot enable writes on a real or non-mock serial stream"
                 )
             if not is_mock or mode == "hardware":
-                if hardware_checklist is None or not getattr(
-                    hardware_checklist, "all_gates_passed", False
-                ):
+                if checklist is None:
                     raise SafetyFault(
                         "HARDWARE WRITE LOCKED: real serial transport write operations are inaccessible "
                         "by default until all hardware commissioning gates pass and supervised hardware mode is authorized"
                     )
-                hardware_checklist.require_all_gates_passed()
+                checklist.require_all_gates_passed()
                 self._hardware_writes_authorized = True
 
         self.serial = serial_stream
@@ -1363,7 +1367,13 @@ class ToolCenterPointOffset:
         return (
             self.end_effector_type in ("gripper", "suction")
             and self.provenance
-            in ("measured_reviewed", "measured_unqualified", "synthetic_test_fixture")
+            in (
+                "measured_reviewed",
+                "measured_unqualified",
+                "measured_calibrated",
+                "measured_verified",
+                "synthetic_test_fixture",
+            )
             and self.radial_offset_mm is not None
             and self.z_offset_mm is not None
             and math.isfinite(float(self.radial_offset_mm))
