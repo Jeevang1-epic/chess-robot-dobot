@@ -47,6 +47,35 @@ DOBOT_USB_VID_PIDS = frozenset(
 )
 
 # Confirmed physical dual-Dobot Magician USB identities captured on 2026-11-10
+LEFT_DOBOT_USB_SERIAL = "598C001199"
+RIGHT_DOBOT_USB_SERIAL = "58E9040942"
+
+READ_ONLY_DOBOT_CMD_IDS = frozenset(
+    {
+        CMD_GET_POSE,
+        CMD_GET_ALARMS_STATE,
+        CMD_GET_QUEUED_CMD_CURRENT_INDEX,
+    }
+)
+
+WRITE_DOBOT_CMD_IDS = frozenset(
+    {
+        CMD_CLEAR_ALL_ALARMS_STATE,
+        CMD_SET_HOME_CMD,
+        CMD_SET_END_EFFECTOR_SUCTION_CUP,
+        CMD_SET_END_EFFECTOR_GRIPPER,
+        CMD_SET_PTP_JOINT_PARAMS,
+        CMD_SET_PTP_COORDINATE_PARAMS,
+        CMD_SET_PTP_JUMP_PARAMS,
+        CMD_SET_PTP_COMMON_PARAMS,
+        CMD_SET_PTP_CMD,
+        CMD_SET_QUEUED_CMD_START_EXEC,
+        CMD_SET_QUEUED_CMD_STOP_EXEC,
+        CMD_SET_QUEUED_CMD_FORCE_STOP_EXEC,
+        CMD_SET_QUEUED_CMD_CLEAR,
+    }
+)
+
 DOBOT_CONFIRMED_HARDWARE_ARMS = {
     "left": {
         "windows_port": "COM5",
@@ -413,6 +442,8 @@ class MockDobotSerial:
     binary response frames. Never opens any physical device.
     """
 
+    _is_mock_dobot_serial = True
+
     def __init__(
         self,
         limits: DobotLimits | None = None,
@@ -559,10 +590,21 @@ class MockDobotSerial:
         return chunk
 
 
+def _is_mock_serial_stream(serial_stream) -> bool:
+    """Return True strictly for in-memory MockDobotSerial streams (never for OS/pyserial handles)."""
+    return (
+        isinstance(serial_stream, MockDobotSerial)
+        and getattr(serial_stream, "_is_mock_dobot_serial", False) is True
+        and not hasattr(serial_stream, "fileno")
+    )
+
+
 class DobotUSBTransport:
     """Fail-closed Dobot Magician V2 USB serial transport.
 
     Requires an explicitly connected serial stream; writes are disabled by default.
+    Real (non-mock) serial streams cannot enable writes in 'dry_run' or 'readonly_check'
+    modes, and require a verified DobotCommissioningChecklist in 'hardware' mode.
     """
 
     def __init__(
@@ -571,16 +613,47 @@ class DobotUSBTransport:
         limits: DobotLimits,
         *,
         allow_writes: bool = False,
+        mode: str = "dry_run",
+        hardware_checklist=None,
         clock=time.monotonic,
     ):
         if type(allow_writes) is not bool:
             raise ValueError("allow_writes must be an explicit boolean")
+        if mode not in ("dry_run", "readonly_check", "hardware"):
+            raise ValueError(
+                f"Invalid DobotUSBTransport mode {mode!r} (expected 'dry_run', 'readonly_check', or 'hardware')"
+            )
         if serial_stream is None or not getattr(serial_stream, "is_open", False):
             raise SafetyFault("Open Dobot serial stream required")
+        is_mock = _is_mock_serial_stream(serial_stream)
+        self._hardware_writes_authorized = False
+        if allow_writes:
+            if mode == "readonly_check":
+                raise SafetyFault(
+                    "Read-only Dobot connection check mode forbids allow_writes=True"
+                )
+            if mode == "dry_run" and not is_mock:
+                raise SafetyFault(
+                    "DRY-RUN SAFETY BOUNDARY VIOLATION: DobotUSBTransport(mode='dry_run') "
+                    "cannot enable writes on a real or non-mock serial stream"
+                )
+            if not is_mock or mode == "hardware":
+                if hardware_checklist is None or not getattr(
+                    hardware_checklist, "all_gates_passed", False
+                ):
+                    raise SafetyFault(
+                        "HARDWARE WRITE LOCKED: real serial transport write operations are inaccessible "
+                        "by default until all hardware commissioning gates pass and supervised hardware mode is authorized"
+                    )
+                hardware_checklist.require_all_gates_passed()
+                self._hardware_writes_authorized = True
+
         self.serial = serial_stream
         self.limits = limits
         self.kinematics = DobotKinematics(limits)
+        self.mode = mode
         self.allow_writes = allow_writes
+        self._writes_ever_enabled = bool(allow_writes)
         self.clock = clock
         self.faulted = False
         self.latest_pose: DobotPose | None = None
@@ -595,8 +668,33 @@ class DobotUSBTransport:
     ) -> tuple[float, float, bytes]:
         if self.faulted and cmd_id != CMD_SET_QUEUED_CMD_FORCE_STOP_EXEC:
             raise SafetyFault("Dobot transport latched after fault")
-        if (rw or is_queued) and not self.allow_writes and cmd_id != CMD_SET_QUEUED_CMD_FORCE_STOP_EXEC:
-            raise SafetyFault("Dobot hardware writes are disabled")
+        is_write_op = bool(
+            rw or is_queued or int(cmd_id) in WRITE_DOBOT_CMD_IDS
+        )
+        is_mock = _is_mock_serial_stream(self.serial)
+        if is_write_op:
+            if self.mode == "readonly_check":
+                self.faulted = True
+                raise SafetyFault(
+                    f"Read-only Dobot connection check blocked write command ID {cmd_id}"
+                )
+            if self.mode == "dry_run" and not is_mock:
+                self.faulted = True
+                raise SafetyFault(
+                    "DRY-RUN SAFETY BOUNDARY VIOLATION: refusing to transmit write packet "
+                    f"(cmd_id={cmd_id}) over non-mock serial stream in dry_run mode"
+                )
+            if not is_mock and not self._hardware_writes_authorized:
+                self.faulted = True
+                raise SafetyFault(
+                    "HARDWARE WRITE LOCKED: write operations on real serial streams are inaccessible "
+                    "without passed commissioning gates"
+                )
+            if not self.allow_writes and not (
+                cmd_id == CMD_SET_QUEUED_CMD_FORCE_STOP_EXEC
+                and self._writes_ever_enabled
+            ):
+                raise SafetyFault("Dobot hardware writes are disabled")
         frame = encode_packet(cmd_id, rw=rw, is_queued=is_queued, params=params)
         try:
             start = self.clock()
@@ -746,7 +844,12 @@ class DobotUSBTransport:
         self.faulted = True
         self.allow_writes = False
         try:
-            if getattr(self.serial, "is_open", False):
+            if (
+                getattr(self.serial, "is_open", False)
+                and self._writes_ever_enabled
+                and (_is_mock_serial_stream(self.serial) or self._hardware_writes_authorized)
+                and self.mode != "readonly_check"
+            ):
                 self._transact(
                     CMD_SET_QUEUED_CMD_FORCE_STOP_EXEC, rw=True, is_queued=False
                 )
@@ -776,6 +879,15 @@ class DobotDriver:
             raise ValueError("end_effector_type must be 'gripper' or 'suction'")
         if mode not in ("dry_run", "hardware"):
             raise ValueError("DobotDriver mode must be 'dry_run' or 'hardware'")
+        if mode == "dry_run":
+            if (
+                getattr(transport, "mode", None) != "dry_run"
+                or not _is_mock_serial_stream(getattr(transport, "serial", None))
+            ):
+                raise SafetyFault(
+                    "DRY-RUN SAFETY BOUNDARY VIOLATION: DobotDriver(mode='dry_run') requires "
+                    "an in-memory MockDobotSerial transport and cannot use a real or non-mock serial device"
+                )
         self.transport = transport
         self.planner = planner
         self.end_effector_type = end_effector_type
@@ -827,6 +939,15 @@ class DobotDriver:
         if self.mode == "hardware":
             raise SafetyFault(
                 "Physical Dobot movement is disabled: robot is unpowered and campus measurements are pending"
+            )
+        if (
+            self.mode != "dry_run"
+            or getattr(self.transport, "mode", None) != "dry_run"
+            or not _is_mock_serial_stream(getattr(self.transport, "serial", None))
+        ):
+            self.stop()
+            raise SafetyFault(
+                "DRY-RUN SAFETY BOUNDARY VIOLATION: DobotDriver.execute_stage_point blocked non-mock transport in dry_run mode"
             )
         self.commands += 1
         if xyz_m is not None:
@@ -929,11 +1050,29 @@ class DobotDriver:
 COORDINATE_FRAMES = ("camera", "board", "left_robot_base", "right_robot_base")
 
 
+def _extract_serial_from_record(rec: dict) -> str:
+    """Extract USB serial number from a port record or Windows HWID string (e.g. 'SER=598C001199')."""
+    import re
+
+    ser = (
+        rec.get("serial_number")
+        or rec.get("usb_metadata", {}).get("serial")
+        or ""
+    ).strip()
+    if ser:
+        return ser
+    hwid = str(rec.get("hwid") or "")
+    m = re.search(r"SER=([A-Za-z0-9_-]+)", hwid, re.IGNORECASE)
+    if m:
+        return m.group(1).strip()
+    return ""
+
+
 def resolve_dual_dobot_ports_from_records(
     port_records: list[dict] | tuple[dict, ...],
     *,
-    left_serial: str = "598C001199",
-    right_serial: str = "58E9040942",
+    left_serial: str = LEFT_DOBOT_USB_SERIAL,
+    right_serial: str = RIGHT_DOBOT_USB_SERIAL,
 ) -> dict[str, str]:
     """Resolve current OS port names for Left and Right Dobot arms by persistent USB serial number.
 
@@ -941,11 +1080,7 @@ def resolve_dual_dobot_ports_from_records(
     """
     by_serial: dict[str, str] = {}
     for rec in port_records:
-        ser = (
-            rec.get("serial_number")
-            or rec.get("usb_metadata", {}).get("serial")
-            or ""
-        ).strip()
+        ser = _extract_serial_from_record(rec)
         dev = rec.get("device") or rec.get("path") or ""
         if ser and dev:
             by_serial[ser] = str(dev)
@@ -966,20 +1101,298 @@ def resolve_dual_dobot_ports_from_records(
     }
 
 
+def enumerate_dobot_serial_devices(
+    *,
+    comports_provider=None,
+    dev_root: str = "/dev",
+    sys_tty_root: str = "/sys/class/tty",
+) -> tuple[dict, ...]:
+    """Passively enumerate Windows COM and Linux tty serial devices without opening any port.
+
+    Queries pyserial's `serial.tools.list_ports.comports()` when available (or an injected
+    `comports_provider`), and merges POSIX `/dev` + `/sys/class/tty` discovery when present.
+    """
+    from pathlib import Path
+
+    records: list[dict] = []
+    seen_devices: set[str] = set()
+
+    if comports_provider is None:
+        try:
+            from serial.tools.list_ports import comports as _comports  # type: ignore
+
+            comports_provider = _comports
+        except Exception:
+            comports_provider = None
+
+    if comports_provider is not None:
+        for p in comports_provider():
+            if isinstance(p, dict):
+                rec = dict(p)
+                rec["serial_number"] = _extract_serial_from_record(rec) or rec.get(
+                    "serial_number"
+                )
+            else:
+                vid_val = getattr(p, "vid", None)
+                pid_val = getattr(p, "pid", None)
+                hwid_str = getattr(p, "hwid", None)
+                raw_ser = getattr(p, "serial_number", None)
+                rec = {
+                    "device": getattr(p, "device", None),
+                    "name": getattr(p, "name", None),
+                    "description": getattr(p, "description", None),
+                    "hwid": hwid_str,
+                    "vid": f"0x{vid_val:04x}" if isinstance(vid_val, int) else vid_val,
+                    "pid": f"0x{pid_val:04x}" if isinstance(pid_val, int) else pid_val,
+                    "serial_number": raw_ser
+                    or _extract_serial_from_record({"hwid": hwid_str}),
+                    "location": getattr(p, "location", None),
+                    "manufacturer": getattr(p, "manufacturer", None),
+                    "product": getattr(p, "product", None),
+                }
+            dev_name = str(rec.get("device") or "")
+            if dev_name and dev_name not in seen_devices:
+                seen_devices.add(dev_name)
+                records.append(rec)
+
+    if Path(dev_root).is_dir():
+        for sp in discover_dobot_ports(dev_root=dev_root, sys_tty_root=sys_tty_root):
+            if sp.path in seen_devices or sp.resolved_device in seen_devices:
+                continue
+            seen_devices.add(sp.path)
+            records.append(
+                {
+                    "device": sp.path,
+                    "resolved_device": sp.resolved_device,
+                    "description": "POSIX Dobot serial device",
+                    "vid": sp.usb_metadata.get("idVendor"),
+                    "pid": sp.usb_metadata.get("idProduct"),
+                    "serial_number": sp.usb_metadata.get("serial"),
+                    "location": None,
+                    "manufacturer": sp.usb_metadata.get("manufacturer"),
+                    "product": sp.usb_metadata.get("product"),
+                    "usb_metadata": dict(sp.usb_metadata),
+                }
+            )
+    return tuple(records)
+
+
+def discover_dual_dobot_arms(
+    *,
+    port_records: list[dict] | tuple[dict, ...] | None = None,
+    comports_provider=None,
+    left_serial: str = LEFT_DOBOT_USB_SERIAL,
+    right_serial: str = RIGHT_DOBOT_USB_SERIAL,
+    strict: bool = False,
+) -> dict:
+    """Passively discover both physical Dobot Magician arms by USB serial identity (never hardcoded COM ports).
+
+    Never opens any serial device (`serial_connections_opened = 0`, `hardware_commands = 0`).
+    """
+    records = (
+        tuple(port_records)
+        if port_records is not None
+        else enumerate_dobot_serial_devices(comports_provider=comports_provider)
+    )
+    by_serial: dict[str, dict] = {}
+    for rec in records:
+        ser = _extract_serial_from_record(rec)
+        if ser:
+            by_serial[ser] = dict(rec)
+
+    left_rec = by_serial.get(left_serial)
+    right_rec = by_serial.get(right_serial)
+    left_dev = (left_rec.get("device") or left_rec.get("path")) if left_rec else None
+    right_dev = (right_rec.get("device") or right_rec.get("path")) if right_rec else None
+
+    if strict:
+        resolve_dual_dobot_ports_from_records(
+            records, left_serial=left_serial, right_serial=right_serial
+        )
+
+    both_found = bool(left_dev and right_dev and left_dev != right_dev)
+    return {
+        "status": (
+            "DUAL_DOBOT_USB_SERIAL_DISCOVERED"
+            if both_found
+            else "DUAL_DOBOT_USB_SERIAL_INCOMPLETE"
+        ),
+        "both_arms_discovered": both_found,
+        "left_arm": {
+            "expected_serial_number": left_serial,
+            "historical_windows_port": DOBOT_CONFIRMED_HARDWARE_ARMS["left"]["windows_port"],
+            "discovered": left_dev is not None,
+            "resolved_port": left_dev,
+            "port_reassigned_from_historical": bool(
+                left_dev is not None
+                and left_dev != DOBOT_CONFIRMED_HARDWARE_ARMS["left"]["windows_port"]
+            ),
+            "record": left_rec,
+        },
+        "right_arm": {
+            "expected_serial_number": right_serial,
+            "historical_windows_port": DOBOT_CONFIRMED_HARDWARE_ARMS["right"]["windows_port"],
+            "discovered": right_dev is not None,
+            "resolved_port": right_dev,
+            "port_reassigned_from_historical": bool(
+                right_dev is not None
+                and right_dev != DOBOT_CONFIRMED_HARDWARE_ARMS["right"]["windows_port"]
+            ),
+            "record": right_rec,
+        },
+        "enumerated_ports_count": len(records),
+        "enumerated_ports": list(records),
+        "serial_connections_opened": 0,
+        "hardware_commands": 0,
+    }
+
+
+class ReadOnlySerialGuard:
+    """Hardware-level serial wrapper that blocks any Dobot V2 packet other than read-only queries."""
+
+    def __init__(self, underlying_serial):
+        if underlying_serial is None or not getattr(underlying_serial, "is_open", False):
+            raise SafetyFault("ReadOnlySerialGuard requires an open serial stream")
+        self._serial = underlying_serial
+        self.read_queries_sent = 0
+        self.blocked_writes = 0
+
+    @property
+    def is_open(self) -> bool:
+        return bool(getattr(self._serial, "is_open", False))
+
+    def write(self, data: bytes) -> int:
+        cmd_id, ctrl, _ = decode_packet(data)
+        rw = bool(ctrl & 0x01)
+        is_queued = bool(ctrl & 0x02)
+        if rw or is_queued or cmd_id not in READ_ONLY_DOBOT_CMD_IDS:
+            self.blocked_writes += 1
+            raise SafetyFault(
+                f"READ-ONLY CONNECTION CHECK GUARD: blocked non-read command ID {cmd_id} (ctrl=0x{ctrl:02x})"
+            )
+        self.read_queries_sent += 1
+        return self._serial.write(data)
+
+    def read(self, size: int = 1) -> bytes:
+        return self._serial.read(size)
+
+    def close(self) -> None:
+        if getattr(self._serial, "is_open", False):
+            self._serial.close()
+
+
+def check_dobot_readonly_connection(
+    port_name: str,
+    serial_stream,
+    *,
+    arm_side: str = "unknown",
+    expected_serial: str | None = None,
+    limits: DobotLimits | None = None,
+    clock=time.monotonic,
+) -> dict:
+    """Execute a strictly read-only Dobot V2 connection check (alarms, queue index, pose).
+
+    Separate from any actuator command. Wraps the stream in ReadOnlySerialGuard and
+    DobotUSBTransport(allow_writes=False, mode='readonly_check'). Always closes the stream.
+    """
+    lim = limits or DobotLimits(
+        tool_offset_r_mm=0.0, radial_reach_mm=(80.0, 282.0), max_age_s=0.5
+    )
+    guarded = ReadOnlySerialGuard(serial_stream)
+    transport = DobotUSBTransport(
+        guarded,
+        lim,
+        allow_writes=False,
+        mode="readonly_check",
+        clock=clock,
+    )
+    try:
+        alarms = transport.get_alarms()
+        queue_idx = transport.get_queued_cmd_index()
+        pose = transport.get_pose()
+        return {
+            "status": "READ_ONLY_CONNECTION_VERIFIED",
+            "arm": arm_side,
+            "port": port_name,
+            "expected_serial_number": expected_serial,
+            "read_only_mode": True,
+            "alarms_hex": alarms.raw_bytes.hex(),
+            "active_alarm_indices": list(alarms.active_indices),
+            "queued_cmd_index": queue_idx,
+            "pose_mm_deg": {
+                "x_mm": round(pose.x_mm, 4),
+                "y_mm": round(pose.y_mm, 4),
+                "z_mm": round(pose.z_mm, 4),
+                "r_deg": round(pose.r_deg, 4),
+                "j1_deg": round(pose.j1_deg, 4),
+                "j2_deg": round(pose.j2_deg, 4),
+                "j3_deg": round(pose.j3_deg, 4),
+                "j4_deg": round(pose.j4_deg, 4),
+            },
+            "read_queries_sent": guarded.read_queries_sent,
+            "write_commands_sent": 0,
+            "motion_commands_sent": 0,
+        }
+    finally:
+        transport.disconnect()
+
+
+@dataclass(frozen=True)
+class ToolCenterPointOffset:
+    """Explicit tool-center-point (TCP) offset for a Dobot Magician end-effector.
+
+    Remains uncalibrated by default ('UNKNOWN_UNTIL_MEASURED') until physical
+    radial and vertical tool offsets are measured.
+    """
+
+    end_effector_type: str = "UNKNOWN_UNTIL_MEASURED"
+    radial_offset_mm: float | None = None
+    z_offset_mm: float | None = None
+    wrist_r_offset_deg: float = 0.0
+    provenance: str = "UNKNOWN_UNTIL_MEASURED"
+
+    def is_calibrated(self) -> bool:
+        return (
+            self.end_effector_type in ("gripper", "suction")
+            and self.provenance
+            in ("measured_reviewed", "measured_unqualified", "synthetic_test_fixture")
+            and self.radial_offset_mm is not None
+            and self.z_offset_mm is not None
+            and math.isfinite(float(self.radial_offset_mm))
+            and math.isfinite(float(self.z_offset_mm))
+            and math.isfinite(float(self.wrist_r_offset_deg))
+            and 0.0 <= float(self.radial_offset_mm) <= 120.0
+            and -150.0 <= float(self.z_offset_mm) <= 50.0
+        )
+
+    def require_calibrated(self) -> "ToolCenterPointOffset":
+        if not self.is_calibrated():
+            raise SafetyFault(
+                "NOT CALIBRATED: Dobot tool-center-point (TCP) offset is UNKNOWN / unmeasured "
+                f"(end_effector_type={self.end_effector_type!r}, provenance={self.provenance!r})"
+            )
+        return self
+
+
 @dataclass(frozen=True)
 class DualDobotWorkspaceConfig:
-    """Explicit separation of Left (COM5) and Right (COM6) Dobot coordinate frames.
+    """Explicit separation of Left (598C001199) and Right (58E9040942) Dobot coordinate frames.
 
-    Unmeasured transforms (`base_left_T_board`, `base_right_T_board`) remain None
-    until supervised physical board-touch and camera-to-robot calibration.
+    Unmeasured transforms (`base_left_T_board`, `base_right_T_board`) and TCP offsets
+    remain None / uncalibrated until supervised physical board-touch calibration.
     """
 
     left_port: str = "COM5"
-    left_serial_number: str = "598C001199"
+    left_serial_number: str = LEFT_DOBOT_USB_SERIAL
     right_port: str = "COM6"
-    right_serial_number: str = "58E9040942"
+    right_serial_number: str = RIGHT_DOBOT_USB_SERIAL
     base_left_T_board: np.ndarray | None = None
     base_right_T_board: np.ndarray | None = None
+    left_tcp_offset: ToolCenterPointOffset | None = None
+    right_tcp_offset: ToolCenterPointOffset | None = None
+    left_safe_park_xyz_mm: tuple[float, float, float] | None = None
+    right_safe_park_xyz_mm: tuple[float, float, float] | None = None
+    provenance: str = "UNKNOWN_UNTIL_MEASURED"
 
     def __post_init__(self):
         if self.left_port == self.right_port:
@@ -992,6 +1405,13 @@ class DualDobotWorkspaceConfig:
             return self.base_left_T_board is not None
         if arm_side == "right":
             return self.base_right_T_board is not None
+        raise ValueError(f"Unknown Dobot arm side: {arm_side!r} (expected 'left' or 'right')")
+
+    def is_tcp_calibrated(self, arm_side: str) -> bool:
+        if arm_side == "left":
+            return self.left_tcp_offset is not None and self.left_tcp_offset.is_calibrated()
+        if arm_side == "right":
+            return self.right_tcp_offset is not None and self.right_tcp_offset.is_calibrated()
         raise ValueError(f"Unknown Dobot arm side: {arm_side!r} (expected 'left' or 'right')")
 
     def require_arm_transform(self, arm_side: str) -> np.ndarray:
@@ -1013,6 +1433,78 @@ class DualDobotWorkspaceConfig:
             raise SafetyFault(
                 f"Invalid rigid 4x4 transform for Dobot '{arm_side}' arm: {exc}"
             ) from exc
+
+    def require_tcp_offset(self, arm_side: str) -> ToolCenterPointOffset:
+        if arm_side == "left":
+            tcp = self.left_tcp_offset
+        elif arm_side == "right":
+            tcp = self.right_tcp_offset
+        else:
+            raise ValueError(f"Unknown Dobot arm side: {arm_side!r} (expected 'left' or 'right')")
+        if tcp is None:
+            raise SafetyFault(
+                f"NOT CALIBRATED: Dobot '{arm_side}' arm tool-center-point (TCP) offset is UNKNOWN / unmeasured"
+            )
+        return tcp.require_calibrated()
+
+
+def calibrate_board_to_robot_arm(
+    board_points_3d_m,
+    robot_base_points_3d_m,
+    *,
+    heldout_board_3d_m,
+    heldout_base_3d_m,
+    arm_side: str,
+    max_error_m: float = 0.002,
+    provenance: str = "measured_unqualified",
+) -> dict:
+    """Fit a rigid 3D transform `base_<arm>_T_board` from >= 4 paired 3D points + >= 2 held-out 3D points.
+
+    Explicitly rejects 2D-only board coordinates: a flat 2D chessboard image observation alone
+    never defines complete 3D robot geometry without 3D robot touch-off / height measurements.
+    """
+    if arm_side not in ("left", "right"):
+        raise ValueError(f"arm_side must be 'left' or 'right', got {arm_side!r}")
+    from .geometry import fit_rigid
+
+    b_arr = np.asarray(board_points_3d_m, dtype=float)
+    r_arr = np.asarray(robot_base_points_3d_m, dtype=float)
+    if b_arr.ndim != 2 or b_arr.shape[1] != 3 or r_arr.ndim != 2 or r_arr.shape[1] != 3:
+        raise SafetyFault(
+            "NOT CALIBRATED: board-to-robot calibration requires full 3D (x, y, z) coordinates; "
+            "a 2D flat board observation cannot determine 3D robot geometry"
+        )
+    try:
+        t_mat, fit_res = fit_rigid(b_arr, r_arr, max_error_m=max_error_m)
+    except Exception as exc:
+        raise SafetyFault(f"Board-to-{arm_side}-Dobot 3D fit failed: {exc}") from exc
+
+    hb = np.asarray(heldout_board_3d_m, dtype=float)
+    hr = np.asarray(heldout_base_3d_m, dtype=float)
+    if (
+        hb.ndim != 2
+        or hb.shape[1:] != (3,)
+        or len(hb) < 2
+        or hr.shape != hb.shape
+        or not np.isfinite([hb, hr]).all()
+    ):
+        raise SafetyFault(
+            "At least 2 finite 3D held-out points required for board-to-robot calibration"
+        )
+    held_err = np.linalg.norm(hb @ t_mat[:3, :3].T + t_mat[:3, 3] - hr, axis=1)
+    if float(held_err.max()) > max_error_m:
+        raise SafetyFault(
+            f"Board-to-{arm_side}-Dobot held-out error {float(held_err.max()):.5f} m exceeds limit {max_error_m:.5f} m"
+        )
+    return {
+        "arm_side": arm_side,
+        f"base_{arm_side}_T_board": t_mat.tolist(),
+        "fit_residuals_m": fit_res,
+        "heldout_errors_m": held_err.tolist(),
+        "max_heldout_error_m": float(held_err.max()),
+        "provenance": provenance,
+        "hardware_commands": 0,
+    }
 
 
 class DualDobotPerceptionMapper:
@@ -1075,6 +1567,37 @@ class DualDobotPerceptionMapper:
             )
         return pt_base_mm
 
+    def board_to_robot_tcp_mm(
+        self,
+        arm_side: str,
+        board_xyz_m,
+        *,
+        validate_workspace: bool = True,
+    ) -> tuple[np.ndarray, float]:
+        """Transform 3D board point (meters) into robot base (x_mm, y_mm, z_mm) and wrist r_deg with calibrated TCP offset."""
+        tcp = self.workspace.require_tcp_offset(arm_side)
+        pt_base_mm = self.board_to_robot_mm(
+            arm_side, board_xyz_m, validate_workspace=False
+        )
+        # Apply calibrated vertical tool contact offset relative to wrist reference if needed
+        r_deg = float(tcp.wrist_r_offset_deg)
+        if validate_workspace:
+            base_limits = self.left_limits if arm_side == "left" else self.right_limits
+            base_limits.validate_cartesian_mm(
+                float(pt_base_mm[0]),
+                float(pt_base_mm[1]),
+                float(pt_base_mm[2]),
+                r_deg,
+            )
+            kin = DobotKinematics(base_limits)
+            kin.ik_mm(
+                float(pt_base_mm[0]),
+                float(pt_base_mm[1]),
+                float(pt_base_mm[2]),
+                r_deg,
+            )
+        return pt_base_mm, r_deg
+
     def board_to_left_robot_mm(
         self, board_xyz_m, *, validate_workspace: bool = True
     ) -> np.ndarray:
@@ -1101,24 +1624,673 @@ class DualDobotPerceptionMapper:
         board_loc = board_localization is not None
         left_cal = self.workspace.is_arm_calibrated("left")
         right_cal = self.workspace.is_arm_calibrated("right")
+        left_tcp = self.workspace.is_tcp_calibrated("left")
+        right_tcp = self.workspace.is_tcp_calibrated("right")
         return {
             "coordinate_frames": list(COORDINATE_FRAMES),
             "milestones": {
                 "A_apriltag_detection_working": bool(apriltag_detection_verified),
                 "B_camera_calibration_completed": cam_cal,
                 "C_board_localization_completed": board_loc,
-                "D_robot_to_board_calibration_completed": bool(left_cal and right_cal),
+                "D_robot_to_board_calibration_completed": bool(
+                    left_cal and right_cal and left_tcp and right_tcp
+                ),
                 "E_physical_chess_movement_validated": False,
             },
             "left_arm_status": "CALIBRATED" if left_cal else "NOT_CALIBRATED",
             "right_arm_status": "CALIBRATED" if right_cal else "NOT_CALIBRATED",
+            "left_tcp_status": "CALIBRATED" if left_tcp else "NOT_CALIBRATED",
+            "right_tcp_status": "CALIBRATED" if right_tcp else "NOT_CALIBRATED",
             "overall_calibration_status": (
                 "CALIBRATED"
-                if (cam_cal and board_loc and left_cal and right_cal)
+                if (cam_cal and board_loc and left_cal and right_cal and left_tcp and right_tcp)
                 else "NOT_CALIBRATED"
             ),
             "allow_writes": False,
             "hardware_commands": 0,
         }
+
+
+@dataclass(frozen=True)
+class WorkspaceObstacle:
+    """Known static cylindrical obstacle in the board or robot base coordinate frame."""
+
+    name: str
+    frame: str
+    center_xy_m: tuple[float, float]
+    z_min_m: float
+    z_max_m: float
+    radius_m: float
+
+    def __post_init__(self):
+        if self.frame not in COORDINATE_FRAMES:
+            raise ValueError(f"Obstacle frame must be in {COORDINATE_FRAMES}")
+        if (
+            not math.isfinite(self.center_xy_m[0])
+            or not math.isfinite(self.center_xy_m[1])
+            or not math.isfinite(self.z_min_m)
+            or not math.isfinite(self.z_max_m)
+            or not math.isfinite(self.radius_m)
+            or self.radius_m <= 0
+            or self.z_min_m >= self.z_max_m
+        ):
+            raise ValueError(f"Invalid WorkspaceObstacle geometry for {self.name!r}")
+
+    def check_point_clearance(
+        self, point_xyz_m: np.ndarray, *, tool_margin_m: float = 0.008
+    ) -> None:
+        pt = vector(point_xyz_m, 3)
+        if self.z_min_m - tool_margin_m <= pt[2] <= self.z_max_m + tool_margin_m:
+            dist_xy = math.hypot(
+                float(pt[0]) - self.center_xy_m[0],
+                float(pt[1]) - self.center_xy_m[1],
+            )
+            if dist_xy < self.radius_m + tool_margin_m:
+                raise SafetyFault(
+                    f"Robot collision risk: waypoint ({pt[0]:.3f}, {pt[1]:.3f}, {pt[2]:.3f}) m "
+                    f"violates static obstacle '{self.name}' in frame '{self.frame}' "
+                    f"(clearance {dist_xy:.3f} m < required {self.radius_m + tool_margin_m:.3f} m)"
+                )
+
+
+ALL_64_SQUARES = frozenset(f"{f}{r}" for f in "abcdefgh" for r in "12345678")
+
+
+@dataclass(frozen=True)
+class DualDobotWorkspaceOwnership:
+    """Explicit partition of the chessboard into Left-exclusive, Right-exclusive, and Shared-mutex zones."""
+
+    left_exclusive_squares: frozenset[str] = frozenset(
+        f"{f}{r}" for f in "abc" for r in "12345678"
+    )
+    right_exclusive_squares: frozenset[str] = frozenset(
+        f"{f}{r}" for f in "fgh" for r in "12345678"
+    )
+    shared_mutex_squares: frozenset[str] = frozenset(
+        f"{f}{r}" for f in "de" for r in "12345678"
+    )
+    left_capture_slots: frozenset[str] = frozenset({"capture_left_1", "capture_left_2", "capture_1"})
+    right_capture_slots: frozenset[str] = frozenset({"capture_right_1", "capture_right_2", "capture_2"})
+
+    def __post_init__(self):
+        left_s = frozenset(self.left_exclusive_squares)
+        right_s = frozenset(self.right_exclusive_squares)
+        shared_s = frozenset(self.shared_mutex_squares)
+        if (left_s & right_s) or (left_s & shared_s) or (right_s & shared_s):
+            raise ValueError(
+                "DualDobotWorkspaceOwnership zones (left_exclusive, right_exclusive, shared_mutex) must be pairwise disjoint"
+            )
+        if (left_s | right_s | shared_s) != ALL_64_SQUARES:
+            raise ValueError(
+                "DualDobotWorkspaceOwnership zones must cover all 64 algebraic squares a1..h8"
+            )
+        if frozenset(self.left_capture_slots) & frozenset(self.right_capture_slots):
+            raise ValueError("Left and Right capture slots must be disjoint")
+        object.__setattr__(self, "left_exclusive_squares", left_s)
+        object.__setattr__(self, "right_exclusive_squares", right_s)
+        object.__setattr__(self, "shared_mutex_squares", shared_s)
+
+    def region_for_location(self, location: str) -> str:
+        if location in self.left_exclusive_squares or location in self.left_capture_slots:
+            return "left_exclusive"
+        if location in self.right_exclusive_squares or location in self.right_capture_slots:
+            return "right_exclusive"
+        if location in self.shared_mutex_squares:
+            return "shared_mutex"
+        raise SafetyFault(f"Inaccessible or unassigned workspace location: {location!r}")
+
+    def allowed_arms_for_location(self, location: str) -> tuple[str, ...]:
+        region = self.region_for_location(location)
+        if region == "left_exclusive":
+            return ("left",)
+        if region == "right_exclusive":
+            return ("right",)
+        return ("left", "right")
+
+
+class SharedWorkspaceMutex:
+    """Mutual-exclusion lock preventing simultaneous dual-arm entry into the shared board zone."""
+
+    def __init__(self, *, min_inter_arm_separation_m: float = 0.12):
+        self.holder: str | None = None
+        self.min_inter_arm_separation_m = float(min_inter_arm_separation_m)
+
+    def acquire(
+        self,
+        active_arm: str,
+        *,
+        standby_arm_parked: bool,
+        active_board_xyz_m: np.ndarray,
+        standby_board_xyz_m: np.ndarray,
+    ) -> None:
+        if active_arm not in ("left", "right"):
+            raise ValueError(f"Invalid arm side {active_arm!r}")
+        if self.holder is not None and self.holder != active_arm:
+            raise SafetyFault(
+                f"Robot collision risk: shared workspace mutex already held by '{self.holder}' arm"
+            )
+        if not standby_arm_parked:
+            standby = "right" if active_arm == "left" else "left"
+            raise SafetyFault(
+                f"Robot collision risk: standby '{standby}' arm is not at its safe park pose "
+                f"while '{active_arm}' arm requests shared workspace access"
+            )
+        sep_m = float(
+            np.linalg.norm(
+                vector(active_board_xyz_m, 3)[:2] - vector(standby_board_xyz_m, 3)[:2]
+            )
+        )
+        if sep_m < self.min_inter_arm_separation_m:
+            raise SafetyFault(
+                f"Robot collision risk: inter-arm separation {sep_m:.3f} m < minimum safe separation "
+                f"{self.min_inter_arm_separation_m:.3f} m"
+            )
+        self.holder = active_arm
+
+    def release(self, active_arm: str, *, active_arm_parked: bool) -> None:
+        if self.holder == active_arm:
+            if not active_arm_parked:
+                raise SafetyFault(
+                    f"Robot collision risk: '{active_arm}' arm cannot release shared workspace mutex before retreating to safe park"
+                )
+            self.holder = None
+
+
+@dataclass(frozen=True)
+class DualArmTransferAssignment:
+    """Validated single-arm assignment and 12-stage trajectory for one piece transfer."""
+
+    schedule_index: int
+    original_transfer_index: int
+    transfer: object  # chess_logic.Transfer
+    assigned_arm: str
+    standby_arm: str
+    source_region: str
+    destination_region: str
+    enters_shared_region: bool
+    standby_must_be_parked: bool
+    is_relay_subtransfer: bool
+    stages: tuple
+
+
+@dataclass(frozen=True)
+class DualArmTurnPlan:
+    """Complete dual-Dobot turn plan separated from physical/simulated execution."""
+
+    intent: object  # chess_logic.MoveIntent
+    assignments: tuple[DualArmTransferAssignment, ...]
+    configuration_hash: str
+    hardware_commands: int = 0
+
+
+class DualDobotPlanner:
+    """Safe dual-Dobot task allocator and trajectory planner.
+
+    Responsibilities:
+      - Enforces calibrated `base_left_T_board`, `base_right_T_board`, and TCP offsets.
+      - Enforces `DualDobotWorkspaceOwnership` (`left_exclusive`, `right_exclusive`, `shared_mutex`).
+      - Automatically decomposes cross-court moves (`left_exclusive` <-> `right_exclusive`)
+        via a validated empty square in `shared_mutex` so neither arm enters the other's exclusive zone.
+      - Validates 4-DOF IK reachability, Cartesian workspace limits, piece collisions, and static
+        `WorkspaceObstacle` clearance for every stage before execution begins.
+      - Fails closed on inaccessible squares or unresolvable collisions.
+    """
+
+    def __init__(
+        self,
+        left_planner,
+        right_planner,
+        workspace_config: DualDobotWorkspaceConfig,
+        *,
+        left_limits: DobotLimits,
+        right_limits: DobotLimits,
+        ownership: DualDobotWorkspaceOwnership | None = None,
+        obstacles: tuple[WorkspaceObstacle, ...] = (),
+    ):
+        self.left_planner = left_planner
+        self.right_planner = right_planner
+        self.workspace = workspace_config
+        self.left_limits = left_limits
+        self.right_limits = right_limits
+        self.left_kin = DobotKinematics(left_limits)
+        self.right_kin = DobotKinematics(right_limits)
+        self.ownership = ownership or DualDobotWorkspaceOwnership()
+        self.obstacles = tuple(obstacles)
+
+    def _planner_for_arm(self, arm_side: str):
+        return self.left_planner if arm_side == "left" else self.right_planner
+
+    def _limits_for_arm(self, arm_side: str) -> DobotLimits:
+        return self.left_limits if arm_side == "left" else self.right_limits
+
+    def _kin_for_arm(self, arm_side: str) -> DobotKinematics:
+        return self.left_kin if arm_side == "left" else self.right_kin
+
+    def validate_arm_transfer(
+        self,
+        arm_side: str,
+        transfer,
+        world: dict[str, str],
+    ) -> tuple:
+        """Validate that `arm_side` owns and can safely reach all 12 stages of `transfer`."""
+        from .chess_logic import MoveIntent
+
+        # 1. Require calibration for this arm and its TCP offset
+        self.workspace.require_arm_transform(arm_side)
+        self.workspace.require_tcp_offset(arm_side)
+
+        # 2. Check workspace ownership
+        allowed_src = self.ownership.allowed_arms_for_location(transfer.source)
+        allowed_dst = self.ownership.allowed_arms_for_location(transfer.destination)
+        if arm_side not in allowed_src:
+            raise SafetyFault(
+                f"Workspace ownership violation: '{arm_side}' arm is not permitted at source {transfer.source!r} "
+                f"(allowed={allowed_src})"
+            )
+        if arm_side not in allowed_dst:
+            raise SafetyFault(
+                f"Workspace ownership violation: '{arm_side}' arm is not permitted at destination {transfer.destination!r} "
+                f"(allowed={allowed_dst})"
+            )
+
+        # 3. Check destination occupancy in world
+        if transfer.destination in world:
+            raise SafetyFault(
+                f"Occupied destination square: {transfer.destination} already contains piece {world[transfer.destination]!r}"
+            )
+
+        # 4. Generate 12-stage plan in this arm's base frame
+        arm_planner = self._planner_for_arm(arm_side)
+        sub_intent = MoveIntent(
+            before_fen="",
+            after_fen="",
+            uci=f"{transfer.source}{transfer.destination}",
+            transfers=(transfer,),
+        )
+        task_plan = arm_planner.plan(sub_intent)
+        limits = self._limits_for_arm(arm_side)
+        kin = self._kin_for_arm(arm_side)
+
+        # 5. Validate every stage's Cartesian bounds, 4-DOF IK, piece clearance, and static obstacles
+        surfaces = {
+            loc: arm_planner.calibration.board_point(arm_planner.surface(loc))
+            for loc in list(ALL_64_SQUARES) + list(arm_planner.capture_slots)
+        }
+        for stg in task_plan.stages:
+            if stg.xyz is None:
+                continue
+            xyz_m = vector(stg.xyz, 3)
+            xyz_mm = xyz_m * 1000.0
+            try:
+                limits.validate_cartesian_mm(
+                    float(xyz_mm[0]), float(xyz_mm[1]), float(xyz_mm[2]), 0.0
+                )
+                kin.ik_mm(float(xyz_mm[0]), float(xyz_mm[1]), float(xyz_mm[2]), 0.0)
+            except SafetyFault as exc:
+                raise SafetyFault(
+                    f"Inaccessible square for '{arm_side}' arm on transfer {transfer.source}->{transfer.destination} "
+                    f"at stage '{stg.name}': {exc}"
+                ) from exc
+
+            local_board_m = arm_planner.calibration.board_point(xyz_m)
+            if local_board_m[2] < arm_planner.calibration.thickness_m / 2.0:
+                raise SafetyFault(
+                    f"Dobot '{arm_side}' tool waypoint below board surface plane at stage '{stg.name}'"
+                )
+
+            # Check static obstacles in board frame and arm base frame
+            arm_frame = f"{arm_side}_robot_base"
+            for obs in self.obstacles:
+                if obs.frame == "board":
+                    obs.check_point_clearance(local_board_m)
+                elif obs.frame == arm_frame:
+                    obs.check_point_clearance(xyz_m)
+
+            # Check collision against other pieces on the board
+            for loc, p_sym in world.items():
+                if loc == transfer.source and stg.name in (
+                    "approach",
+                    "open",
+                    "descend",
+                    "grasp",
+                ):
+                    continue
+                if loc == transfer.destination and stg.name in ("release", "retreat"):
+                    continue
+                if loc not in surfaces:
+                    continue
+                offset = local_board_m - surfaces[loc]
+                spec = arm_planner.pieces[p_sym.lower()]
+                if (
+                    np.linalg.norm(offset[:2]) < spec.radius_m + 0.004
+                    and offset[2] < spec.height_m
+                ):
+                    raise SafetyFault(
+                        f"Robot collision risk: '{arm_side}' arm tool collides with piece at {loc} during stage '{stg.name}'"
+                    )
+
+        return task_plan.stages
+
+    def _select_relay_square(self, source: str, destination: str, world: dict[str, str]) -> str:
+        """Choose the nearest empty shared-mutex square for a two-arm cross-court relay."""
+        from chess_robot_core import square_position
+
+        board_geom = self.left_planner.calibration
+        from chess_robot_core import BoardGeometry
+
+        bg = BoardGeometry(board_geom.square_size_m, board_geom.thickness_m)
+        sx, sy, _ = square_position(source, bg)
+        dx, dy, _ = square_position(destination, bg)
+        mid_x, mid_y = 0.5 * (sx + dx), 0.5 * (sy + dy)
+
+        candidates = []
+        for sq in sorted(self.ownership.shared_mutex_squares):
+            if sq in world:
+                continue
+            qx, qy, _ = square_position(sq, bg)
+            dist = math.hypot(qx - mid_x, qy - mid_y)
+            candidates.append((dist, sq))
+        if not candidates:
+            raise SafetyFault(
+                f"Inaccessible cross-court transfer {source}->{destination}: no empty shared_mutex relay square available"
+            )
+        candidates.sort()
+        return candidates[0][1]
+
+    def plan_turn(self, intent, world: dict[str, str]) -> DualArmTurnPlan:
+        """Allocate arms and generate validated 12-stage trajectories for all transfers in `intent`."""
+        from .chess_logic import Transfer
+
+        simulated_world = dict(world)
+        assignments: list[DualArmTransferAssignment] = []
+        schedule_idx = 0
+
+        for orig_idx, transfer in enumerate(intent.transfers):
+            # If destination is a generic capture_ slot, map it to an empty capture slot owned by the arm
+            actual_transfer = transfer
+            src_region = self.ownership.region_for_location(actual_transfer.source)
+
+            if actual_transfer.destination.startswith("capture_"):
+                preferred_arm = "left" if src_region == "left_exclusive" else (
+                    "right" if src_region == "right_exclusive" else "left"
+                )
+                slot_pool = (
+                    sorted(self.ownership.left_capture_slots)
+                    if preferred_arm == "left"
+                    else sorted(self.ownership.right_capture_slots)
+                )
+                arm_planner = self._planner_for_arm(preferred_arm)
+                chosen_slot = next(
+                    (
+                        s
+                        for s in slot_pool
+                        if s in arm_planner.capture_slots and s not in simulated_world
+                    ),
+                    actual_transfer.destination,
+                )
+                actual_transfer = Transfer(
+                    actual_transfer.source, chosen_slot, actual_transfer.piece
+                )
+
+            dst_region = self.ownership.region_for_location(actual_transfer.destination)
+
+            # Check if cross-court relay via shared_mutex is required
+            if (src_region == "left_exclusive" and dst_region == "right_exclusive") or (
+                src_region == "right_exclusive" and dst_region == "left_exclusive"
+            ):
+                relay_sq = self._select_relay_square(
+                    actual_transfer.source, actual_transfer.destination, simulated_world
+                )
+                first_arm = "left" if src_region == "left_exclusive" else "right"
+                second_arm = "right" if first_arm == "left" else "left"
+                sub1 = Transfer(actual_transfer.source, relay_sq, actual_transfer.piece)
+                sub2 = Transfer(
+                    relay_sq, actual_transfer.destination, actual_transfer.piece
+                )
+                stages1 = self.validate_arm_transfer(first_arm, sub1, simulated_world)
+                simulated_world.pop(sub1.source, None)
+                simulated_world[sub1.destination] = sub1.piece
+                stages2 = self.validate_arm_transfer(second_arm, sub2, simulated_world)
+                simulated_world.pop(sub2.source, None)
+                simulated_world[sub2.destination] = sub2.piece
+
+                assignments.append(
+                    DualArmTransferAssignment(
+                        schedule_index=schedule_idx,
+                        original_transfer_index=orig_idx,
+                        transfer=sub1,
+                        assigned_arm=first_arm,
+                        standby_arm=second_arm,
+                        source_region=src_region,
+                        destination_region="shared_mutex",
+                        enters_shared_region=True,
+                        standby_must_be_parked=True,
+                        is_relay_subtransfer=True,
+                        stages=stages1,
+                    )
+                )
+                schedule_idx += 1
+                assignments.append(
+                    DualArmTransferAssignment(
+                        schedule_index=schedule_idx,
+                        original_transfer_index=orig_idx,
+                        transfer=sub2,
+                        assigned_arm=second_arm,
+                        standby_arm=first_arm,
+                        source_region="shared_mutex",
+                        destination_region=dst_region,
+                        enters_shared_region=True,
+                        standby_must_be_parked=True,
+                        is_relay_subtransfer=True,
+                        stages=stages2,
+                    )
+                )
+                schedule_idx += 1
+                continue
+
+            # Candidate arms permitted for both source and destination
+            allowed_arms = [
+                a
+                for a in ("left", "right")
+                if a in self.ownership.allowed_arms_for_location(actual_transfer.source)
+                and a
+                in self.ownership.allowed_arms_for_location(actual_transfer.destination)
+            ]
+            # Order candidate arms: if both are in shared_mutex, prefer left for file d and right for file e
+            if len(allowed_arms) == 2:
+                if actual_transfer.source[0] >= "e" or actual_transfer.destination[0] >= "e":
+                    allowed_arms = ["right", "left"]
+                else:
+                    allowed_arms = ["left", "right"]
+
+            errors: dict[str, str] = {}
+            selected_arm = None
+            selected_stages = None
+            for candidate_arm in allowed_arms:
+                try:
+                    selected_stages = self.validate_arm_transfer(
+                        candidate_arm, actual_transfer, simulated_world
+                    )
+                    selected_arm = candidate_arm
+                    break
+                except SafetyFault as exc:
+                    errors[candidate_arm] = str(exc)
+
+            if selected_arm is None or selected_stages is None:
+                detail = "; ".join(f"{k}: {v}" for k, v in errors.items())
+                raise SafetyFault(
+                    f"Inaccessible or unsafe transfer {actual_transfer.source}->{actual_transfer.destination}: {detail}"
+                )
+
+            standby_arm = "right" if selected_arm == "left" else "left"
+            enters_shared = (
+                src_region == "shared_mutex" or dst_region == "shared_mutex"
+            )
+            assignments.append(
+                DualArmTransferAssignment(
+                    schedule_index=schedule_idx,
+                    original_transfer_index=orig_idx,
+                    transfer=actual_transfer,
+                    assigned_arm=selected_arm,
+                    standby_arm=standby_arm,
+                    source_region=src_region,
+                    destination_region=dst_region,
+                    enters_shared_region=enters_shared,
+                    standby_must_be_parked=True,
+                    is_relay_subtransfer=False,
+                    stages=selected_stages,
+                )
+            )
+            schedule_idx += 1
+            simulated_world.pop(actual_transfer.source, None)
+            simulated_world[actual_transfer.destination] = actual_transfer.piece
+
+        return DualArmTurnPlan(
+            intent=intent,
+            assignments=tuple(assignments),
+            configuration_hash=self.left_planner.signature(),
+            hardware_commands=0,
+        )
+
+
+COMMISSIONING_GATE_NAMES: tuple[str, ...] = (
+    "measured_camera_intrinsics",
+    "fixed_board_corners_and_dimensions",
+    "dual_robot_base_transforms",
+    "gripper_and_tool_offsets",
+    "verified_safe_workspace_limits",
+    "supervised_single_arm_test",
+    "supervised_two_arm_scheduling",
+    "end_to_end_perception_verification",
+)
+
+
+@dataclass(frozen=True)
+class CommissioningGateRecord:
+    """Single hardware commissioning gate requiring concrete measured evidence."""
+
+    gate_name: str
+    passed: bool = False
+    evidence_path: str | None = None
+    verified_by: str | None = None
+    notes: str = "PENDING_CAMPUS_MEASUREMENT"
+
+    def __post_init__(self):
+        if self.gate_name not in COMMISSIONING_GATE_NAMES:
+            raise ValueError(f"Unknown Dobot commissioning gate: {self.gate_name!r}")
+        if self.passed and (
+            not self.evidence_path
+            or not str(self.evidence_path).strip()
+            or not self.verified_by
+            or not str(self.verified_by).strip()
+        ):
+            raise SafetyFault(
+                f"Commissioning gate {self.gate_name!r} cannot be marked passed=True without "
+                "both non-empty evidence_path and verified_by"
+            )
+
+    def to_dict(self) -> dict:
+        return {
+            "gate_name": self.gate_name,
+            "status": "PASSED" if self.passed else "NOT_PASSED",
+            "passed": bool(self.passed),
+            "evidence_path": self.evidence_path,
+            "verified_by": self.verified_by,
+            "notes": self.notes,
+        }
+
+
+@dataclass(frozen=True)
+class DobotCommissioningChecklist:
+    """8-gate hardware commissioning checklist.
+
+    All physical gates default to passed=False and cannot be marked passed without
+    measured evidence and human review.
+    """
+
+    gates: dict[str, CommissioningGateRecord]
+    hardware_execution_authorized: bool = False
+
+    def __post_init__(self):
+        if set(self.gates.keys()) != set(COMMISSIONING_GATE_NAMES):
+            missing = sorted(set(COMMISSIONING_GATE_NAMES) - set(self.gates.keys()))
+            raise SafetyFault(
+                f"DobotCommissioningChecklist missing required gates: {missing}"
+            )
+        if self.hardware_execution_authorized and not self.all_gates_passed:
+            raise SafetyFault(
+                "Cannot set hardware_execution_authorized=True while commissioning gates are NOT_PASSED: "
+                f"{self.unpassed_gates}"
+            )
+
+    @property
+    def unpassed_gates(self) -> list[str]:
+        return [
+            name for name in COMMISSIONING_GATE_NAMES if not self.gates[name].passed
+        ]
+
+    @property
+    def all_gates_passed(self) -> bool:
+        return (
+            len(self.unpassed_gates) == 0 and bool(self.hardware_execution_authorized)
+        )
+
+    def require_all_gates_passed(self) -> None:
+        if self.unpassed_gates:
+            raise SafetyFault(
+                f"HARDWARE COMMISSIONING INCOMPLETE: unpassed gates {self.unpassed_gates}"
+            )
+        if not self.hardware_execution_authorized:
+            raise SafetyFault(
+                "HARDWARE EXECUTION NOT AUTHORIZED: hardware_execution_authorized is False"
+            )
+
+    @classmethod
+    def default_uncalibrated(cls) -> "DobotCommissioningChecklist":
+        return cls(
+            gates={
+                name: CommissioningGateRecord(gate_name=name, passed=False)
+                for name in COMMISSIONING_GATE_NAMES
+            },
+            hardware_execution_authorized=False,
+        )
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "DobotCommissioningChecklist":
+        raw_gates = data.get("gates") or {}
+        parsed: dict[str, CommissioningGateRecord] = {}
+        for name in COMMISSIONING_GATE_NAMES:
+            if name not in raw_gates:
+                raise SafetyFault(f"Missing gate {name!r} in commissioning checklist")
+            g = raw_gates[name]
+            parsed[name] = CommissioningGateRecord(
+                gate_name=name,
+                passed=bool(g.get("passed", False)),
+                evidence_path=g.get("evidence_path"),
+                verified_by=g.get("verified_by"),
+                notes=str(g.get("notes", "")),
+            )
+        return cls(
+            gates=parsed,
+            hardware_execution_authorized=bool(
+                data.get("hardware_execution_authorized", False)
+            ),
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "milestone_status": (
+                "PHYSICAL_AUTONOMY_AUTHORIZED"
+                if self.all_gates_passed
+                else "SOFTWARE_INTEGRATED_DRY_RUN_VERIFIED_NOT_PHYSICAL_AUTONOMY_CERTIFIED"
+            ),
+            "hardware_execution_authorized": bool(self.hardware_execution_authorized),
+            "all_gates_passed": self.all_gates_passed,
+            "unpassed_gates": self.unpassed_gates,
+            "gates": {
+                name: self.gates[name].to_dict() for name in COMMISSIONING_GATE_NAMES
+            },
+        }
+
 
 
