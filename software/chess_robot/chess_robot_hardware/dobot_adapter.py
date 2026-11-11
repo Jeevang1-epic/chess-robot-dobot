@@ -452,8 +452,16 @@ class MockDobotSerial:
         initial_r_deg: float = 0.0,
         faults: tuple[str, ...] | list[str] = (),
         read_latency_s: float = 0.002,
+        device_sn: str = "MOCKDOBOT0001",
+        device_name: str = "MockDobot",
+        device_version: tuple[int, int, int] = (3, 4, 0),
+        home_params_mm: tuple[float, float, float, float] = (200.0, 0.0, 60.0, 0.0),
     ):
         self.limits = limits or DobotLimits()
+        self.device_sn = str(device_sn)
+        self.device_name = str(device_name)
+        self.device_version = tuple(int(v) for v in device_version)
+        self.home_params_mm = tuple(float(v) for v in home_params_mm)
         self.kinematics = DobotKinematics(self.limits)
         j1, j2, j3, j4 = self.kinematics.ik_mm(
             initial_xyz_mm[0], initial_xyz_mm[1], initial_xyz_mm[2], initial_r_deg
@@ -2277,8 +2285,23 @@ class DobotCommissioningChecklist:
             ),
         )
 
+    @classmethod
+    def from_json(cls, path) -> "DobotCommissioningChecklist":
+        import json
+        from pathlib import Path
+
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls.from_dict(data)
+
     def to_dict(self) -> dict:
+        total = len(COMMISSIONING_GATE_NAMES)
+        passed_cnt = total - len(self.unpassed_gates)
         return {
+            "status": (
+                "ALL_COMMISSIONING_GATES_PASSED"
+                if self.all_gates_passed
+                else "COMMISSIONING_GATES_INCOMPLETE"
+            ),
             "milestone_status": (
                 "PHYSICAL_AUTONOMY_AUTHORIZED"
                 if self.all_gates_passed
@@ -2286,11 +2309,16 @@ class DobotCommissioningChecklist:
             ),
             "hardware_execution_authorized": bool(self.hardware_execution_authorized),
             "all_gates_passed": self.all_gates_passed,
+            "passed_count": passed_cnt,
+            "total_gates": total,
             "unpassed_gates": self.unpassed_gates,
             "gates": {
                 name: self.gates[name].to_dict() for name in COMMISSIONING_GATE_NAMES
             },
         }
+
+    def summary(self) -> dict:
+        return self.to_dict()
 
 
 
