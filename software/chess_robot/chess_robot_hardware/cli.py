@@ -7,18 +7,26 @@ from pathlib import Path
 from .geometry import BoardCalibration, fit_rigid
 from .safety import Limits, SafetyFault
 from .camera_pipeline import (
+    AprilTag32ChessboardLayout,
     AprilTagBoardLayout,
     CameraInputConfig,
     CameraIntrinsics,
     CameraSource,
+    CameraUndistortionProcessor,
     OverheadCameraObserver,
     analyze_apriltag_frame,
     calibrate_camera_intrinsics,
+    calibrate_chessboard_dataset,
     cv2,
+    draw_apriltag_32_board_overlay,
     draw_apriltag_overlay,
+    enumerate_mvs_cameras,
+    load_image_file,
+    localize_apriltag_32_chessboard,
     localize_board_with_layout,
     observe_temporary_apriltag_grid,
     render_synthetic_overhead_board,
+    run_chessboard_calibration_capture,
     save_png_image,
 )
 from .dobot_adapter import (
@@ -27,14 +35,150 @@ from .dobot_adapter import (
     DobotLimits,
     DobotUSBTransport,
     DualDobotPerceptionMapper,
+    DualDobotWorkspaceConfig,
     MockDobotSerial,
     SingleDobotCommissioningController,
     check_dobot_readonly_connection,
     discover_dual_dobot_arms,
+    load_board_to_dobot_calibration_file,
+    propose_guarded_vision_target,
+    register_measured_board_to_dobot_calibration,
 )
 from chess_robot_core import BoardGeometry
 
 STARTING_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+
+def run_apriltag_32_board_verification(
+    config: CameraInputConfig,
+    *,
+    layout: AprilTag32ChessboardLayout,
+    output_dir: Path,
+    intrinsics_path: Path | None = None,
+    headless: bool = False,
+    max_frames: int = 0,
+    require_all_32: bool = False,
+    min_detected_board_tags: int = 4,
+    capture_factory=None,
+) -> dict:
+    """Run live or headless 32-AprilTag chessboard localization and verification (tag36h11 IDs 0..31).
+
+    Saves timestamped detection records (`detections_32board.jsonl`), annotated evidence image
+    (`annotated_apriltag_32_board.png`), and `result.json`. Cleanly handles Q/Esc, window close,
+    and Ctrl+C without touching any robot hardware.
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    detections_jsonl = output_dir / "detections_32board.jsonl"
+
+    intrinsics: CameraIntrinsics | None = None
+    undist_proc: CameraUndistortionProcessor | None = None
+    if intrinsics_path is not None:
+        intrinsics = CameraIntrinsics.load_file(intrinsics_path)
+        undist_proc = CameraUndistortionProcessor(intrinsics)
+
+    limit = max_frames if max_frames > 0 else (1 if config.source_type == "image" else 0)
+    win_name = "Dobot 32-AprilTag Chessboard Localization (Q/Esc=Quit)"
+    completion_status = "COMPLETED"
+    termination_reason = "end_of_stream"
+    mvs_device_dict: dict | None = None
+    records: list[dict] = []
+    evidence_images: list[str] = []
+
+    source = CameraSource(config, capture_factory=capture_factory)
+    source.open()
+    if source.mvs_device_info is not None:
+        mvs_device_dict = source.mvs_device_info.to_dict()
+
+    try:
+        with detections_jsonl.open("a", encoding="utf-8") as log_fp:
+            while True:
+                if limit > 0 and source.frames_read >= limit:
+                    termination_reason = "max_frames_reached"
+                    break
+                pkt = source.read_frame()
+                if pkt is None:
+                    termination_reason = "end_of_stream"
+                    break
+
+                obs = localize_apriltag_32_chessboard(
+                    pkt.image,
+                    layout,
+                    intrinsics=intrinsics,
+                    undistort_processor=undist_proc,
+                    timestamp_s=pkt.timestamp_s,
+                    frame_index=pkt.frame_index,
+                    require_all_32=require_all_32,
+                    min_detected_board_tags=min_detected_board_tags,
+                )
+                obs_dict = obs.to_dict()
+                records.append(obs_dict)
+                log_fp.write(json.dumps(obs_dict, allow_nan=False) + "\n")
+                log_fp.flush()
+
+                vis_base = (
+                    undist_proc.undistort_frame(pkt.image)
+                    if undist_proc is not None
+                    else pkt.image
+                )
+                overlay = draw_apriltag_32_board_overlay(vis_base, obs)
+                if len(evidence_images) == 0:
+                    ev_path = output_dir / "annotated_apriltag_32_board.png"
+                    save_png_image(ev_path, overlay)
+                    evidence_images.append(str(ev_path))
+
+                if not headless and cv2 is not None and hasattr(cv2, "imshow"):
+                    cv2.imshow(win_name, overlay)
+                    key_code = cv2.waitKey(1 if config.source_type != "image" else 50) & 0xFF
+                    if hasattr(cv2, "getWindowProperty"):
+                        try:
+                            vis = cv2.getWindowProperty(
+                                win_name, getattr(cv2, "WND_PROP_VISIBLE", 1)
+                            )
+                            if vis < 1:
+                                termination_reason = "window_closed"
+                                break
+                        except Exception:
+                            termination_reason = "window_closed"
+                            break
+                    if key_code in (ord("q"), ord("Q"), 27):
+                        termination_reason = "user_quit_key"
+                        break
+    except KeyboardInterrupt:
+        completion_status = "INTERRUPTED"
+        termination_reason = "keyboard_interrupt"
+    finally:
+        source.close()
+        if not headless and cv2 is not None and hasattr(cv2, "destroyAllWindows"):
+            try:
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
+
+    summary = {
+        "status": (
+            "APRILTAG_32_BOARD_VERIFICATION_COMPLETE"
+            if completion_status == "COMPLETED" and len(records) > 0
+            else "APRILTAG_32_BOARD_VERIFICATION_INTERRUPTED"
+        ),
+        "stage": "board_localization_only",
+        "completion_status": completion_status,
+        "termination_reason": termination_reason,
+        "layout": layout.to_dict(),
+        "mvs_camera_device": mvs_device_dict,
+        "intrinsics_loaded": intrinsics is not None,
+        "undistortion_applied": undist_proc is not None,
+        "frames_processed": len(records),
+        "latest_observation": records[-1] if records else None,
+        "evidence_images": evidence_images,
+        "detections_jsonl": str(detections_jsonl),
+        "serial_connections_opened": 0,
+        "hardware_commands": 0,
+    }
+    (output_dir / "result.json").write_text(
+        json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+    return summary
 
 
 def run_camera_verification(
@@ -293,10 +437,91 @@ def main():
     cal.add_argument("--measurements", type=Path, required=True)
     cal.add_argument("--max-error-m", type=float, required=True)
     cal.add_argument("--output", type=Path, required=True)
+    enum_cams = commands.add_parser("enumerate-cameras")
+    enum_cams.add_argument("--mvs-serial", default=None)
+    enum_cams.add_argument("--output", type=Path, required=True)
+    cap_cal = commands.add_parser("capture-calibration")
+    cap_cal.add_argument("--camera-index", type=int, default=0)
+    cap_cal.add_argument("--windows-camera", action="store_true")
+    cap_cal.add_argument("--mvs-camera", action="store_true")
+    cap_cal.add_argument("--mvs-serial", default="00DA8639425")
+    cap_cal.add_argument("--exposure-us", type=float, default=20000.0)
+    cap_cal.add_argument("--gain-db", type=float, default=8.0)
+    cap_cal.add_argument("--image", "--image-dir", dest="image", type=Path, default=None)
+    cap_cal.add_argument("--video", type=Path, default=None)
+    cap_cal.add_argument("--width", type=int, default=2592)
+    cap_cal.add_argument("--height", type=int, default=1944)
+    cap_cal.add_argument("--fps", type=float, default=30.0)
+    cap_cal.add_argument("--pattern-cols", type=int, default=7)
+    cap_cal.add_argument("--pattern-rows", type=int, default=7)
+    cap_cal.add_argument("--square-size-mm", type=float, default=None)
+    cap_cal.add_argument("--min-captures", type=int, default=20)
+    cap_cal.add_argument("--target-captures", type=int, default=25)
+    cap_cal.add_argument("--max-captures", type=int, default=30)
+    cap_cal.add_argument("--max-frames", type=int, default=0)
+    cap_cal.add_argument("--min-sharpness", type=float, default=20.0)
+    cap_cal.add_argument("--min-pose-diversity", type=float, default=8.0)
+    cap_cal.add_argument("--headless", action="store_true")
+    cap_cal.add_argument("--output", type=Path, required=True)
     cam_cal = commands.add_parser("calibrate-camera")
-    cam_cal.add_argument("--observations", type=Path, required=True)
+    cam_cal.add_argument("--observations", type=Path, default=None)
+    cam_cal.add_argument("--manifest", type=Path, default=None)
+    cam_cal.add_argument("--image-dir", type=Path, default=None)
+    cam_cal.add_argument("--square-size-mm", type=float, default=None)
+    cam_cal.add_argument("--pattern-cols", type=int, default=7)
+    cam_cal.add_argument("--pattern-rows", type=int, default=7)
+    cam_cal.add_argument("--camera-id", default="hikrobot_mv_ce050_30uc_00DA8639425")
+    cam_cal.add_argument("--min-views", type=int, default=3)
     cam_cal.add_argument("--max-reprojection-error-px", type=float, default=1.5)
+    cam_cal.add_argument("--provenance", default="measured_calibrated")
+    cam_cal.add_argument("--yaml-output", type=Path, default=None)
+    cam_cal.add_argument("--undistort-preview", action="store_true")
     cam_cal.add_argument("--output", type=Path, required=True)
+    undist_cmd = commands.add_parser("undistort-camera")
+    undist_cmd.add_argument("--intrinsics", type=Path, required=True)
+    undist_cmd.add_argument("--image", type=Path, default=None)
+    undist_cmd.add_argument("--mvs-camera", action="store_true")
+    undist_cmd.add_argument("--mvs-serial", default="00DA8639425")
+    undist_cmd.add_argument("--exposure-us", type=float, default=20000.0)
+    undist_cmd.add_argument("--gain-db", type=float, default=8.0)
+    undist_cmd.add_argument("--alpha", type=float, default=0.0)
+    undist_cmd.add_argument("--max-frames", type=int, default=1)
+    undist_cmd.add_argument("--headless", action="store_true")
+    undist_cmd.add_argument("--output", type=Path, required=True)
+    vboard32 = commands.add_parser("verify-apriltag-board")
+    vboard32.add_argument("--mvs-camera", action="store_true")
+    vboard32.add_argument("--mvs-serial", default="00DA8639425")
+    vboard32.add_argument("--exposure-us", type=float, default=20000.0)
+    vboard32.add_argument("--gain-db", type=float, default=8.0)
+    vboard32.add_argument("--image", type=Path, default=None)
+    vboard32.add_argument("--video", type=Path, default=None)
+    vboard32.add_argument("--square-size-mm", type=float, required=True)
+    vboard32.add_argument("--tag-size-mm", type=float, required=True)
+    vboard32.add_argument("--thickness-mm", type=float, default=10.0)
+    vboard32.add_argument("--board-layout", type=Path, default=None)
+    vboard32.add_argument("--intrinsics", type=Path, default=None)
+    vboard32.add_argument("--require-all-32", action="store_true")
+    vboard32.add_argument("--min-tags", type=int, default=4)
+    vboard32.add_argument("--max-frames", type=int, default=1)
+    vboard32.add_argument("--headless", action="store_true")
+    vboard32.add_argument("--output", type=Path, required=True)
+    prop_target = commands.add_parser("propose-vision-target")
+    prop_target.add_argument("--image", type=Path, required=True)
+    prop_target.add_argument("--intrinsics", type=Path, required=True)
+    prop_target.add_argument("--board-to-robot", type=Path, required=True)
+    prop_target.add_argument("--square-size-mm", type=float, required=True)
+    prop_target.add_argument("--tag-size-mm", type=float, required=True)
+    prop_target.add_argument("--target-square", default="e4")
+    prop_target.add_argument("--arm-side", choices=("left", "right"), default="left")
+    prop_target.add_argument("--hover-z-mm", type=float, default=35.0)
+    prop_target.add_argument("--allow-synthetic-fixture", action="store_true")
+    prop_target.add_argument("--output", type=Path, required=True)
+    insp_cal = commands.add_parser("inspect-calibration")
+    insp_cal.add_argument("--intrinsics", type=Path, default=None)
+    insp_cal.add_argument("--board-to-robot", type=Path, default=None)
+    insp_cal.add_argument("--arm-side", choices=("left", "right"), default="left")
+    insp_cal.add_argument("--allow-synthetic-fixture", action="store_true")
+    insp_cal.add_argument("--output", type=Path, required=True)
     vcam = commands.add_parser("verify-camera")
     vcam.add_argument("--camera-index", type=int, default=0)
     vcam.add_argument("--windows-camera", action="store_true")
@@ -415,6 +640,96 @@ def main():
         )
         print(json.dumps(result, indent=2))
         return
+    if args.command == "capture-calibration":
+        if args.image is not None:
+            src_type = "image"
+            in_path = args.image
+        elif args.video is not None:
+            src_type = "video"
+            in_path = args.video
+        elif args.mvs_camera:
+            src_type = "mvs"
+            in_path = None
+        elif args.windows_camera:
+            src_type = "windows_webcam"
+            in_path = None
+        else:
+            src_type = "webcam"
+            in_path = None
+        cam_cfg = CameraInputConfig(
+            source_type=src_type,
+            camera_index=args.camera_index,
+            input_path=in_path,
+            width=args.width,
+            height=args.height,
+            fps=args.fps,
+            output_dir=args.output,
+            exposure_time_us=args.exposure_us,
+            gain_db=args.gain_db,
+            mvs_serial_number=args.mvs_serial,
+        )
+        result = run_chessboard_calibration_capture(
+            cam_cfg,
+            output_dir=args.output,
+            pattern_size_wh=(args.pattern_cols, args.pattern_rows),
+            square_size_mm=args.square_size_mm,
+            min_captures=args.min_captures,
+            target_captures=args.target_captures,
+            max_captures=args.max_captures,
+            max_total_frames=args.max_frames,
+            headless=args.headless,
+            min_sharpness_laplacian_var=args.min_sharpness,
+            min_pose_diversity_score=args.min_pose_diversity,
+        )
+        (args.output / "result.json").write_text(
+            json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
+        print(json.dumps(result, indent=2))
+        return
+    if args.command == "verify-apriltag-board":
+        if args.image is not None:
+            src_type = "image"
+            in_path = args.image
+        elif args.video is not None:
+            src_type = "video"
+            in_path = args.video
+        elif args.mvs_camera:
+            src_type = "mvs"
+            in_path = None
+        else:
+            src_type = "webcam"
+            in_path = None
+        cam_cfg = CameraInputConfig(
+            source_type=src_type,
+            input_path=in_path,
+            output_dir=args.output,
+            exposure_time_us=args.exposure_us,
+            gain_db=args.gain_db,
+            mvs_serial_number=args.mvs_serial,
+        )
+        t2s = None
+        if args.board_layout is not None:
+            raw_bl = json.loads(args.board_layout.read_text(encoding="utf-8"))
+            if "tag_to_square" in raw_bl:
+                t2s = {int(k): str(v) for k, v in raw_bl["tag_to_square"].items()}
+        layout_32 = AprilTag32ChessboardLayout(
+            square_size_mm=args.square_size_mm,
+            tag_size_mm=args.tag_size_mm,
+            thickness_mm=args.thickness_mm,
+            tag_to_square=t2s,
+        )
+        result = run_apriltag_32_board_verification(
+            cam_cfg,
+            layout=layout_32,
+            output_dir=args.output,
+            intrinsics_path=args.intrinsics,
+            headless=args.headless,
+            max_frames=args.max_frames,
+            require_all_32=args.require_all_32,
+            min_detected_board_tags=args.min_tags,
+        )
+        print(json.dumps(result, indent=2))
+        return
     if args.command == "verify-camera":
         if args.image is not None:
             src_type = "image"
@@ -466,18 +781,159 @@ def main():
         print(json.dumps(result, indent=2))
         return
     args.output.mkdir(parents=True, exist_ok=False)
-    if args.command == "calibrate-camera":
-        raw_obs = json.loads(args.observations.read_text(encoding="utf-8"))
-        intr = calibrate_camera_intrinsics(
-            raw_obs.get("object_points_list", []),
-            raw_obs.get("image_points_list", []),
-            tuple(raw_obs.get("resolution_wh", (0, 0))),
-            camera_id=str(raw_obs.get("camera_id", "overhead_cam_01")),
-            max_reprojection_error_px=args.max_reprojection_error_px,
-            provenance=str(raw_obs.get("provenance", "measured_calibrated")),
+    if args.command == "enumerate-cameras":
+        result = enumerate_mvs_cameras(serial_number=args.mvs_serial)
+    elif args.command == "calibrate-camera":
+        if args.observations is not None:
+            raw_obs = json.loads(args.observations.read_text(encoding="utf-8"))
+            intr = calibrate_camera_intrinsics(
+                raw_obs.get("object_points_list", []),
+                raw_obs.get("image_points_list", []),
+                tuple(raw_obs.get("resolution_wh", (0, 0))),
+                camera_id=str(raw_obs.get("camera_id", args.camera_id)),
+                max_reprojection_error_px=args.max_reprojection_error_px,
+                provenance=str(raw_obs.get("provenance", args.provenance)),
+            )
+            intr.save_json(args.output / "camera_intrinsics.json")
+            intr.save_yaml(
+                args.yaml_output
+                if args.yaml_output is not None
+                else (args.output / "camera_intrinsics.yaml")
+            )
+            result = intr.to_dict()
+            result["hardware_commands"] = 0
+        else:
+            if args.square_size_mm is None:
+                raise SafetyFault(
+                    "NOT CALIBRATED: --square-size-mm is required when calibrating from chessboard images or manifest"
+                )
+            if args.manifest is None and args.image_dir is None:
+                raise SafetyFault(
+                    "NOT CALIBRATED: provide --manifest, --image-dir, or --observations to calibrate-camera"
+                )
+            result = calibrate_chessboard_dataset(
+                square_size_mm=args.square_size_mm,
+                pattern_size_wh=(args.pattern_cols, args.pattern_rows),
+                capture_manifest_path=args.manifest,
+                image_dir=args.image_dir,
+                camera_id=args.camera_id,
+                min_views=args.min_views,
+                max_reprojection_error_px=args.max_reprojection_error_px,
+                provenance=args.provenance,
+                output_json_path=args.output / "camera_intrinsics.json",
+                output_yaml_path=(
+                    args.yaml_output
+                    if args.yaml_output is not None
+                    else (args.output / "camera_intrinsics.yaml")
+                ),
+                undistort_preview_path=(
+                    args.output / "undistorted_preview.png"
+                    if args.undistort_preview
+                    else None
+                ),
+            )
+    elif args.command == "undistort-camera":
+        proc = CameraUndistortionProcessor.from_file(args.intrinsics, alpha=args.alpha)
+        if args.image is not None:
+            raw_img = load_image_file(args.image)
+            undist_img = proc.undistort_frame(raw_img)
+            comp_img = proc.render_comparison_preview(raw_img)
+            u_path = save_png_image(args.output / "undistorted_frame.png", undist_img)
+            c_path = save_png_image(args.output / "undistorted_comparison.png", comp_img)
+            result = {
+                "status": "UNDISTORTION_COMPLETE",
+                "camera_id": proc.intrinsics.camera_id,
+                "resolution_wh": list(proc.intrinsics.resolution_wh),
+                "optimal_new_camera_matrix_K": proc.optimal_new_camera_matrix_K.tolist(),
+                "maps_computed_count": proc.maps_computed_count,
+                "cache_hit_count": proc.cache_hit_count,
+                "undistorted_frame_path": str(u_path),
+                "comparison_preview_path": str(c_path),
+                "hardware_commands": 0,
+            }
+        else:
+            src_type = "mvs" if args.mvs_camera else "webcam"
+            cam_cfg = CameraInputConfig(
+                source_type=src_type,
+                width=proc.intrinsics.resolution_wh[0],
+                height=proc.intrinsics.resolution_wh[1],
+                exposure_time_us=args.exposure_us,
+                gain_db=args.gain_db,
+                mvs_serial_number=args.mvs_serial,
+            )
+            with CameraSource(cam_cfg) as src:
+                pkt = src.read_frame()
+                if pkt is None:
+                    raise SafetyFault("No frame received from camera for undistortion")
+                undist_img = proc.undistort_frame(pkt.image)
+                comp_img = proc.render_comparison_preview(pkt.image)
+                u_path = save_png_image(args.output / "undistorted_frame.png", undist_img)
+                c_path = save_png_image(args.output / "undistorted_comparison.png", comp_img)
+            result = {
+                "status": "UNDISTORTION_COMPLETE",
+                "camera_id": proc.intrinsics.camera_id,
+                "resolution_wh": list(proc.intrinsics.resolution_wh),
+                "optimal_new_camera_matrix_K": proc.optimal_new_camera_matrix_K.tolist(),
+                "maps_computed_count": proc.maps_computed_count,
+                "cache_hit_count": proc.cache_hit_count,
+                "undistorted_frame_path": str(u_path),
+                "comparison_preview_path": str(c_path),
+                "hardware_commands": 0,
+            }
+    elif args.command == "propose-vision-target":
+        intr = CameraIntrinsics.load_file(args.intrinsics)
+        t_mat = load_board_to_dobot_calibration_file(
+            args.board_to_robot,
+            arm_side=args.arm_side,
+            require_measured_hardware=not args.allow_synthetic_fixture,
         )
-        result = intr.to_dict()
-        result["hardware_commands"] = 0
+        ws = DualDobotWorkspaceConfig(
+            base_left_T_board=t_mat if args.arm_side == "left" else None,
+            base_right_T_board=t_mat if args.arm_side == "right" else None,
+            provenance=(
+                "synthetic_test_fixture"
+                if args.allow_synthetic_fixture
+                else "measured_calibrated"
+            ),
+        )
+        layout_32 = AprilTag32ChessboardLayout(
+            square_size_mm=args.square_size_mm,
+            tag_size_mm=args.tag_size_mm,
+        )
+        img = load_image_file(args.image)
+        result = propose_guarded_vision_target(
+            img,
+            camera_intrinsics=intr,
+            board_layout_32=layout_32,
+            workspace_config=ws,
+            target_square=args.target_square,
+            arm_side=args.arm_side,
+            hover_clearance_z_mm=args.hover_z_mm,
+            allow_synthetic_fixture=args.allow_synthetic_fixture,
+        )
+    elif args.command == "inspect-calibration":
+        intr_summary = None
+        if args.intrinsics is not None:
+            intr = CameraIntrinsics.load_file(args.intrinsics)
+            intr_summary = intr.to_dict()
+        b2r_summary = None
+        if args.board_to_robot is not None:
+            t_mat = load_board_to_dobot_calibration_file(
+                args.board_to_robot,
+                arm_side=args.arm_side,
+                require_measured_hardware=not args.allow_synthetic_fixture,
+            )
+            b2r_summary = {
+                "arm_side": args.arm_side,
+                f"base_{args.arm_side}_T_board": t_mat.tolist(),
+            }
+        result = {
+            "status": "CALIBRATION_INSPECTION_COMPLETE",
+            "camera_intrinsics": intr_summary,
+            "board_to_robot": b2r_summary,
+            "physical_motion_locked": True,
+            "hardware_commands": 0,
+        }
     elif args.command == "discover-dobots":
         recs = None
         if args.snapshot is not None:
