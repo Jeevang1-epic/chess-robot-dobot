@@ -2956,5 +2956,392 @@ class SingleDobotCommissioningController:
                 serial_stream.close()
 
 
+def register_measured_board_to_dobot_calibration(
+    board_points_3d_m,
+    robot_base_points_3d_m,
+    *,
+    heldout_board_3d_m,
+    heldout_base_3d_m,
+    arm_side: str = "left",
+    max_error_m: float = 0.002,
+    provenance: str = "measured_calibrated",
+    require_measured_hardware: bool = True,
+    camera_T_board=None,
+    output_json_path=None,
+    output_yaml_path=None,
+) -> dict:
+    """Register and validate a measured 3D board-to-DOBOT rigid transform (`base_<arm>_T_board`).
+
+    Enforces:
+      - Rejects synthetic transforms (`synthetic_test_fixture`) when `require_measured_hardware=True`.
+      - Requires >= 4 non-collinear 3D registration points and >= 2 independent 3D held-out points.
+      - Validates rotation orthogonality, det(R) = +1, fit residuals, and held-out residuals.
+      - Optionally chains `base_<arm>_T_camera = base_<arm>_T_board @ inv(camera_T_board)` when a
+        calibrated 6-DOF camera-to-board pose is provided.
+      - Persists structured JSON/YAML calibration records with physical-motion lockouts active.
+    """
+    import json
+    from pathlib import Path
+    from .geometry import transform
+
+    if require_measured_hardware and provenance == "synthetic_test_fixture":
+        raise SafetyFault(
+            "SYNTHETIC CALIBRATION REJECTED: synthetic_test_fixture transforms cannot be used "
+            "as physical camera-to-DOBOT hardware calibration"
+        )
+    if provenance not in (
+        "measured_calibrated",
+        "measured_reviewed",
+        "measured_unqualified",
+        "synthetic_test_fixture",
+    ):
+        raise SafetyFault(
+            f"NOT CALIBRATED: invalid board-to-DOBOT calibration provenance {provenance!r}"
+        )
+
+    cal = calibrate_board_to_robot_arm(
+        board_points_3d_m,
+        robot_base_points_3d_m,
+        heldout_board_3d_m=heldout_board_3d_m,
+        heldout_base_3d_m=heldout_base_3d_m,
+        arm_side=arm_side,
+        max_error_m=max_error_m,
+        provenance=provenance,
+    )
+    t_base_board = transform(np.asarray(cal[f"base_{arm_side}_T_board"], dtype=float))
+    t_board_base = np.linalg.inv(t_base_board)
+
+    r_mat = t_base_board[:3, :3]
+    ortho_err = float(np.linalg.norm(r_mat.T @ r_mat - np.eye(3)))
+    det_r = float(np.linalg.det(r_mat))
+    if ortho_err > 1e-6 or abs(det_r - 1.0) > 1e-6:
+        raise SafetyFault(
+            f"Invalid rotation matrix in board-to-{arm_side}-Dobot transform (ortho_err={ortho_err:.2e}, det={det_r:.6f})"
+        )
+
+    t_base_cam_list = None
+    t_cam_board_list = None
+    if camera_T_board is not None:
+        t_cam_board = transform(np.asarray(camera_T_board, dtype=float))
+        t_base_cam = transform(t_base_board @ np.linalg.inv(t_cam_board))
+        t_cam_board_list = t_cam_board.tolist()
+        t_base_cam_list = t_base_cam.tolist()
+
+    fit_res = cal["fit_residuals_m"]
+    held_res = cal["heldout_errors_m"]
+    record = {
+        "status": (
+            "MEASURED_BOARD_TO_DOBOT_CALIBRATED_MOTION_LOCKED"
+            if provenance != "synthetic_test_fixture"
+            else "SYNTHETIC_BOARD_TO_DOBOT_FIXTURE_ONLY"
+        ),
+        "calibration_complete": True,
+        "arm_side": arm_side,
+        "provenance": provenance,
+        "is_physical_hardware_calibration": provenance != "synthetic_test_fixture",
+        f"base_{arm_side}_T_board": t_base_board.tolist(),
+        f"board_T_base_{arm_side}": t_board_base.tolist(),
+        "camera_T_board": t_cam_board_list,
+        f"base_{arm_side}_T_camera": t_base_cam_list,
+        "rotation_orthogonality_error": round(ortho_err, 9),
+        "rotation_determinant": round(det_r, 9),
+        "fit_point_count": len(fit_res),
+        "heldout_point_count": len(held_res),
+        "fit_residuals_m": [round(float(x), 6) for x in fit_res],
+        "fit_rmse_mm": round(
+            float(math.sqrt(float(np.mean(np.square(fit_res))))) * 1000.0, 4
+        ),
+        "max_fit_error_mm": round(float(max(fit_res)) * 1000.0, 4),
+        "heldout_errors_m": [round(float(x), 6) for x in held_res],
+        "heldout_rmse_mm": round(
+            float(math.sqrt(float(np.mean(np.square(held_res))))) * 1000.0, 4
+        ),
+        "max_heldout_error_m": round(float(cal["max_heldout_error_m"]), 6),
+        "max_heldout_error_mm": round(float(cal["max_heldout_error_m"]) * 1000.0, 4),
+        "physical_motion_locked": True,
+        "requires_explicit_operator_go": True,
+        "automated_homing_enabled": False,
+        "j4_actuation_enabled": False,
+        "gripper_commands_enabled": False,
+        "hardware_commands": 0,
+    }
+
+    if output_json_path is not None:
+        p_json = Path(output_json_path)
+        p_json.parent.mkdir(parents=True, exist_ok=True)
+        p_json.write_text(
+            json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
+        record["saved_json_path"] = str(p_json)
+
+    if output_yaml_path is not None:
+        p_yaml = Path(output_yaml_path)
+        p_yaml.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            import yaml  # type: ignore
+
+            y_text = yaml.safe_dump(record, sort_keys=False)
+        except ImportError:
+            y_text = json.dumps(record, indent=2, allow_nan=False) + "\n"
+        p_yaml.write_text(y_text, encoding="utf-8")
+        record["saved_yaml_path"] = str(p_yaml)
+
+    return record
 
 
+def load_board_to_dobot_calibration_file(
+    path,
+    *,
+    arm_side: str = "left",
+    require_measured_hardware: bool = True,
+) -> np.ndarray:
+    """Load and validate a saved `base_<arm>_T_board` calibration file (JSON or YAML)."""
+    import json
+    from pathlib import Path
+    from .geometry import transform
+
+    p = Path(path)
+    if not p.is_file():
+        raise SafetyFault(f"NOT CALIBRATED: board-to-DOBOT calibration file not found: {p}")
+    raw = p.read_text(encoding="utf-8")
+    if p.suffix.lower() in (".yaml", ".yml"):
+        try:
+            import yaml  # type: ignore
+
+            data = yaml.safe_load(raw)
+        except ImportError:
+            data = json.loads(raw)
+    else:
+        data = json.loads(raw)
+
+    if not isinstance(data, dict) or data.get("calibration_complete") is False:
+        raise SafetyFault("NOT CALIBRATED: board-to-DOBOT calibration record is incomplete")
+    prov = str(data.get("provenance", "UNKNOWN"))
+    if require_measured_hardware and prov == "synthetic_test_fixture":
+        raise SafetyFault(
+            "SYNTHETIC CALIBRATION REJECTED: synthetic_test_fixture transform cannot be loaded for hardware operation"
+        )
+    if prov not in (
+        "measured_calibrated",
+        "measured_reviewed",
+        "measured_unqualified",
+        "synthetic_test_fixture",
+    ):
+        raise SafetyFault(f"NOT CALIBRATED: unrecognized transform provenance {prov!r}")
+    key = f"base_{arm_side}_T_board"
+    if key not in data or data[key] is None:
+        raise SafetyFault(f"NOT CALIBRATED: {key!r} missing in calibration file {p}")
+    return transform(np.asarray(data[key], dtype=float))
+
+
+def propose_guarded_vision_target(
+    image: np.ndarray,
+    *,
+    camera_intrinsics,
+    board_layout_32,
+    workspace_config: DualDobotWorkspaceConfig,
+    target_square: str = "e4",
+    arm_side: str = "left",
+    hover_clearance_z_mm: float = 35.0,
+    min_safe_board_clearance_z_mm: float = 15.0,
+    wrist_r_deg: float = 0.0,
+    timestamp_s: float = 0.0,
+    now_s: float | None = None,
+    max_age_s: float = 1.0,
+    allow_synthetic_fixture: bool = False,
+    obstacles: tuple[WorkspaceObstacle, ...] = (),
+    undistort_processor=None,
+) -> dict:
+    """Execute the complete guarded camera-to-DOBOT target proposal pipeline without physical motion:
+
+    Camera -> undistortion -> AprilTag detection -> board pose -> board-to-robot transform
+    -> workspace/IK validation -> guarded target proposal.
+
+    Enforces:
+      - Rejects synthetic intrinsics or synthetic robot transforms unless `allow_synthetic_fixture=True`.
+      - Undistorts frame with `CameraUndistortionProcessor` and validates frame resolution.
+      - Localizes the 32-AprilTag chessboard (`localize_apriltag_32_chessboard`) and solves 6-DOF `camera_T_board`.
+      - Computes 3D target hover point in `board`, `camera`, and `<arm>_robot_base` coordinate frames.
+      - Validates DOBOT Cartesian workspace bounds, 4-DOF IK (`j1..j4` and `j3 - j2` coupling),
+        board surface clearance, and static obstacles.
+      - Maintains strict physical-motion lockouts (`hardware_commands = 0`, no homing, no J4, no gripper).
+    """
+    from chess_robot_core import square_position
+    from .camera_pipeline import (
+        AprilTag32ChessboardLayout,
+        CameraIntrinsics,
+        CameraUndistortionProcessor,
+        _is_valid_algebraic_square_name,
+        localize_apriltag_32_chessboard,
+    )
+
+    if not isinstance(camera_intrinsics, CameraIntrinsics):
+        raise SafetyFault(
+            "NOT CALIBRATED: valid CameraIntrinsics is required for vision-directed target proposal"
+        )
+    if not isinstance(board_layout_32, AprilTag32ChessboardLayout):
+        raise SafetyFault(
+            "NOT CALIBRATED: valid AprilTag32ChessboardLayout is required for 32-tag board localization"
+        )
+    if not _is_valid_algebraic_square_name(target_square):
+        raise SafetyFault(f"Invalid target chess square {target_square!r}")
+    if arm_side not in ("left", "right"):
+        raise ValueError(f"arm_side must be 'left' or 'right', got {arm_side!r}")
+    if abs(float(wrist_r_deg)) > 1e-6:
+        raise SafetyFault(
+            "J4 LOCKOUT: non-zero wrist rotation (wrist_r_deg != 0) is locked out during calibration target proposal"
+        )
+
+    if not allow_synthetic_fixture:
+        if camera_intrinsics.provenance == "synthetic_test_fixture":
+            raise SafetyFault(
+                "SYNTHETIC CALIBRATION REJECTED: camera_intrinsics has provenance 'synthetic_test_fixture'; "
+                "real measured camera calibration is required"
+            )
+        if workspace_config.provenance == "synthetic_test_fixture":
+            raise SafetyFault(
+                "SYNTHETIC CALIBRATION REJECTED: workspace_config has provenance 'synthetic_test_fixture'; "
+                "real measured board-to-DOBOT calibration is required"
+            )
+
+    if float(hover_clearance_z_mm) < float(min_safe_board_clearance_z_mm):
+        raise SafetyFault(
+            f"Unsafe hover clearance {hover_clearance_z_mm:.2f} mm < minimum safe clearance "
+            f"{min_safe_board_clearance_z_mm:.2f} mm above chessboard"
+        )
+
+    t_base_board = workspace_config.require_arm_transform(arm_side)
+
+    # Stage 1 & 2: Camera frame validation + real-time lens undistortion
+    proc = undistort_processor or CameraUndistortionProcessor(camera_intrinsics)
+    undist_frame = proc.undistort_frame(image)
+
+    # Stage 3 & 4: AprilTag 36h11 detection + 32-tag chessboard localization & 6-DOF board pose
+    board_obs = localize_apriltag_32_chessboard(
+        undist_frame,
+        board_layout_32,
+        intrinsics=camera_intrinsics,
+        undistort_processor=None,
+        timestamp_s=timestamp_s,
+        now_s=now_s,
+        max_age_s=max_age_s,
+    )
+    object.__setattr__(board_obs, "undistortion_applied", True)
+
+    # Stage 5: Board-to-robot coordinate transformation
+    bx_m, by_m, _ = square_position(target_square, board_layout_32.board_geometry)
+    bz_m = float(hover_clearance_z_mm) / 1000.0
+    target_board_m = np.array([float(bx_m), float(by_m), bz_m], dtype=float)
+
+    target_base_m = t_base_board[:3, :3] @ target_board_m + t_base_board[:3, 3]
+    target_base_mm = target_base_m * 1000.0
+    tx_mm, ty_mm, tz_mm = (
+        float(target_base_mm[0]),
+        float(target_base_mm[1]),
+        float(target_base_mm[2]),
+    )
+
+    target_cam_m = None
+    t_base_cam_list = None
+    if board_obs.camera_T_board is not None:
+        t_cam_board = np.asarray(board_obs.camera_T_board, dtype=float)
+        pt_cam = t_cam_board[:3, :3] @ target_board_m + t_cam_board[:3, 3]
+        target_cam_m = [round(float(x), 6) for x in pt_cam]
+        t_base_cam = t_base_board @ np.linalg.inv(t_cam_board)
+        t_base_cam_list = t_base_cam.tolist()
+        # Verify chain consistency: base_T_camera @ pt_cam == target_base_m
+        chain_diff_m = float(
+            np.linalg.norm(
+                (t_base_cam[:3, :3] @ pt_cam + t_base_cam[:3, 3]) - target_base_m
+            )
+        )
+        if chain_diff_m > 1e-6:
+            raise SafetyFault(
+                f"Coordinate transform chain inconsistency between camera->board and board->robot: {chain_diff_m:.2e} m"
+            )
+
+    # Stage 6: DOBOT workspace limits, 4-DOF IK, and obstacle clearance validation
+    limits = DobotLimits(
+        tool_offset_r_mm=59.7,
+        tool_offset_z_mm=0.0,
+        radial_reach_mm=(110.0, 315.0),
+        z_bounds_mm=(-50.0, 160.0),
+    )
+    limits.validate_cartesian_mm(tx_mm, ty_mm, tz_mm, 0.0)
+    kin = DobotKinematics(limits)
+    j1_deg, j2_deg, j3_deg, j4_deg = kin.ik_mm(tx_mm, ty_mm, tz_mm, 0.0)
+    fk_x, fk_y, fk_z, _ = kin.fk_mm(j1_deg, j2_deg, j3_deg, j4_deg)
+    ik_fk_err_mm = math.sqrt(
+        (fk_x - tx_mm) ** 2 + (fk_y - ty_mm) ** 2 + (fk_z - tz_mm) ** 2
+    )
+    if ik_fk_err_mm > 1e-3:
+        raise SafetyFault(
+            f"DOBOT IK/FK consistency check failed for target square {target_square}: error={ik_fk_err_mm:.5f} mm"
+        )
+
+    arm_frame = f"{arm_side}_robot_base"
+    for obs in obstacles:
+        if obs.frame == "board":
+            obs.check_point_clearance(target_board_m)
+        elif obs.frame == arm_frame:
+            obs.check_point_clearance(target_base_m)
+
+    # Stage 7: Guarded target proposal with physical-motion lockout enforced
+    return {
+        "status": "GUARDED_VISION_TARGET_PROPOSAL_ONLY_MOTION_LOCKED",
+        "pipeline_stages_completed": [
+            "1_camera_frame_validated",
+            "2_lens_undistortion_applied",
+            "3_apriltag_36h11_detected",
+            "4_board_pose_and_homography_localized",
+            "5_board_to_robot_transformed",
+            "6_workspace_ik_and_clearance_validated",
+            "7_guarded_target_proposed_motion_locked",
+        ],
+        "arm_side": arm_side,
+        "target_square": target_square,
+        "target_square_tag_id": board_layout_32.square_to_tag.get(target_square),
+        "target_square_image_uv": [
+            round(board_obs.all_64_squares_uv[target_square][0], 3),
+            round(board_obs.all_64_squares_uv[target_square][1], 3),
+        ],
+        "hover_clearance_z_mm": round(float(hover_clearance_z_mm), 3),
+        "target_board_xyz_m": [round(float(x), 6) for x in target_board_m],
+        "target_camera_xyz_m": target_cam_m,
+        "proposed_robot_target_mm_deg": {
+            "x_mm": round(tx_mm, 4),
+            "y_mm": round(ty_mm, 4),
+            "z_mm": round(tz_mm, 4),
+            "r_deg": 0.0,
+            "j1_deg": round(j1_deg, 4),
+            "j2_deg": round(j2_deg, 4),
+            "j3_deg": round(j3_deg, 4),
+            "j4_deg": round(j4_deg, 4),
+            "ik_fk_consistency_error_mm": round(ik_fk_err_mm, 6),
+        },
+        "board_observation_summary": {
+            "detected_board_tag_count": len(board_obs.detected_board_tag_ids),
+            "missing_board_tag_count": len(board_obs.missing_board_tag_ids),
+            "reprojection_rmse_px": round(board_obs.reprojection_rmse_px, 4),
+            "max_reprojection_error_mm": round(
+                board_obs.localization.max_reprojection_error_m * 1000.0, 4
+            ),
+            "pose_reprojection_rmse_px": (
+                round(board_obs.pose_reprojection_rmse_px, 4)
+                if board_obs.pose_reprojection_rmse_px is not None
+                else None
+            ),
+        },
+        f"base_{arm_side}_T_camera": t_base_cam_list,
+        "safety_lockouts": {
+            "physical_motion_locked": True,
+            "requires_explicit_operator_go": True,
+            "automated_homing_enabled": False,
+            "j4_actuation_enabled": False,
+            "gripper_commands_enabled": False,
+            "allow_writes": False,
+            "serial_connections_opened": 0,
+            "hardware_commands": 0,
+        },
+        "hardware_commands": 0,
+    }
