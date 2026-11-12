@@ -8,6 +8,8 @@ from .geometry import BoardCalibration, fit_rigid
 from .safety import Limits, SafetyFault
 from .camera_pipeline import (
     AprilTag32ChessboardLayout,
+    AprilTag32PieceRegistry,
+    AprilTagBoardAndPieceTracker,
     AprilTagBoardLayout,
     CameraInputConfig,
     CameraIntrinsics,
@@ -19,6 +21,7 @@ from .camera_pipeline import (
     calibrate_chessboard_dataset,
     cv2,
     draw_apriltag_32_board_overlay,
+    draw_apriltag_board_and_piece_tracking_overlay,
     draw_apriltag_overlay,
     enumerate_mvs_cameras,
     load_image_file,
@@ -41,6 +44,7 @@ from .dobot_adapter import (
     check_dobot_readonly_connection,
     discover_dual_dobot_arms,
     load_board_to_dobot_calibration_file,
+    plan_supervised_dobot_move_dry_run,
     propose_guarded_vision_target,
     register_measured_board_to_dobot_calibration,
 )
@@ -84,6 +88,7 @@ def run_apriltag_32_board_verification(
     mvs_device_dict: dict | None = None
     records: list[dict] = []
     evidence_images: list[str] = []
+    last_fault: SafetyFault | None = None
 
     source = CameraSource(config, capture_factory=capture_factory)
     source.open()
@@ -101,26 +106,57 @@ def run_apriltag_32_board_verification(
                     termination_reason = "end_of_stream"
                     break
 
-                obs = localize_apriltag_32_chessboard(
-                    pkt.image,
-                    layout,
-                    intrinsics=intrinsics,
-                    undistort_processor=undist_proc,
-                    timestamp_s=pkt.timestamp_s,
-                    frame_index=pkt.frame_index,
-                    require_all_32=require_all_32,
-                    min_detected_board_tags=min_detected_board_tags,
-                )
-                obs_dict = obs.to_dict()
-                records.append(obs_dict)
-                log_fp.write(json.dumps(obs_dict, allow_nan=False) + "\n")
-                log_fp.flush()
-
                 vis_base = (
                     undist_proc.undistort_frame(pkt.image)
                     if undist_proc is not None
                     else pkt.image
                 )
+                try:
+                    obs = localize_apriltag_32_chessboard(
+                        vis_base,
+                        layout,
+                        intrinsics=intrinsics,
+                        undistort_processor=None,
+                        timestamp_s=pkt.timestamp_s,
+                        frame_index=pkt.frame_index,
+                        require_all_32=require_all_32,
+                        min_detected_board_tags=min_detected_board_tags,
+                    )
+                    if undist_proc is not None:
+                        object.__setattr__(obs, "undistortion_applied", True)
+                except SafetyFault as exc:
+                    last_fault = exc
+                    if limit == 1 or config.source_type == "image":
+                        raise
+                    # In multi-frame live preview, display diagnostic status so operator can adjust board framing
+                    if not headless and cv2 is not None and hasattr(cv2, "imshow"):
+                        prelim = analyze_apriltag_frame(
+                            vis_base,
+                            timestamp_s=pkt.timestamp_s,
+                            frame_index=pkt.frame_index,
+                        )
+                        diag_img = draw_apriltag_overlay(vis_base, prelim)
+                        cv2.putText(
+                            diag_img,
+                            f"WAITING FOR BOTH RANK BANDS: {str(exc)[:90]}",
+                            (12, 54),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.48,
+                            (0, 0, 255),
+                            2,
+                        )
+                        cv2.imshow(win_name, diag_img)
+                        key_code = cv2.waitKey(1) & 0xFF
+                        if key_code in (ord("q"), ord("Q"), 27):
+                            termination_reason = "user_quit_key"
+                            break
+                    continue
+
+                obs_dict = obs.to_dict()
+                records.append(obs_dict)
+                log_fp.write(json.dumps(obs_dict, allow_nan=False) + "\n")
+                log_fp.flush()
+
                 overlay = draw_apriltag_32_board_overlay(vis_base, obs)
                 if len(evidence_images) == 0:
                     ev_path = output_dir / "annotated_apriltag_32_board.png"
@@ -155,6 +191,9 @@ def run_apriltag_32_board_verification(
             except Exception:
                 pass
 
+    if not records and last_fault is not None and completion_status == "COMPLETED":
+        raise last_fault
+
     summary = {
         "status": (
             "APRILTAG_32_BOARD_VERIFICATION_COMPLETE"
@@ -179,6 +218,138 @@ def run_apriltag_32_board_verification(
         json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
     return summary
+
+
+def run_apriltag_board_and_piece_tracking(
+    config: CameraInputConfig,
+    *,
+    layout: AprilTag32ChessboardLayout,
+    piece_registry: AprilTag32PieceRegistry | None = None,
+    output_dir: Path,
+    intrinsics_path: Path | None = None,
+    headless: bool = False,
+    max_frames: int = 0,
+    min_stable_frames: int = 3,
+    min_board_tags_during_play: int = 4,
+    capture_factory=None,
+) -> dict:
+    """Run real-time 32-AprilTag chessboard and movable piece tracking (`tracking_events.jsonl` + preview)."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tracking_jsonl = output_dir / "tracking_events.jsonl"
+
+    intrinsics: CameraIntrinsics | None = None
+    undist_proc: CameraUndistortionProcessor | None = None
+    if intrinsics_path is not None:
+        intrinsics = CameraIntrinsics.load_file(intrinsics_path)
+        undist_proc = CameraUndistortionProcessor(intrinsics)
+
+    tracker = AprilTagBoardAndPieceTracker(
+        layout,
+        piece_registry,
+        intrinsics=intrinsics,
+        undistort_processor=undist_proc,
+        min_stable_frames=min_stable_frames,
+        min_board_tags_during_play=min_board_tags_during_play,
+    )
+
+    limit = max_frames if max_frames > 0 else (1 if config.source_type == "image" else 0)
+    win_name = "Dobot AprilTag Board & Piece Tracking (Q/Esc=Quit)"
+    completion_status = "COMPLETED"
+    termination_reason = "end_of_stream"
+    mvs_device_dict: dict | None = None
+    records: list[dict] = []
+    evidence_images: list[str] = []
+
+    source = CameraSource(config, capture_factory=capture_factory)
+    source.open()
+    if source.mvs_device_info is not None:
+        mvs_device_dict = source.mvs_device_info.to_dict()
+
+    try:
+        with tracking_jsonl.open("a", encoding="utf-8") as log_fp:
+            while True:
+                if limit > 0 and source.frames_read >= limit:
+                    termination_reason = "max_frames_reached"
+                    break
+                pkt = source.read_frame()
+                if pkt is None:
+                    termination_reason = "end_of_stream"
+                    break
+
+                report = tracker.process_frame(
+                    pkt.image,
+                    timestamp_s=pkt.timestamp_s,
+                    frame_index=pkt.frame_index,
+                )
+                rep_dict = report.to_dict()
+                records.append(rep_dict)
+                log_fp.write(report.to_jsonl_line() + "\n")
+                log_fp.flush()
+
+                vis_base = (
+                    undist_proc.undistort_frame(pkt.image)
+                    if undist_proc is not None
+                    else pkt.image
+                )
+                overlay = draw_apriltag_board_and_piece_tracking_overlay(vis_base, report)
+                if len(evidence_images) == 0 or len(report.detected_transitions) > 0:
+                    ev_path = output_dir / "annotated_tracking_preview.png"
+                    save_png_image(ev_path, overlay)
+                    if str(ev_path) not in evidence_images:
+                        evidence_images.append(str(ev_path))
+
+                if not headless and cv2 is not None and hasattr(cv2, "imshow"):
+                    cv2.imshow(win_name, overlay)
+                    key_code = cv2.waitKey(1 if config.source_type != "image" else 50) & 0xFF
+                    if hasattr(cv2, "getWindowProperty"):
+                        try:
+                            vis = cv2.getWindowProperty(
+                                win_name, getattr(cv2, "WND_PROP_VISIBLE", 1)
+                            )
+                            if vis < 1:
+                                termination_reason = "window_closed"
+                                break
+                        except Exception:
+                            termination_reason = "window_closed"
+                            break
+                    if key_code in (ord("q"), ord("Q"), 27):
+                        termination_reason = "user_quit_key"
+                        break
+    except KeyboardInterrupt:
+        completion_status = "INTERRUPTED"
+        termination_reason = "keyboard_interrupt"
+    finally:
+        source.close()
+        if not headless and cv2 is not None and hasattr(cv2, "destroyAllWindows"):
+            try:
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
+
+    summary = {
+        "status": (
+            "APRILTAG_BOARD_AND_PIECE_TRACKING_COMPLETE"
+            if completion_status == "COMPLETED" and len(records) > 0
+            else "APRILTAG_BOARD_AND_PIECE_TRACKING_INTERRUPTED"
+        ),
+        "completion_status": completion_status,
+        "termination_reason": termination_reason,
+        "mvs_camera_device": mvs_device_dict,
+        "frames_processed": len(records),
+        "transition_count": len(tracker.transition_history),
+        "transitions": [t.to_dict() for t in tracker.transition_history],
+        "latest_frame": records[-1] if records else None,
+        "evidence_images": evidence_images,
+        "tracking_jsonl": str(tracking_jsonl),
+        "serial_connections_opened": 0,
+        "hardware_commands": 0,
+    }
+    (output_dir / "result.json").write_text(
+        json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+    return summary
+
 
 
 def run_camera_verification(
@@ -516,6 +687,45 @@ def main():
     prop_target.add_argument("--hover-z-mm", type=float, default=35.0)
     prop_target.add_argument("--allow-synthetic-fixture", action="store_true")
     prop_target.add_argument("--output", type=Path, required=True)
+    track_cmd = commands.add_parser("track-board-and-pieces")
+    track_cmd.add_argument("--mvs-camera", action="store_true")
+    track_cmd.add_argument("--mvs-serial", default="00DA8639425")
+    track_cmd.add_argument("--exposure-us", type=float, default=20000.0)
+    track_cmd.add_argument("--gain-db", type=float, default=8.0)
+    track_cmd.add_argument("--image", type=Path, default=None)
+    track_cmd.add_argument("--video", type=Path, default=None)
+    track_cmd.add_argument("--square-size-mm", type=float, default=34.875)
+    track_cmd.add_argument("--tag-size-mm", type=float, default=22.0)
+    track_cmd.add_argument("--thickness-mm", type=float, default=10.0)
+    track_cmd.add_argument("--board-layout", type=Path, default=None)
+    track_cmd.add_argument("--piece-registry", type=Path, default=None)
+    track_cmd.add_argument("--intrinsics", type=Path, default=None)
+    track_cmd.add_argument("--min-stable-frames", type=int, default=3)
+    track_cmd.add_argument("--min-board-tags", type=int, default=4)
+    track_cmd.add_argument("--max-frames", type=int, default=1)
+    track_cmd.add_argument("--headless", action="store_true")
+    track_cmd.add_argument("--output", type=Path, required=True)
+    sim_wf = commands.add_parser("simulate-chess-workflow")
+    sim_wf.add_argument("--square-size-mm", type=float, default=34.875)
+    sim_wf.add_argument("--tag-size-mm", type=float, default=22.0)
+    sim_wf.add_argument("--stockfish", type=Path, default=None)
+    sim_wf.add_argument("--output", type=Path, required=True)
+    plan_move_dr = commands.add_parser("plan-dobot-move-dry-run")
+    plan_move_dr.add_argument("--image", type=Path, required=True)
+    plan_move_dr.add_argument("--intrinsics", type=Path, required=True)
+    plan_move_dr.add_argument("--board-to-robot", type=Path, required=True)
+    plan_move_dr.add_argument("--square-size-mm", type=float, default=34.875)
+    plan_move_dr.add_argument("--tag-size-mm", type=float, default=22.0)
+    plan_move_dr.add_argument("--from-square", default="e2")
+    plan_move_dr.add_argument("--to-square", default="e4")
+    plan_move_dr.add_argument("--piece-symbol", default="P")
+    plan_move_dr.add_argument("--arm-side", choices=("left", "right"), default="left")
+    plan_move_dr.add_argument("--is-capture", action="store_true")
+    plan_move_dr.add_argument("--hover-z-mm", type=float, default=45.0)
+    plan_move_dr.add_argument("--grasp-z-mm", type=float, default=12.0)
+    plan_move_dr.add_argument("--checklist", type=Path, default=None)
+    plan_move_dr.add_argument("--allow-synthetic-fixture", action="store_true")
+    plan_move_dr.add_argument("--output", type=Path, required=True)
     insp_cal = commands.add_parser("inspect-calibration")
     insp_cal.add_argument("--intrinsics", type=Path, default=None)
     insp_cal.add_argument("--board-to-robot", type=Path, default=None)
@@ -730,6 +940,56 @@ def main():
         )
         print(json.dumps(result, indent=2))
         return
+    if args.command == "track-board-and-pieces":
+        if args.image is not None:
+            src_type = "image"
+            in_path = args.image
+        elif args.video is not None:
+            src_type = "video"
+            in_path = args.video
+        elif args.mvs_camera:
+            src_type = "mvs"
+            in_path = None
+        else:
+            src_type = "webcam"
+            in_path = None
+        cam_cfg = CameraInputConfig(
+            source_type=src_type,
+            input_path=in_path,
+            output_dir=args.output,
+            exposure_time_us=args.exposure_us,
+            gain_db=args.gain_db,
+            mvs_serial_number=args.mvs_serial,
+        )
+        t2s = None
+        if args.board_layout is not None:
+            raw_bl = json.loads(args.board_layout.read_text(encoding="utf-8"))
+            if "tag_to_square" in raw_bl:
+                t2s = {int(k): str(v) for k, v in raw_bl["tag_to_square"].items()}
+        p_reg = None
+        if args.piece_registry is not None:
+            p_reg = AprilTag32PieceRegistry.from_dict(
+                json.loads(args.piece_registry.read_text(encoding="utf-8"))
+            )
+        layout_32 = AprilTag32ChessboardLayout(
+            square_size_mm=args.square_size_mm,
+            tag_size_mm=args.tag_size_mm,
+            thickness_mm=args.thickness_mm,
+            tag_to_square=t2s,
+        )
+        result = run_apriltag_board_and_piece_tracking(
+            cam_cfg,
+            layout=layout_32,
+            piece_registry=p_reg,
+            output_dir=args.output,
+            intrinsics_path=args.intrinsics,
+            headless=args.headless,
+            max_frames=args.max_frames,
+            min_stable_frames=args.min_stable_frames,
+            min_board_tags_during_play=args.min_board_tags,
+        )
+        print(json.dumps(result, indent=2))
+        return
     if args.command == "verify-camera":
         if args.image is not None:
             src_type = "image"
@@ -910,6 +1170,55 @@ def main():
             arm_side=args.arm_side,
             hover_clearance_z_mm=args.hover_z_mm,
             allow_synthetic_fixture=args.allow_synthetic_fixture,
+        )
+    elif args.command == "simulate-chess-workflow":
+        from .coordinator import run_simulated_apriltag_32_chess_workflow
+
+        result = run_simulated_apriltag_32_chess_workflow(
+            square_size_mm=args.square_size_mm,
+            tag_size_mm=args.tag_size_mm,
+            stockfish_path=args.stockfish,
+        )
+    elif args.command == "plan-dobot-move-dry-run":
+        intr = CameraIntrinsics.load_file(args.intrinsics)
+        t_mat = load_board_to_dobot_calibration_file(
+            args.board_to_robot,
+            arm_side=args.arm_side,
+            require_measured_hardware=not args.allow_synthetic_fixture,
+        )
+        ws = DualDobotWorkspaceConfig(
+            base_left_T_board=t_mat if args.arm_side == "left" else None,
+            base_right_T_board=t_mat if args.arm_side == "right" else None,
+            provenance=(
+                "synthetic_test_fixture"
+                if args.allow_synthetic_fixture
+                else "measured_calibrated"
+            ),
+        )
+        layout_32 = AprilTag32ChessboardLayout(
+            square_size_mm=args.square_size_mm,
+            tag_size_mm=args.tag_size_mm,
+        )
+        chk = (
+            DobotCommissioningChecklist.from_json(args.checklist)
+            if args.checklist is not None
+            else None
+        )
+        img = load_image_file(args.image)
+        result = plan_supervised_dobot_move_dry_run(
+            img,
+            camera_intrinsics=intr,
+            board_layout_32=layout_32,
+            workspace_config=ws,
+            from_square=args.from_square,
+            to_square=args.to_square,
+            piece_symbol=args.piece_symbol,
+            arm_side=args.arm_side,
+            is_capture=args.is_capture,
+            hover_clearance_z_mm=args.hover_z_mm,
+            grasp_z_mm=args.grasp_z_mm,
+            allow_synthetic_fixture=args.allow_synthetic_fixture,
+            commissioning_checklist=chk,
         )
     elif args.command == "inspect-calibration":
         intr_summary = None
