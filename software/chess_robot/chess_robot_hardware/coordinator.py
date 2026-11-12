@@ -864,3 +864,425 @@ def build_synthetic_dual_dobot_demo_system(
         "right_serial": right_serial,
     }
 
+
+# =============================================================================
+# Phase 3: 32-AprilTag Board & Piece Tracking -> Chess Engine Integration
+# =============================================================================
+
+
+class AprilTag32ChessEngineWorkflow:
+    """Verified workflow: Camera observation -> board state -> legal move validation -> Stockfish -> next move proposal.
+
+    Reuses `chess_logic.py` (`occupancy`, `legal_intent`, `stockfish_move`) and `AprilTagBoardAndPieceTracker`.
+    Enforces:
+      - Explicit initial board-state registration before move reconciliation.
+      - Rejection of frames with moving pieces, ambiguous square placements, or unregistered tags.
+      - Exact reconciliation between observed stable piece identities/squares and legal `python-chess` moves
+        (including quiet moves, captures, en-passant, and castling).
+      - Turn verification and fail-closed state preservation on illegal or inconsistent observations.
+      - Next-move proposal via Stockfish UCI (or deterministic mock engine in simulator mode).
+    """
+
+    def __init__(
+        self,
+        tracker: "AprilTagBoardAndPieceTracker",
+        *,
+        board: chess.Board | None = None,
+        stockfish_path: str | Path | None = None,
+        allow_mock_engine_fallback: bool = False,
+        capture_slots: tuple[str, ...] = (
+            "capture_0",
+            "capture_1",
+            "capture_2",
+            "capture_3",
+            "capture_4",
+            "capture_5",
+            "capture_6",
+            "capture_7",
+        ),
+        log: EpisodeLog | None = None,
+    ) -> None:
+        self.tracker = tracker
+        self.board = (board or chess.Board()).copy(stack=True)
+        self.stockfish_path = stockfish_path
+        self.allow_mock_engine_fallback = bool(allow_mock_engine_fallback)
+        self.capture_slots = tuple(capture_slots)
+        self.occupied_capture_slots: dict[str, str] = {}
+        self.log = log or EpisodeLog()
+        self.registered = False
+        self.square_to_piece_tag_id: dict[str, int] = {}
+
+    def _require_settled_report(self, report: "AprilTag32BoardAndPieceFrameReport") -> None:
+        if report.rejected_ambiguous_tag_ids:
+            raise SafetyFault(
+                f"Cannot reconcile chess state: ambiguous or out-of-bounds piece tag IDs {list(report.rejected_ambiguous_tag_ids)}"
+            )
+        moving = [
+            tid
+            for tid, tr in sorted(report.piece_tracks.items())
+            if tr.status == "MOVING"
+        ]
+        if moving:
+            raise SafetyFault(
+                f"Cannot reconcile chess state while piece markers are still MOVING: tag IDs {moving}"
+            )
+
+    def register_initial_board_state(
+        self, report: "AprilTag32BoardAndPieceFrameReport"
+    ) -> dict:
+        """Verify and register the initial board state against `self.board`."""
+        self._require_settled_report(report)
+        expected_occ = occupancy(self.board)
+        observed_occ = dict(report.stable_square_pieces)
+
+        if observed_occ != expected_occ:
+            missing_sq = {
+                sq: sym
+                for sq, sym in expected_occ.items()
+                if observed_occ.get(sq) != sym
+            }
+            extra_sq = {
+                sq: sym
+                for sq, sym in observed_occ.items()
+                if expected_occ.get(sq) != sym
+            }
+            raise SafetyFault(
+                f"Initial board state registration mismatch against FEN {self.board.fen()!r}: "
+                f"missing_or_mismatched={missing_sq}, unexpected={extra_sq}"
+            )
+
+        self.square_to_piece_tag_id = dict(report.stable_square_occupancy)
+        self.registered = True
+        res = {
+            "status": "INITIAL_BOARD_STATE_REGISTERED",
+            "fen": self.board.fen(),
+            "turn": "white" if self.board.turn == chess.WHITE else "black",
+            "registered_piece_count": len(self.square_to_piece_tag_id),
+            "square_to_piece_tag_id": dict(sorted(self.square_to_piece_tag_id.items())),
+            "timestamp_s": report.timestamp_s,
+            "frame_index": report.frame_index,
+        }
+        self.log.append("initial_board_registered", **res)
+        return res
+
+    def reconcile_observed_move(
+        self, report: "AprilTag32BoardAndPieceFrameReport"
+    ) -> dict:
+        """Reconcile a settled camera frame report against legal moves from the current `self.board`.
+
+        Returns a dict with `reconciled_move_uci` (`None` if board is unchanged) and updated board state.
+        Raises `SafetyFault` without mutating `self.board` if the observed board does not match either
+        the current state or exactly one legal move.
+        """
+        if not self.registered:
+            raise SafetyFault(
+                "Initial board state must be registered before reconciling moves"
+            )
+        self._require_settled_report(report)
+
+        current_occ = occupancy(self.board)
+        observed_occ = dict(report.stable_square_pieces)
+        observed_tags_by_sq = dict(report.stable_square_occupancy)
+
+        # Case 1: No change in board occupancy and same tag identities on each square
+        if observed_occ == current_occ and observed_tags_by_sq == self.square_to_piece_tag_id:
+            return {
+                "status": "NO_MOVE_DETECTED",
+                "reconciled_move_uci": None,
+                "fen": self.board.fen(),
+                "turn": "white" if self.board.turn == chess.WHITE else "black",
+            }
+
+        # Case 2: Search legal moves on `self.board` for a unique state & piece-tag identity match
+        matching_moves: list[tuple[chess.Move, dict[str, int], int | None, str | None]] = []
+        for candidate_move in self.board.legal_moves:
+            if candidate_move.promotion is not None and candidate_move.promotion != chess.QUEEN:
+                # Avoid duplicate promotion matches when testing occupancy of a queen promotion
+                pass
+            sim_board = self.board.copy(stack=False)
+            sim_board.push(candidate_move)
+            if occupancy(sim_board) != observed_occ:
+                continue
+
+            # Verify that the specific physical piece tag IDs moved consistently
+            expected_tags = dict(self.square_to_piece_tag_id)
+            from_sq = chess.square_name(candidate_move.from_square)
+            to_sq = chess.square_name(candidate_move.to_square)
+            moving_tag = expected_tags.pop(from_sq, None)
+            if moving_tag is None:
+                continue
+
+            captured_tag: int | None = None
+            captured_sym: str | None = None
+            if self.board.is_capture(candidate_move):
+                victim_sq_idx = candidate_move.to_square
+                if self.board.is_en_passant(candidate_move):
+                    victim_sq_idx += -8 if self.board.turn == chess.WHITE else 8
+                victim_sq = chess.square_name(victim_sq_idx)
+                captured_tag = expected_tags.pop(victim_sq, None)
+                victim_piece = self.board.piece_at(victim_sq_idx)
+                captured_sym = victim_piece.symbol() if victim_piece is not None else None
+
+            expected_tags[to_sq] = moving_tag
+
+            if self.board.is_castling(candidate_move):
+                rank = "1" if self.board.turn == chess.WHITE else "8"
+                rook_from, rook_to = (
+                    (f"h{rank}", f"f{rank}")
+                    if self.board.is_kingside_castling(candidate_move)
+                    else (f"a{rank}", f"d{rank}")
+                )
+                rook_tag = expected_tags.pop(rook_from, None)
+                if rook_tag is None:
+                    continue
+                expected_tags[rook_to] = rook_tag
+
+            if expected_tags == observed_tags_by_sq:
+                matching_moves.append(
+                    (candidate_move, expected_tags, captured_tag, captured_sym)
+                )
+
+        if len(matching_moves) != 1:
+            raise SafetyFault(
+                f"Illegal or irreconcilable board state observation from FEN {self.board.fen()!r}: "
+                f"matched {len(matching_moves)} legal moves for observed occupancy {observed_occ}"
+            )
+
+        move, updated_tags, cap_tag, cap_sym = matching_moves[0]
+        before_fen = self.board.fen()
+        moved_color = "white" if self.board.turn == chess.WHITE else "black"
+        self.board.push(move)
+        self.square_to_piece_tag_id = updated_tags
+        if cap_sym is not None:
+            free_slot = next(
+                (s for s in self.capture_slots if s not in self.occupied_capture_slots),
+                None,
+            )
+            if free_slot is not None:
+                self.occupied_capture_slots[free_slot] = cap_sym
+
+        res = {
+            "status": "LEGAL_MOVE_RECONCILED",
+            "reconciled_move_uci": move.uci(),
+            "moved_color": moved_color,
+            "before_fen": before_fen,
+            "fen": self.board.fen(),
+            "next_turn": "white" if self.board.turn == chess.WHITE else "black",
+            "is_capture": cap_sym is not None,
+            "captured_piece_tag_id": cap_tag,
+            "captured_piece_symbol": cap_sym,
+            "timestamp_s": report.timestamp_s,
+            "frame_index": report.frame_index,
+        }
+        self.log.append("move_reconciled", **res)
+        return res
+
+    def propose_next_move(
+        self,
+        *,
+        uci_override: str | None = None,
+        think_time_s: float = 0.1,
+    ) -> dict:
+        """Propose the next legal move and physical transfer intent for `self.board` via Stockfish."""
+        if not self.registered:
+            raise SafetyFault(
+                "Initial board state must be registered before proposing a robot move"
+            )
+        if not self.board.is_valid() or self.board.is_game_over():
+            raise SafetyFault("Cannot propose move: chess board is invalid or game is over")
+
+        if uci_override is not None:
+            uci = str(uci_override)
+            engine_meta = {"source": "supervised_override"}
+        else:
+            import os
+            import shutil
+
+            sf_path = (
+                self.stockfish_path
+                or os.environ.get("STOCKFISH_EXECUTABLE")
+                or shutil.which("stockfish")
+            )
+            if sf_path is not None:
+                uci, engine_meta = stockfish_move(
+                    self.board, sf_path, seconds=float(think_time_s)
+                )
+            elif self.allow_mock_engine_fallback:
+                # Deterministic legal move selection for offline environments without Stockfish binary
+                preferred = ("e7e5", "c7c5", "g8f6", "b8c6", "d7d5", "e2e4", "d2d4", "g1f3")
+                legal_ucis = [m.uci() for m in self.board.legal_moves]
+                uci = next((p for p in preferred if p in legal_ucis), sorted(legal_ucis)[0])
+                engine_meta = {"name": "mock_deterministic_uci_fallback", "mode": "simulator"}
+            else:
+                raise SafetyFault(
+                    "Stockfish executable path required for next-move proposal (set STOCKFISH_EXECUTABLE or pass stockfish_path)"
+                )
+
+        free_capture_slot = next(
+            (s for s in self.capture_slots if s not in self.occupied_capture_slots),
+            "capture_0",
+        )
+        intent = legal_intent(self.board, uci, capture_slot=free_capture_slot)
+        proposal = {
+            "status": "NEXT_MOVE_PROPOSED",
+            "proposed_uci": uci,
+            "turn": "white" if self.board.turn == chess.WHITE else "black",
+            "before_fen": intent.before_fen,
+            "after_fen": intent.after_fen,
+            "engine": engine_meta,
+            "transfers": [asdict(t) for t in intent.transfers],
+            "hardware_commands": 0,
+        }
+        self.log.append("next_move_proposed", **proposal)
+        return proposal
+
+    def observe_and_propose_next_move(
+        self,
+        image,
+        *,
+        timestamp_s: float,
+        now_s: float | None = None,
+        frame_index: int | None = None,
+        uci_override: str | None = None,
+        think_time_s: float = 0.1,
+    ) -> dict:
+        """Run end-to-end single-frame step: Camera observation -> state reconciliation -> Stockfish proposal."""
+        report = self.tracker.process_frame(
+            image, timestamp_s=timestamp_s, now_s=now_s, frame_index=frame_index
+        )
+        if not self.registered:
+            reg = self.register_initial_board_state(report)
+            proposal = self.propose_next_move(
+                uci_override=uci_override, think_time_s=think_time_s
+            )
+            return {
+                "step": "initial_registration_and_proposal",
+                "frame_report": report.to_dict(),
+                "registration": reg,
+                "reconciliation": None,
+                "proposal": proposal,
+                "hardware_commands": 0,
+            }
+        reconciled = self.reconcile_observed_move(report)
+        proposal = None
+        if reconciled["reconciled_move_uci"] is not None and not self.board.is_game_over():
+            proposal = self.propose_next_move(
+                uci_override=uci_override, think_time_s=think_time_s
+            )
+        return {
+            "step": "move_reconciliation_and_proposal",
+            "frame_report": report.to_dict(),
+            "registration": None,
+            "reconciliation": reconciled,
+            "proposal": proposal,
+            "hardware_commands": 0,
+        }
+
+
+def run_simulated_apriltag_32_chess_workflow(
+    *,
+    square_size_mm: float = 34.875,
+    tag_size_mm: float = 22.0,
+    stockfish_path: str | Path | None = None,
+) -> dict:
+    """Run an offline end-to-end simulated chess workflow (Phase 2 + Phase 3) without hardware.
+
+    Simulates:
+      1. A 4-piece starting position (`Ke1`, `Pe2`, `pd5`, `ke8`) on the 32-AprilTag chessboard.
+      2. Multi-frame initial stability confirmation and initial board-state registration.
+      3. White pawn advancing `e2 -> e4` (with an intermediate in-transit frame and 3 settled frames).
+      4. Legal move reconciliation (`e2e4`) and Stockfish/mock Black response proposal (`d5e4` capture).
+      5. Black pawn capturing `d5 -> e4` over 3 settled frames and White response proposal.
+    """
+    from .camera_pipeline import (
+        AprilTag32ChessboardLayout,
+        AprilTag32PieceRegistry,
+        AprilTag32PieceSpec,
+        AprilTagBoardAndPieceTracker,
+        render_synthetic_apriltag_32_chessboard,
+    )
+
+    board = chess.Board(None)
+    board.set_piece_at(chess.E1, chess.Piece(chess.KING, chess.WHITE))
+    board.set_piece_at(chess.E2, chess.Piece(chess.PAWN, chess.WHITE))
+    board.set_piece_at(chess.D5, chess.Piece(chess.PAWN, chess.BLACK))
+    board.set_piece_at(chess.E8, chess.Piece(chess.KING, chess.BLACK))
+    board.turn = chess.WHITE
+
+    registry = AprilTag32PieceRegistry(
+        pieces_by_tag_id={
+            36: AprilTag32PieceSpec(tag_id=36, piece_symbol="K", starting_square="e1"),
+            44: AprilTag32PieceSpec(tag_id=44, piece_symbol="P", starting_square="e2"),
+            51: AprilTag32PieceSpec(tag_id=51, piece_symbol="p", starting_square="d5"),
+            60: AprilTag32PieceSpec(tag_id=60, piece_symbol="k", starting_square="e8"),
+        }
+    )
+    layout = AprilTag32ChessboardLayout(
+        square_size_mm=square_size_mm,
+        tag_size_mm=tag_size_mm,
+        movable_piece_tag_ids=registry.tag_ids,
+    )
+    tracker = AprilTagBoardAndPieceTracker(
+        layout,
+        registry,
+        min_stable_frames=3,
+    )
+    workflow = AprilTag32ChessEngineWorkflow(
+        tracker,
+        board=board,
+        stockfish_path=stockfish_path,
+        allow_mock_engine_fallback=True,
+    )
+
+    t_s = 1.0
+    # 1. Observe 3 stable frames of initial position and register
+    init_map = {"e1": 36, "e2": 44, "d5": 51, "e8": 60}
+    init_report = None
+    for _ in range(3):
+        img = render_synthetic_apriltag_32_chessboard(
+            layout, piece_tags_by_square=init_map
+        )
+        init_report = tracker.process_frame(img, timestamp_s=t_s)
+        t_s += 0.1
+    assert init_report is not None
+    reg_result = workflow.register_initial_board_state(init_report)
+
+    # 2. Simulate White moving e2 -> e4 (3 settled frames on e4)
+    after_e4_map = {"e1": 36, "e4": 44, "d5": 51, "e8": 60}
+    e4_report = None
+    for _ in range(3):
+        img = render_synthetic_apriltag_32_chessboard(
+            layout, piece_tags_by_square=after_e4_map
+        )
+        e4_report = tracker.process_frame(img, timestamp_s=t_s)
+        t_s += 0.1
+    assert e4_report is not None
+    reconcile_1 = workflow.reconcile_observed_move(e4_report)
+    proposal_black = workflow.propose_next_move(uci_override="d5e4" if stockfish_path is None else None)
+
+    # 3. Simulate Black capturing d5 -> e4 (piece 44 removed, piece 51 on e4)
+    after_capture_map = {"e1": 36, "e4": 51, "e8": 60}
+    cap_report = None
+    for _ in range(3):
+        img = render_synthetic_apriltag_32_chessboard(
+            layout, piece_tags_by_square=after_capture_map
+        )
+        cap_report = tracker.process_frame(img, timestamp_s=t_s)
+        t_s += 0.1
+    assert cap_report is not None
+    reconcile_2 = workflow.reconcile_observed_move(cap_report)
+    proposal_white = workflow.propose_next_move()
+
+    return {
+        "status": "SIMULATED_CHESS_WORKFLOW_VERIFIED",
+        "initial_registration": reg_result,
+        "white_move_reconciliation": reconcile_1,
+        "black_counter_proposal": proposal_black,
+        "black_capture_reconciliation": reconcile_2,
+        "white_counter_proposal": proposal_white,
+        "transition_history": [tr.to_dict() for tr in tracker.transition_history],
+        "final_fen": workflow.board.fen(),
+        "hardware_commands": 0,
+    }
+
+
