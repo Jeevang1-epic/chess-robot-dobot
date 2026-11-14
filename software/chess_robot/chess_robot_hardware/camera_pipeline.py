@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import struct
+import sys
 import time
 import zlib
 import numpy as np
@@ -37,6 +38,56 @@ def _label_connected_dark(mask: np.ndarray) -> tuple[np.ndarray, int]:
 
     labeled, num_features = ndimage.label(mask)
     return labeled, int(num_features)
+
+
+def _iter_dark_component_bboxes(
+    mask: np.ndarray,
+    *,
+    min_area: int,
+    min_side: int,
+    max_aspect_diff_floor: int,
+) -> list[tuple[int, int, int, int]]:
+    """Extract square-ish `(r0, r1, c0, c1)` bounding boxes of dark connected components in O(pixels)."""
+    bboxes: list[tuple[int, int, int, int]] = []
+    if cv2 is not None and hasattr(cv2, "connectedComponentsWithStats"):
+        num_labels, _labels, stats, _ = cv2.connectedComponentsWithStats(
+            mask.astype(np.uint8), connectivity=4
+        )
+        for label_idx in range(1, int(num_labels)):
+            area = int(stats[label_idx, cv2.CC_STAT_AREA])
+            if area < min_area:
+                continue
+            c0 = int(stats[label_idx, cv2.CC_STAT_LEFT])
+            r0 = int(stats[label_idx, cv2.CC_STAT_TOP])
+            w = int(stats[label_idx, cv2.CC_STAT_WIDTH])
+            h = int(stats[label_idx, cv2.CC_STAT_HEIGHT])
+            if h < min_side or w < min_side or abs(h - w) > max(
+                max_aspect_diff_floor, int(0.25 * max(h, w))
+            ):
+                continue
+            bboxes.append((r0, r0 + h, c0, c0 + w))
+        return bboxes
+
+    from scipy import ndimage
+
+    labeled, num_features = _label_connected_dark(mask)
+    slices = ndimage.find_objects(labeled)
+    for label_idx in range(1, num_features + 1):
+        slc = slices[label_idx - 1]
+        if slc is None:
+            continue
+        r_slice, c_slice = slc
+        r0, r1 = int(r_slice.start), int(r_slice.stop)
+        c0, c1 = int(c_slice.start), int(c_slice.stop)
+        h, w = r1 - r0, c1 - c0
+        if h < min_side or w < min_side or abs(h - w) > max(
+            max_aspect_diff_floor, int(0.25 * max(h, w))
+        ):
+            continue
+        if int(np.count_nonzero(labeled[r_slice, c_slice] == label_idx)) < min_area:
+            continue
+        bboxes.append((r0, r1, c0, c1))
+    return bboxes
 
 # Known supplied AprilTag tag36h11 marker IDs for the Dobot chess setup
 SUPPLIED_APRILTAG_36H11_IDS: tuple[int, ...] = (
@@ -461,6 +512,8 @@ def _opencv_detect_apriltag_36h11_single_pass(
     win_max: int = 23,
     win_step: int = 10,
     detect_inverted: bool = False,
+    error_correction_rate: float | None = None,
+    adaptive_thresh_constant: float | None = None,
 ):
     """Run a single OpenCV DICT_APRILTAG_36h11 detection pass with specified parameters."""
     aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
@@ -475,6 +528,10 @@ def _opencv_detect_apriltag_36h11_single_pass(
         params.adaptiveThreshWinSizeStep = int(win_step)
     if detect_inverted and hasattr(params, "detectInvertedMarker"):
         params.detectInvertedMarker = True
+    if error_correction_rate is not None and hasattr(params, "errorCorrectionRate"):
+        params.errorCorrectionRate = float(error_correction_rate)
+    if adaptive_thresh_constant is not None and hasattr(params, "adaptiveThreshConstant"):
+        params.adaptiveThreshConstant = float(adaptive_thresh_constant)
     if hasattr(cv2.aruco, "ArucoDetector"):
         detector = cv2.aruco.ArucoDetector(aruco_dict, params)
         return detector.detectMarkers(gray_u8)
@@ -486,7 +543,7 @@ def _opencv_detect_apriltag_36h11(gray_u8: np.ndarray):
 
     Performs primary detection with default parameters, followed by a wide-window CLAHE /
     multi-scale recovery pass so tags under illumination gradients, perspective tilt,
-    inverted polarity, or high-resolution (2592x1944) large cell sizes are not missed.
+    or high-resolution (2592x1944) large cell sizes are not missed.
     """
     corners, ids, rejected = _opencv_detect_apriltag_36h11_single_pass(gray_u8)
     merged_corners = list(corners) if corners is not None else []
@@ -503,7 +560,21 @@ def _opencv_detect_apriltag_36h11(gray_u8: np.ndarray):
                 return True
         return False
 
-    # Secondary pass: wide adaptive threshold window + CLAHE contrast normalization + inverted marker support
+    def _MergePassResults(c_pass, ids_pass, *, scale: float = 1.0) -> None:
+        if ids_pass is None:
+            return
+        for c, mid in zip(c_pass, ids_pass.flatten()):
+            mid_int = int(mid)
+            pts = np.asarray(c, dtype=np.float32).reshape(4, 2)
+            if scale != 1.0:
+                pts = pts * float(scale)
+            if mid_int not in seen_ids and not _AlreadyNearExisting(pts):
+                merged_corners.append(pts.reshape(1, 4, 2) if scale != 1.0 else c)
+                merged_ids.append(mid_int)
+                seen_ids.add(mid_int)
+
+    # Secondary pass: wide adaptive threshold window + CLAHE contrast normalization (standard polarity only
+    # to avoid inverted false positives on white chessboard squares / quiet-zone rings / desk clutter)
     try:
         if hasattr(cv2, "createCLAHE"):
             clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
@@ -511,16 +582,9 @@ def _opencv_detect_apriltag_36h11(gray_u8: np.ndarray):
         else:
             enh_u8 = gray_u8
         c_enh, ids_enh, _ = _opencv_detect_apriltag_36h11_single_pass(
-            enh_u8, win_max=73, win_step=10, detect_inverted=True
+            enh_u8, win_max=73, win_step=10, detect_inverted=False, error_correction_rate=0.4
         )
-        if ids_enh is not None:
-            for c, mid in zip(c_enh, ids_enh.flatten()):
-                mid_int = int(mid)
-                pts = np.asarray(c, dtype=np.float32).reshape(4, 2)
-                if mid_int not in seen_ids and not _AlreadyNearExisting(pts):
-                    merged_corners.append(c)
-                    merged_ids.append(mid_int)
-                    seen_ids.add(mid_int)
+        _MergePassResults(c_enh, ids_enh)
     except Exception:
         pass
 
@@ -534,16 +598,23 @@ def _opencv_detect_apriltag_36h11(gray_u8: np.ndarray):
                 interpolation=getattr(cv2, "INTER_AREA", 3),
             )
             c_half, ids_half, _ = _opencv_detect_apriltag_36h11_single_pass(
-                half_u8, win_max=53, win_step=10, detect_inverted=True
+                half_u8, win_max=53, win_step=10, detect_inverted=False, error_correction_rate=0.4
             )
-            if ids_half is not None:
-                for c, mid in zip(c_half, ids_half.flatten()):
-                    mid_int = int(mid)
-                    pts_full = np.asarray(c, dtype=np.float32).reshape(4, 2) * 2.0
-                    if mid_int not in seen_ids and not _AlreadyNearExisting(pts_full):
-                        merged_corners.append(pts_full.reshape(1, 4, 2))
-                        merged_ids.append(mid_int)
-                        seen_ids.add(mid_int)
+            _MergePassResults(c_half, ids_half, scale=2.0)
+        except Exception:
+            pass
+
+    # Shadowed / low-brightness tag recovery pass with higher adaptiveThreshConstant and strict
+    # default error correction so dim tags with thin quiet zones near dark borders remain decodable.
+    for win_max, win_step, thresh_c in ((23, 10, 12.0), (73, 5, 18.0), (73, 5, 20.0)):
+        try:
+            c_shadow, ids_shadow, _ = _opencv_detect_apriltag_36h11_single_pass(
+                gray_u8,
+                win_max=win_max,
+                win_step=win_step,
+                adaptive_thresh_constant=thresh_c,
+            )
+            _MergePassResults(c_shadow, ids_shadow)
         except Exception:
             pass
 
@@ -553,7 +624,13 @@ def _opencv_detect_apriltag_36h11(gray_u8: np.ndarray):
 
 
 def _sample_binary_grid_raw(
-    patch: np.ndarray, n_cells: int, *, low_ambig: float = 95.0, high_ambig: float = 160.0, thresh: float = 127.5
+    patch: np.ndarray,
+    n_cells: int,
+    *,
+    low_ambig: float = 95.0,
+    high_ambig: float = 160.0,
+    thresh: float = 127.5,
+    use_median: bool = False,
 ) -> np.ndarray | None:
     h, w = patch.shape
     bits = np.zeros((n_cells, n_cells), dtype=np.uint8)
@@ -563,10 +640,11 @@ def _sample_binary_grid_raw(
         for gc in range(n_cells):
             x_start = int(round((gc + 0.2) * w / float(n_cells)))
             x_end = max(x_start + 1, int(round((gc + 0.8) * w / float(n_cells))))
-            cell_mean = float(patch[y_start:y_end, x_start:x_end].mean())
-            if low_ambig < cell_mean < high_ambig:
+            cell = patch[y_start:y_end, x_start:x_end]
+            cell_val = float(np.median(cell)) if use_median else float(cell.mean())
+            if low_ambig < cell_val < high_ambig:
                 return None
-            bits[gr, gc] = 1 if cell_mean >= thresh else 0
+            bits[gr, gc] = 1 if cell_val >= thresh else 0
     return bits
 
 
@@ -574,14 +652,28 @@ def _sample_binary_grid(patch: np.ndarray, n_cells: int) -> np.ndarray | None:
     bits = _sample_binary_grid_raw(patch, n_cells)
     if bits is not None:
         return bits
-    # Local contrast normalization fallback for dimly lit or shadowed rank bands
+    # Local contrast normalization fallback for dimly lit, shadowed, or glared rank bands
     p10 = float(np.percentile(patch, 10))
     p90 = float(np.percentile(patch, 90))
-    if p90 - p10 < 45.0:
+    if p90 - p10 < 40.0:
         return None
     norm_patch = np.clip((patch - p10) * (255.0 / (p90 - p10)), 0.0, 255.0)
-    return _sample_binary_grid_raw(
+    bits_norm = _sample_binary_grid_raw(
         norm_patch, n_cells, low_ambig=90.0, high_ambig=165.0, thresh=127.5
+    )
+    if bits_norm is not None:
+        return bits_norm
+    # Glare/crease-tolerant fallback: per-cell median ignores thin creases/scratches across a dark cell
+    p15 = float(np.percentile(norm_patch, 15))
+    p85 = float(np.percentile(norm_patch, 85))
+    mid = 0.5 * (p15 + p85)
+    return _sample_binary_grid_raw(
+        norm_patch,
+        n_cells,
+        low_ambig=mid - 15.0,
+        high_ambig=mid + 15.0,
+        thresh=mid,
+        use_median=True,
     )
 
 
@@ -595,24 +687,31 @@ def detect_apriltag_36h11_markers(image: np.ndarray) -> tuple[DetectedMarker, ..
     """
     if image is None:
         raise SafetyFault("Invalid overhead camera image array for AprilTag detection")
-    arr = np.asarray(image, dtype=float)
-    if arr.ndim == 3:
-        if arr.shape[2] not in (1, 3, 4):
+    raw = np.asarray(image)
+    if raw.ndim == 3:
+        if raw.shape[2] not in (1, 3, 4):
             raise SafetyFault("Invalid overhead camera image channels for AprilTag detection")
-        arr = arr[:, :, :3].mean(axis=2)
-    if (
-        arr.ndim != 2
-        or arr.shape[0] < 16
-        or arr.shape[1] < 16
-        or not np.isfinite(arr).all()
-    ):
+        if raw.dtype == np.uint8:
+            if raw.shape[2] == 1:
+                arr = raw[:, :, 0]
+            else:
+                # Exact rounded uint8 channel mean without allocating 120 MB float64 temporary
+                arr = ((raw[:, :, :3].sum(axis=2, dtype=np.uint16) + 1) // 3).astype(np.uint8)
+        else:
+            arr = raw[:, :, :3].astype(float).mean(axis=2)
+    else:
+        arr = raw if raw.dtype == np.uint8 else np.asarray(raw, dtype=float)
+
+    if arr.ndim != 2 or arr.shape[0] < 16 or arr.shape[1] < 16:
+        raise SafetyFault("Invalid overhead camera image array for AprilTag detection")
+    if not np.issubdtype(arr.dtype, np.integer) and not np.isfinite(arr).all():
         raise SafetyFault("Invalid overhead camera image array for AprilTag detection")
 
     found_by_id: dict[int, DetectedMarker] = {}
 
     # 1. OpenCV DICT_APRILTAG_36h11 detector when cv2.aruco is available
     if cv2 is not None and hasattr(cv2, "aruco"):
-        gray_u8 = np.clip(np.round(arr), 0, 255).astype(np.uint8)
+        gray_u8 = arr if arr.dtype == np.uint8 else np.clip(np.round(arr), 0, 255).astype(np.uint8)
         corners, ids, rejected = _opencv_detect_apriltag_36h11(gray_u8)
         if ids is not None:
             for c, mid in zip(corners, ids.flatten()):
@@ -648,15 +747,19 @@ def detect_apriltag_36h11_markers(image: np.ndarray) -> tuple[DetectedMarker, ..
         # suppressed the concentric 8x8 inner AprilTag contour on part of the board.
         for r in rejected or ():
             pts = r.reshape(4, 2).astype(np.float32)
-            s0 = float(np.linalg.norm(pts[1] - pts[0]))
-            s1 = float(np.linalg.norm(pts[2] - pts[1]))
-            if s0 < 16.0 or s1 < 16.0 or not (0.5 <= s0 / max(s1, 1e-6) <= 2.0):
+            sides = [
+                float(np.linalg.norm(pts[(idx + 1) % 4] - pts[idx]))
+                for idx in range(4)
+            ]
+            min_side = min(sides)
+            max_side = max(sides)
+            if min_side < 16.0 or (max_side / max(min_side, 1e-6)) > 2.2:
                 continue
             rcx = float(pts[:, 0].mean())
             rcy = float(pts[:, 1].mean())
             if any(
                 math.hypot(rcx - m.center_uv[0], rcy - m.center_uv[1])
-                <= max(s0, s1) * 0.35
+                <= max_side * 0.35
                 for m in found_by_id.values()
             ):
                 continue
@@ -670,7 +773,10 @@ def detect_apriltag_36h11_markers(image: np.ndarray) -> tuple[DetectedMarker, ..
             cleaned[-14:, :] = 255
             cleaned[:, :14] = 255
             cleaned[:, -14:] = 255
-            c2, ids2, _ = _opencv_detect_apriltag_36h11_single_pass(cleaned)
+            c2, ids2, _ = _opencv_detect_apriltag_36h11_single_pass(
+                cleaned,
+                error_correction_rate=0.2,
+            )
             if ids2 is not None:
                 h_inv = np.linalg.inv(h_mat)
                 for sub_c, mid in zip(c2, ids2.flatten()):
@@ -708,17 +814,10 @@ def detect_apriltag_36h11_markers(image: np.ndarray) -> tuple[DetectedMarker, ..
     # 2. Connected-component 8x8 and 12x12 AprilTag tag36h11 decoder (always active)
     for thresh_val in (64.0, 110.0):
         dark = arr < thresh_val
-        labeled, num_features = _label_connected_dark(dark)
-
-        for label_idx in range(1, num_features + 1):
-            ys, xs = np.where(labeled == label_idx)
-            if len(xs) < 64:
-                continue
-            r0, r1 = int(ys.min()), int(ys.max()) + 1
-            c0, c1 = int(xs.min()), int(xs.max()) + 1
+        for r0, r1, c0, c1 in _iter_dark_component_bboxes(
+            dark, min_area=64, min_side=16, max_aspect_diff_floor=6
+        ):
             h, w = r1 - r0, c1 - c0
-            if h < 16 or w < 16 or abs(h - w) > max(6, int(0.25 * max(h, w))):
-                continue
             patch = arr[r0:r1, c0:c1]
 
             # Try standard 8x8 AprilTag grid first
@@ -784,19 +883,13 @@ def detect_aruco_markers(image: np.ndarray) -> tuple[DetectedMarker, ...]:
     # Markers sit inside white quiet zones surrounding a 6x6 black-bordered square.
     # Find connected dark components that correspond to marker bounding boxes.
     dark = arr < 64.0
-    labeled, num_features = _label_connected_dark(dark)
     found: list[DetectedMarker] = []
     seen_ids: set[int] = set()
 
-    for label_idx in range(1, num_features + 1):
-        ys, xs = np.where(labeled == label_idx)
-        if len(xs) < 36:
-            continue
-        r0, r1 = int(ys.min()), int(ys.max()) + 1
-        c0, c1 = int(xs.min()), int(xs.max()) + 1
+    for r0, r1, c0, c1 in _iter_dark_component_bboxes(
+        dark, min_area=36, min_side=12, max_aspect_diff_floor=4
+    ):
         h, w = r1 - r0, c1 - c0
-        if h < 12 or w < 12 or abs(h - w) > max(4, int(0.25 * max(h, w))):
-            continue
         patch = arr[r0:r1, c0:c1]
         # Sample 6x6 cells across the candidate square
         bits = np.zeros((6, 6), dtype=np.uint8)
@@ -1812,17 +1905,21 @@ def _draw_line_numpy(
             canvas[ry, rx] = color
 
 
+def _prepare_bgr_canvas(image: np.ndarray) -> np.ndarray:
+    """Convert any grayscale or multi-channel image array into a writable uint8 BGR canvas."""
+    arr = np.clip(np.round(np.asarray(image, dtype=float)), 0, 255).astype(np.uint8)
+    if arr.ndim == 2:
+        return np.stack([arr, arr, arr], axis=2)
+    if arr.ndim == 3 and arr.shape[2] >= 3:
+        return arr[:, :, :3].copy()
+    raise ValueError(f"Unsupported image shape for overlay: {arr.shape}")
+
+
 def draw_apriltag_overlay(
     image: np.ndarray, report: FrameDetectionReport
 ) -> np.ndarray:
     """Draw visible marker outlines, corner indices, centers, IDs, and status banner on a frame."""
-    arr = np.clip(np.round(np.asarray(image, dtype=float)), 0, 255).astype(np.uint8)
-    if arr.ndim == 2:
-        canvas = np.stack([arr, arr, arr], axis=2)
-    elif arr.ndim == 3 and arr.shape[2] >= 3:
-        canvas = arr[:, :, :3].copy()
-    else:
-        raise ValueError(f"Unsupported image shape for overlay: {arr.shape}")
+    canvas = _prepare_bgr_canvas(image)
 
     for m in report.markers:
         pts = m.corners_uv
@@ -1879,6 +1976,194 @@ def draw_apriltag_overlay(
             1,
         )
     return canvas
+
+
+def draw_apriltag_error_overlay(
+    image: np.ndarray,
+    error_message: str,
+    *,
+    frame_index: int | None = None,
+    banner_prefix: str = "REJECTED FRAME",
+) -> np.ndarray:
+    """Render an AprilTag rejection diagnostic banner directly onto a raw/undistorted frame without running detection."""
+    canvas = _prepare_bgr_canvas(image)
+
+    if cv2 is not None:
+        h, w = canvas.shape[:2]
+        frame_label = f" | frame={frame_index}" if frame_index is not None else ""
+        header = f"{banner_prefix}{frame_label} | INVALID BOARD POSE"
+        clean_err = " ".join(str(error_message).split())
+        detail = clean_err[:120] + ("..." if len(clean_err) > 120 else "")
+        bar_h = min(72, max(48, h))
+        cv2.rectangle(canvas, (0, 0), (w, bar_h), (0, 0, 140), -1)
+        cv2.putText(
+            canvas,
+            header,
+            (12, 24),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (255, 255, 255),
+            2,
+        )
+        cv2.putText(
+            canvas,
+            detail,
+            (12, 50),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (180, 230, 255),
+            1,
+        )
+    return canvas
+
+
+def resize_preview_for_display(
+    image: np.ndarray,
+    *,
+    max_width: int = 1280,
+    max_height: int = 720,
+) -> np.ndarray:
+    """Downscale a copy of `image` to fit `(max_width, max_height)` for screen display only."""
+    arr = np.asarray(image)
+    if arr.ndim < 2 or max_width <= 0 or max_height <= 0:
+        return arr
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    if w <= 0 or h <= 0 or (w <= max_width and h <= max_height):
+        return arr
+
+    scale = min(float(max_width) / float(w), float(max_height) / float(h))
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    if cv2 is not None and hasattr(cv2, "resize"):
+        interp = getattr(cv2, "INTER_AREA", getattr(cv2, "INTER_LINEAR", 1))
+        return cv2.resize(arr, (new_w, new_h), interpolation=interp)
+
+    ys = np.linspace(0, h - 1, new_h).astype(int)
+    xs = np.linspace(0, w - 1, new_w).astype(int)
+    return arr[np.ix_(ys, xs)] if arr.ndim == 2 else arr[np.ix_(ys, xs)][:, :, : arr.shape[2]]
+
+
+def _desktop_preview_bounds(max_width: int, max_height: int) -> tuple[int, int]:
+    """Clamp preview window dimensions to fit comfortably within the active desktop screen."""
+    eff_w, eff_h = int(max_width), int(max_height)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            screen_w = int(user32.GetSystemMetrics(0))
+            screen_h = int(user32.GetSystemMetrics(1))
+            if screen_w > 0 and screen_h > 0:
+                eff_w = min(eff_w, max(320, int(screen_w * 0.85)))
+                eff_h = min(eff_h, max(240, int(screen_h * 0.80)))
+        except Exception:
+            pass
+    return eff_w, eff_h
+
+
+def show_preview_window(
+    win_name: str,
+    image: np.ndarray,
+    *,
+    max_width: int = 1280,
+    max_height: int = 720,
+    cv2_mod=None,
+    initialized_windows: set[str] | None = None,
+) -> np.ndarray:
+    """Display a screen-fitted copy in `win_name` while leaving the source frame untouched."""
+    mod = cv2 if cv2_mod is None else cv2_mod
+    imshow_fn = getattr(mod, "imshow", None) if mod is not None else None
+    is_builtin_gui = type(imshow_fn).__name__ == "builtin_function_or_method"
+    eff_w, eff_h = (
+        _desktop_preview_bounds(max_width, max_height)
+        if is_builtin_gui
+        else (int(max_width), int(max_height))
+    )
+    preview = resize_preview_for_display(
+        image, max_width=eff_w, max_height=eff_h
+    )
+    if mod is not None and imshow_fn is not None:
+        first_open = initialized_windows is None or win_name not in initialized_windows
+        if is_builtin_gui and first_open and hasattr(mod, "namedWindow"):
+            flags = getattr(mod, "WINDOW_NORMAL", 0) | getattr(
+                mod, "WINDOW_KEEPRATIO", 0
+            )
+            mod.namedWindow(win_name, flags)
+            mod.imshow(win_name, preview)
+            if hasattr(mod, "resizeWindow") and preview.ndim >= 2:
+                mod.resizeWindow(win_name, int(preview.shape[1]), int(preview.shape[0]))
+            if hasattr(mod, "moveWindow"):
+                try:
+                    mod.moveWindow(win_name, 40, 40)
+                except Exception:
+                    pass
+            if hasattr(mod, "setWindowProperty") and hasattr(mod, "WND_PROP_TOPMOST"):
+                try:
+                    mod.setWindowProperty(win_name, mod.WND_PROP_TOPMOST, 1)
+                    mod.setWindowProperty(win_name, mod.WND_PROP_TOPMOST, 0)
+                except Exception:
+                    pass
+            if initialized_windows is not None:
+                initialized_windows.add(win_name)
+        else:
+            mod.imshow(win_name, preview)
+    return preview
+
+
+def bring_preview_window_to_front(
+    win_name: str,
+    *,
+    cv2_mod: Any = None,
+) -> bool:
+    """Best-effort bring an existing OpenCV preview window to the foreground."""
+    mod = cv2 if cv2_mod is None else cv2_mod
+    if mod is None or not str(win_name or "").strip():
+        return False
+    brought = False
+    set_prop = getattr(mod, "setWindowProperty", None)
+    topmost_prop = getattr(mod, "WND_PROP_TOPMOST", None)
+    if callable(set_prop) and topmost_prop is not None:
+        try:
+            set_prop(win_name, topmost_prop, 1.0)
+            wait_fn = getattr(mod, "waitKey", None)
+            if callable(wait_fn):
+                wait_fn(1)
+            set_prop(win_name, topmost_prop, 0.0)
+            brought = True
+        except Exception:
+            pass
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            hwnd = user32.FindWindowW(None, str(win_name))
+            if hwnd:
+                # SW_RESTORE = 9; HWND_TOPMOST = -1; HWND_NOTOPMOST = -2; SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW = 0x0043
+                user32.ShowWindow(hwnd, 9)
+                user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0043)
+                user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0043)
+                fg_hwnd = user32.GetForegroundWindow()
+                fg_tid = (
+                    user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+                )
+                cur_tid = kernel32.GetCurrentThreadId()
+                attached = bool(
+                    fg_tid
+                    and fg_tid != cur_tid
+                    and user32.AttachThreadInput(fg_tid, cur_tid, True)
+                )
+                try:
+                    user32.BringWindowToTop(hwnd)
+                    user32.SetForegroundWindow(hwnd)
+                finally:
+                    if attached:
+                        user32.AttachThreadInput(fg_tid, cur_tid, False)
+                brought = True
+        except Exception:
+            pass
+    return brought
 
 
 @dataclass(frozen=True)
@@ -3109,6 +3394,10 @@ class MvsCameraDeviceInfo:
     gain_auto: int
     gain_db: float
     acquisition_frame_rate_fps: float
+    width_max: int = 0
+    height_max: int = 0
+    offset_x: int = 0
+    offset_y: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -3120,6 +3409,10 @@ class MvsCameraDeviceInfo:
             "usb_vid_pid": f"0x{self.usb_vid:04x}:0x{self.usb_pid:04x}",
             "width": self.width,
             "height": self.height,
+            "width_max": self.width_max,
+            "height_max": self.height_max,
+            "offset_x": self.offset_x,
+            "offset_y": self.offset_y,
             "pixel_format": f"0x{self.pixel_format:08x}",
             "exposure_auto": self.exposure_auto,
             "exposure_time_us": round(self.exposure_time_us, 3),
@@ -3187,8 +3480,8 @@ class MvsIndustrialCameraCapture:
         *,
         camera_index: int = 0,
         serial_number: str | None = None,
-        exposure_time_us: float | None = 20000.0,
-        gain_db: float | None = 8.0,
+        exposure_time_us: float | None = 10000.0,
+        gain_db: float | None = 0.0,
         timeout_ms: int = 2000,
         mvs_module=None,
     ):
@@ -3302,23 +3595,27 @@ class MvsIndustrialCameraCapture:
                 ver = self._decode_cchar(g.chDeviceVersion)
                 vid, pid = 0, 0
 
-            self.device_info = MvsCameraDeviceInfo(
-                device_index=selected_idx,
-                manufacturer=manuf,
-                model_name=model,
-                serial_number=sn,
-                device_version=ver,
-                usb_vid=vid,
-                usb_pid=pid,
-                width=_get_int("Width"),
-                height=_get_int("Height"),
-                pixel_format=_get_enum("PixelFormat"),
-                exposure_auto=_get_enum("ExposureAuto"),
-                exposure_time_us=_get_float("ExposureTime"),
-                gain_auto=_get_enum("GainAuto"),
-                gain_db=_get_float("Gain"),
-                acquisition_frame_rate_fps=_get_float("AcquisitionFrameRate"),
-            )
+            # Ensure full-sensor FOV before StartGrabbing/PayloadSize in case MVS left a cropped ROI or binning active.
+            if hasattr(cam, "MV_CC_SetIntValue"):
+                for node_name in (
+                    "BinningHorizontal",
+                    "BinningVertical",
+                    "DecimationHorizontal",
+                    "DecimationVertical",
+                ):
+                    cur_node = _get_int(node_name)
+                    if cur_node > 1:
+                        cam.MV_CC_SetIntValue(node_name, 1)
+                if _get_int("OffsetX") != 0:
+                    cam.MV_CC_SetIntValue("OffsetX", 0)
+                if _get_int("OffsetY") != 0:
+                    cam.MV_CC_SetIntValue("OffsetY", 0)
+                max_w = _get_int("WidthMax")
+                max_h = _get_int("HeightMax")
+                if max_w > 0 and _get_int("Width") != max_w:
+                    cam.MV_CC_SetIntValue("Width", max_w)
+                if max_h > 0 and _get_int("Height") != max_h:
+                    cam.MV_CC_SetIntValue("Height", max_h)
 
             cam.MV_CC_SetEnumValue("AcquisitionMode", 2)  # Continuous
             cam.MV_CC_SetEnumValue("TriggerMode", 0)  # Off
@@ -3332,6 +3629,30 @@ class MvsIndustrialCameraCapture:
             if self.requested_gain_db is not None:
                 cam.MV_CC_SetEnumValue("GainAuto", 0)
                 cam.MV_CC_SetFloatValue("Gain", float(self.requested_gain_db))
+
+            width_max = _get_int("WidthMax")
+            height_max = _get_int("HeightMax")
+            self.device_info = MvsCameraDeviceInfo(
+                device_index=selected_idx,
+                manufacturer=manuf,
+                model_name=model,
+                serial_number=sn,
+                device_version=ver,
+                usb_vid=vid,
+                usb_pid=pid,
+                width=_get_int("Width"),
+                height=_get_int("Height"),
+                width_max=width_max,
+                height_max=height_max,
+                offset_x=_get_int("OffsetX"),
+                offset_y=_get_int("OffsetY"),
+                pixel_format=_get_enum("PixelFormat"),
+                exposure_auto=_get_enum("ExposureAuto"),
+                exposure_time_us=_get_float("ExposureTime"),
+                gain_auto=_get_enum("GainAuto"),
+                gain_db=_get_float("Gain"),
+                acquisition_frame_rate_fps=_get_float("AcquisitionFrameRate"),
+            )
 
             payload = _get_int("PayloadSize")
             if payload <= 0:
@@ -3836,23 +4157,36 @@ def _canonicalize_and_validate_chessboard_grid(
 
     grid = pts_uv.reshape(rows, cols, 2).copy()
 
-    # Check if reversing the entire corner order (180-deg flip) is needed for canonical +u/+v direction
     row_vec = grid[0, -1] - grid[0, 0]
-    if row_vec[0] < -1e-6 or (abs(row_vec[0]) <= 1e-6 and row_vec[1] < 0.0):
-        grid = grid[::-1, ::-1, :].copy()
-        row_vec = grid[0, -1] - grid[0, 0]
-
-    # For symmetric square grids (rows == cols), ensure right-handed 2D image basis (det([row_vec, col_vec]) > 0)
     col_vec = grid[-1, 0] - grid[0, 0]
     cross_z = float(row_vec[0] * col_vec[1] - row_vec[1] * col_vec[0])
-    if cross_z < 0.0 and rows == cols:
-        grid = np.transpose(grid, (1, 0, 2)).copy()
+
+    if rows == cols:
+        # Enforce right-handed 2D image basis (det([row_vec, col_vec]) > 0), then select
+        # the unique 90-degree rotation whose row vector aligns most strongly with +u
+        # (prevents 90-degree jumping on stationary square boards).
+        if cross_z < 0.0:
+            grid = np.transpose(grid, (1, 0, 2)).copy()
+        best_rot = grid
+        best_score: tuple[float, float] | None = None
+        for k in range(4):
+            cand = np.rot90(grid, k, axes=(0, 1))
+            rv = cand[0, -1] - cand[0, 0]
+            score = (round(float(rv[0]), 3), float(-cand[0, 0, 0] - cand[0, 0, 1]))
+            if best_score is None or score > best_score:
+                best_score = score
+                best_rot = cand
+        grid = best_rot.copy()
         row_vec = grid[0, -1] - grid[0, 0]
+        col_vec = grid[-1, 0] - grid[0, 0]
+        cross_z = float(row_vec[0] * col_vec[1] - row_vec[1] * col_vec[0])
+    else:
+        # Rectangular grids cannot transpose; canonicalize 180-deg flip toward +u / +v.
         if row_vec[0] < -1e-6 or (abs(row_vec[0]) <= 1e-6 and row_vec[1] < 0.0):
             grid = grid[::-1, ::-1, :].copy()
             row_vec = grid[0, -1] - grid[0, 0]
-        col_vec = grid[-1, 0] - grid[0, 0]
-        cross_z = float(row_vec[0] * col_vec[1] - row_vec[1] * col_vec[0])
+            col_vec = grid[-1, 0] - grid[0, 0]
+            cross_z = float(row_vec[0] * col_vec[1] - row_vec[1] * col_vec[0])
 
     if abs(cross_z) < 1.0:
         return grid.reshape(-1, 2), False, "collinear_or_degenerate_corner_grid"
@@ -4060,6 +4394,657 @@ def detect_chessboard_corners_7x7(
         orientation_deg=orient_deg,
         rejection_reasons=tuple(rejections),
     )
+
+
+_PLAIN_BOARD_CORNER_COORDS_SQ: dict[str, tuple[float, float]] = {
+    "grid_0_0": (0.0, 0.0),
+    "grid_8_0": (8.0, 0.0),
+    "grid_8_8": (8.0, 8.0),
+    "grid_0_8": (0.0, 8.0),
+}
+_SQ_COORDS_TO_PLAIN_CORNER: dict[tuple[int, int], str] = {
+    (int(v[0]), int(v[1])): k for k, v in _PLAIN_BOARD_CORNER_COORDS_SQ.items()
+}
+
+
+def _resolve_plain_board_orientation_vectors(
+    a1_grid_corner: str,
+    h1_grid_corner: str,
+    h8_grid_corner: str | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, str]:
+    """Resolve affine mapping from algebraic board units to canonical `[0..8] x [0..8]` grid units."""
+    if a1_grid_corner not in _PLAIN_BOARD_CORNER_COORDS_SQ:
+        raise SafetyFault(
+            f"Invalid a1_grid_corner {a1_grid_corner!r}: expected one of {sorted(_PLAIN_BOARD_CORNER_COORDS_SQ)}"
+        )
+    if h1_grid_corner not in _PLAIN_BOARD_CORNER_COORDS_SQ:
+        raise SafetyFault(
+            f"Invalid h1_grid_corner {h1_grid_corner!r}: expected one of {sorted(_PLAIN_BOARD_CORNER_COORDS_SQ)}"
+        )
+    p_a1 = np.array(_PLAIN_BOARD_CORNER_COORDS_SQ[a1_grid_corner], dtype=float)
+    p_h1 = np.array(_PLAIN_BOARD_CORNER_COORDS_SQ[h1_grid_corner], dtype=float)
+    edge = p_h1 - p_a1
+    if not (
+        (abs(edge[0]) == 8.0 and edge[1] == 0.0)
+        or (edge[0] == 0.0 and abs(edge[1]) == 8.0)
+    ):
+        raise SafetyFault(
+            f"a1_grid_corner {a1_grid_corner!r} and h1_grid_corner {h1_grid_corner!r} "
+            "must be adjacent orthogonal corners of the 8x8 grid"
+        )
+    e_file = edge / 8.0
+    if e_file[0] != 0.0:
+        e_rank = np.array([0.0, 1.0 if p_a1[1] == 0.0 else -1.0], dtype=float)
+    else:
+        e_rank = np.array([1.0 if p_a1[0] == 0.0 else -1.0, 0.0], dtype=float)
+    p_a8 = p_a1 + 8.0 * e_rank
+    p_h8 = p_a1 + 8.0 * e_file + 8.0 * e_rank
+    a8_corner = _SQ_COORDS_TO_PLAIN_CORNER[(int(round(p_a8[0])), int(round(p_a8[1])))]
+    h8_corner = _SQ_COORDS_TO_PLAIN_CORNER[(int(round(p_h8[0])), int(round(p_h8[1])))]
+    if h8_grid_corner is not None and h8_grid_corner != h8_corner:
+        raise SafetyFault(
+            f"h8_grid_corner {h8_grid_corner!r} disagrees with implied {h8_corner!r} "
+            f"from a1={a1_grid_corner!r}, h1={h1_grid_corner!r}"
+        )
+    return p_a1, e_file, e_rank, a8_corner, h8_corner
+
+
+def _detect_plain_corners_and_homography(
+    image: np.ndarray,
+    *,
+    intrinsics: "CameraIntrinsics | None" = None,
+    undistort_processor: "CameraUndistortionProcessor | None" = None,
+    apply_undistortion: bool = True,
+    allow_uncalibrated_raw: bool = False,
+    max_homography_rmse_px: float = 5.0,
+    min_sharpness_laplacian_var: float = 10.0,
+    min_contrast_std: float = 10.0,
+) -> tuple[
+    np.ndarray,
+    bool,
+    "CameraIntrinsics | None",
+    ChessboardCornerDetection,
+    np.ndarray,
+    np.ndarray,
+    float,
+    float,
+]:
+    """Undistort image if calibrated, detect 49 internal corners, and fit grid homographies."""
+    work_img = np.asarray(image)
+    undist_applied = False
+    eff_intrinsics = intrinsics
+    if undistort_processor is not None:
+        work_img = undistort_processor.undistort_frame(work_img)
+        undist_applied = True
+        if eff_intrinsics is None:
+            eff_intrinsics = undistort_processor.intrinsics
+    elif intrinsics is not None:
+        intrinsics.validate_frame_resolution(work_img)
+        if apply_undistortion:
+            work_img = CameraUndistortionProcessor(intrinsics).undistort_frame(work_img)
+            undist_applied = True
+    elif not allow_uncalibrated_raw:
+        raise SafetyFault(
+            "NOT CALIBRATED: intrinsics or undistort_processor is required for plain chessboard localization"
+        )
+
+    det = detect_chessboard_corners_7x7(
+        work_img,
+        pattern_size_wh=(7, 7),
+        min_sharpness_laplacian_var=min_sharpness_laplacian_var,
+        min_contrast_std=min_contrast_std,
+    )
+    if not det.detected or not det.accepted or len(det.corners_uv) != 49:
+        raise SafetyFault(
+            f"Plain 8x8 chessboard localization failed: {'; '.join(det.rejection_reasons) or '49 internal corners not accepted'}"
+        )
+
+    cols, rows = det.pattern_size_wh
+    grid_pts = np.array(
+        [[float(c + 1), float(r + 1)] for r in range(rows) for c in range(cols)],
+        dtype=float,
+    )
+    img_pts = np.asarray(det.corners_uv, dtype=float)
+    h_g2i = estimate_homography(grid_pts, img_pts)
+    h_i2g = estimate_homography(img_pts, grid_pts)
+    proj_uv = project_points_2d(h_g2i, grid_pts)
+    errs = np.linalg.norm(proj_uv - img_pts, axis=1)
+    rmse_px = float(math.sqrt(float(np.mean(errs ** 2))))
+    max_err_px = float(errs.max())
+    if rmse_px > float(max_homography_rmse_px):
+        raise SafetyFault(
+            f"Plain chessboard homography RMSE {rmse_px:.3f} px exceeds limit {max_homography_rmse_px:.3f} px"
+        )
+    return work_img, undist_applied, eff_intrinsics, det, h_g2i, h_i2g, rmse_px, max_err_px
+
+
+@dataclass(frozen=True)
+class PlainChessboardObservation:
+    """Single-frame localization record for a plain 8x8 chessboard (49 internal corners)."""
+
+    timestamp_s: float
+    frame_index: int
+    resolution_wh: tuple[int, int]
+    pattern_size_wh: tuple[int, int]
+    detected_corner_count: int
+    accepted: bool
+    undistortion_applied: bool
+    camera_id: str | None
+    corners_uv: tuple[tuple[float, float], ...]
+    h_grid_to_image: tuple[tuple[float, float, float], ...]
+    h_image_to_grid: tuple[tuple[float, float, float], ...]
+    homography_reprojection_rmse_px: float
+    homography_max_error_px: float
+    mean_square_pitch_u_px: float
+    mean_square_pitch_v_px: float
+    mean_square_pitch_px: float
+    square_pitch_aspect_ratio: float
+    internal_7x7_span_wh_px: tuple[float, float]
+    outer_8x8_corners_uv: dict[str, tuple[float, float]]
+    outer_8x8_edge_lengths_px: dict[str, float]
+    provisional_square_centers_uv: dict[str, tuple[float, float]]
+    board_width_mm: float | None = None
+    square_size_mm: float | None = None
+    scale_calibrated_mm: bool = False
+    a1_grid_corner: str | None = None
+    h1_grid_corner: str | None = None
+    a8_grid_corner: str | None = None
+    h8_grid_corner: str | None = None
+    orientation_verified: bool = False
+    orientation_status: str = "PROVISIONAL_UNVERIFIED_AWAITING_A1_H8"
+    algebraic_square_centers_uv: dict[str, tuple[float, float]] | None = None
+    sharpness_laplacian_var: float = 0.0
+    mean_brightness: float = 0.0
+    contrast_std: float = 0.0
+    bbox_coverage_fraction: float = 0.0
+    min_edge_margin_px: float = 0.0
+    centroid_uv: tuple[float, float] = (0.0, 0.0)
+    orientation_deg: float = 0.0
+    rejection_reasons: tuple[str, ...] = ()
+    visible_tag36h11_ids: tuple[int, ...] = ()
+    used_for_intrinsics_calibration: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "status": (
+                "PLAIN_CHESSBOARD_8X8_VERIFIED"
+                if (self.scale_calibrated_mm and self.orientation_verified)
+                else "PLAIN_CHESSBOARD_8X8_PROVISIONAL"
+            ),
+            "timestamp_s": round(float(self.timestamp_s), 6),
+            "frame_index": int(self.frame_index),
+            "resolution_wh": list(self.resolution_wh),
+            "pattern_size_wh": list(self.pattern_size_wh),
+            "detected_corner_count": int(self.detected_corner_count),
+            "accepted": bool(self.accepted),
+            "undistortion_applied": bool(self.undistortion_applied),
+            "camera_id": self.camera_id,
+            "homography_reprojection_rmse_px": round(float(self.homography_reprojection_rmse_px), 4),
+            "homography_max_error_px": round(float(self.homography_max_error_px), 4),
+            "h_grid_to_image": [list(r) for r in self.h_grid_to_image],
+            "h_image_to_grid": [list(r) for r in self.h_image_to_grid],
+            "board_dimensions_px": {
+                "mean_square_pitch_u_px": round(float(self.mean_square_pitch_u_px), 3),
+                "mean_square_pitch_v_px": round(float(self.mean_square_pitch_v_px), 3),
+                "mean_square_pitch_px": round(float(self.mean_square_pitch_px), 3),
+                "square_pitch_aspect_ratio": round(float(self.square_pitch_aspect_ratio), 5),
+                "internal_7x7_span_wh_px": [
+                    round(float(self.internal_7x7_span_wh_px[0]), 3),
+                    round(float(self.internal_7x7_span_wh_px[1]), 3),
+                ],
+                "outer_8x8_edge_lengths_px": {
+                    k: round(float(v), 3) for k, v in self.outer_8x8_edge_lengths_px.items()
+                },
+            },
+            "outer_8x8_corners_uv": {
+                k: [round(float(uv[0]), 3), round(float(uv[1]), 3)]
+                for k, uv in self.outer_8x8_corners_uv.items()
+            },
+            "scale_calibrated_mm": bool(self.scale_calibrated_mm),
+            "board_width_mm": (
+                round(float(self.board_width_mm), 4) if self.board_width_mm is not None else None
+            ),
+            "square_size_mm": (
+                round(float(self.square_size_mm), 4) if self.square_size_mm is not None else None
+            ),
+            "orientation_verified": bool(self.orientation_verified),
+            "orientation_status": self.orientation_status,
+            "a1_grid_corner": self.a1_grid_corner,
+            "h1_grid_corner": self.h1_grid_corner,
+            "a8_grid_corner": self.a8_grid_corner,
+            "h8_grid_corner": self.h8_grid_corner,
+            "provisional_square_centers_uv": {
+                k: [round(float(uv[0]), 2), round(float(uv[1]), 2)]
+                for k, uv in self.provisional_square_centers_uv.items()
+            },
+            "algebraic_square_centers_uv": (
+                {
+                    k: [round(float(uv[0]), 2), round(float(uv[1]), 2)]
+                    for k, uv in self.algebraic_square_centers_uv.items()
+                }
+                if self.algebraic_square_centers_uv is not None
+                else None
+            ),
+            "corners_uv": [[round(float(u), 3), round(float(v), 3)] for u, v in self.corners_uv],
+            "focus_and_exposure_metrics": {
+                "sharpness_laplacian_var": round(float(self.sharpness_laplacian_var), 3),
+                "mean_brightness": round(float(self.mean_brightness), 3),
+                "contrast_std": round(float(self.contrast_std), 3),
+                "bbox_coverage_fraction": round(float(self.bbox_coverage_fraction), 5),
+                "min_edge_margin_px": round(float(self.min_edge_margin_px), 2),
+                "centroid_uv": [round(float(self.centroid_uv[0]), 3), round(float(self.centroid_uv[1]), 3)],
+                "orientation_deg": round(float(self.orientation_deg), 2),
+            },
+            "rejection_reasons": list(self.rejection_reasons),
+            "visible_tag36h11_ids": list(self.visible_tag36h11_ids),
+            "used_for_intrinsics_calibration": bool(self.used_for_intrinsics_calibration),
+        }
+
+
+def localize_plain_chessboard_8x8(
+    image: np.ndarray,
+    *,
+    intrinsics: "CameraIntrinsics | None" = None,
+    undistort_processor: "CameraUndistortionProcessor | None" = None,
+    apply_undistortion: bool = True,
+    allow_uncalibrated_raw: bool = False,
+    timestamp_s: float = 0.0,
+    frame_index: int = 0,
+    board_width_mm: float | None = None,
+    a1_grid_corner: str | None = None,
+    h1_grid_corner: str | None = None,
+    h8_grid_corner: str | None = None,
+    max_homography_rmse_px: float = 5.0,
+    min_sharpness_laplacian_var: float = 10.0,
+    min_contrast_std: float = 10.0,
+    scan_visible_tag36h11: bool = True,
+) -> PlainChessboardObservation:
+    """Detect all 49 internal corners of a plain 8x8 chessboard, fit homography, and map squares.
+
+    Does NOT assume a square size in mm unless `board_width_mm` is explicitly provided, and
+    keeps `orientation_verified=False` (`PROVISIONAL_UNVERIFIED_AWAITING_A1_H8`) until A1/H8
+    corners are explicitly specified.
+    """
+    if (a1_grid_corner is None) != (h1_grid_corner is None):
+        raise SafetyFault(
+            "Both a1_grid_corner and h1_grid_corner must be provided together to verify board orientation"
+        )
+    bw_mm: float | None = None
+    sq_mm: float | None = None
+    if board_width_mm is not None:
+        if (
+            isinstance(board_width_mm, bool)
+            or not isinstance(board_width_mm, (int, float))
+            or not math.isfinite(float(board_width_mm))
+            or float(board_width_mm) <= 0.0
+        ):
+            raise SafetyFault(f"board_width_mm must be finite and positive, got {board_width_mm!r}")
+        bw_mm = float(board_width_mm)
+        sq_mm = bw_mm / 8.0
+
+    work_img, undist_applied, eff_intr, det, h_g2i, h_i2g, rmse_px, max_err_px = (
+        _detect_plain_corners_and_homography(
+            image,
+            intrinsics=intrinsics,
+            undistort_processor=undistort_processor,
+            apply_undistortion=apply_undistortion,
+            allow_uncalibrated_raw=allow_uncalibrated_raw,
+            max_homography_rmse_px=max_homography_rmse_px,
+            min_sharpness_laplacian_var=min_sharpness_laplacian_var,
+            min_contrast_std=min_contrast_std,
+        )
+    )
+
+    grid_uv = np.asarray(det.corners_uv, dtype=float).reshape(7, 7, 2)
+    du = np.linalg.norm(grid_uv[:, 1:, :] - grid_uv[:, :-1, :], axis=2)
+    dv = np.linalg.norm(grid_uv[1:, :, :] - grid_uv[:-1, :, :], axis=2)
+    pitch_u = float(du.mean())
+    pitch_v = float(dv.mean())
+    mean_pitch = 0.5 * (pitch_u + pitch_v)
+    aspect_uv = pitch_u / max(1e-9, pitch_v)
+    span_7_u = float(np.linalg.norm(grid_uv[:, -1, :] - grid_uv[:, 0, :], axis=1).mean())
+    span_7_v = float(np.linalg.norm(grid_uv[-1, :, :] - grid_uv[0, :, :], axis=1).mean())
+
+    outer_keys = list(_PLAIN_BOARD_CORNER_COORDS_SQ.keys())
+    outer_sq = np.array([_PLAIN_BOARD_CORNER_COORDS_SQ[k] for k in outer_keys], dtype=float)
+    outer_px = project_points_2d(h_g2i, outer_sq)
+    outer_map = {
+        k: (float(outer_px[i, 0]), float(outer_px[i, 1]))
+        for i, k in enumerate(outer_keys)
+    }
+    e_top = float(np.linalg.norm(outer_px[1] - outer_px[0]))
+    e_right = float(np.linalg.norm(outer_px[2] - outer_px[1]))
+    e_bottom = float(np.linalg.norm(outer_px[3] - outer_px[2]))
+    e_left = float(np.linalg.norm(outer_px[0] - outer_px[3]))
+    outer_edges = {
+        "top_px": e_top,
+        "right_px": e_right,
+        "bottom_px": e_bottom,
+        "left_px": e_left,
+        "mean_width_px": 0.5 * (e_top + e_bottom),
+        "mean_height_px": 0.5 * (e_right + e_left),
+    }
+
+    prov_labels: list[str] = []
+    prov_pts_sq: list[tuple[float, float]] = []
+    for r in range(8):
+        for c in range(8):
+            prov_labels.append(f"r{r}_c{c}")
+            prov_pts_sq.append((float(c) + 0.5, float(r) + 0.5))
+    prov_uv_arr = project_points_2d(h_g2i, np.asarray(prov_pts_sq, dtype=float))
+    provisional_centers = {
+        lbl: (float(prov_uv_arr[i, 0]), float(prov_uv_arr[i, 1]))
+        for i, lbl in enumerate(prov_labels)
+    }
+
+    orient_verified = False
+    orient_status = "PROVISIONAL_UNVERIFIED_AWAITING_A1_H8"
+    a8_corner: str | None = None
+    h8_corner: str | None = None
+    alg_centers: dict[str, tuple[float, float]] | None = None
+    if a1_grid_corner is not None and h1_grid_corner is not None:
+        p_a1, e_file, e_rank, a8_corner, h8_corner = _resolve_plain_board_orientation_vectors(
+            a1_grid_corner, h1_grid_corner, h8_grid_corner=h8_grid_corner
+        )
+        orient_verified = True
+        orient_status = "VERIFIED_A1_H8_ORIENTATION"
+        alg_labels: list[str] = []
+        alg_pts_sq: list[np.ndarray] = []
+        for f_idx, f_ch in enumerate("abcdefgh"):
+            for r_idx, r_ch in enumerate("12345678"):
+                alg_labels.append(f"{f_ch}{r_ch}")
+                alg_pts_sq.append(p_a1 + (f_idx + 0.5) * e_file + (r_idx + 0.5) * e_rank)
+        alg_uv_arr = project_points_2d(h_g2i, np.asarray(alg_pts_sq, dtype=float))
+        alg_centers = {
+            lbl: (float(alg_uv_arr[i, 0]), float(alg_uv_arr[i, 1]))
+            for i, lbl in enumerate(alg_labels)
+        }
+
+    visible_tags: tuple[int, ...] = ()
+    if scan_visible_tag36h11:
+        visible_tags = tuple(
+            sorted({int(m.marker_id) for m in detect_apriltag_36h11_markers(work_img)})
+        )
+
+    assert det.centroid_uv is not None and det.orientation_deg is not None
+    return PlainChessboardObservation(
+        timestamp_s=float(timestamp_s),
+        frame_index=int(frame_index),
+        resolution_wh=det.resolution_wh,
+        pattern_size_wh=det.pattern_size_wh,
+        detected_corner_count=len(det.corners_uv),
+        accepted=bool(det.accepted),
+        undistortion_applied=undist_applied,
+        camera_id=eff_intr.camera_id if eff_intr is not None else None,
+        corners_uv=det.corners_uv,
+        h_grid_to_image=tuple(tuple(float(v) for v in row) for row in h_g2i),
+        h_image_to_grid=tuple(tuple(float(v) for v in row) for row in h_i2g),
+        homography_reprojection_rmse_px=rmse_px,
+        homography_max_error_px=max_err_px,
+        mean_square_pitch_u_px=pitch_u,
+        mean_square_pitch_v_px=pitch_v,
+        mean_square_pitch_px=mean_pitch,
+        square_pitch_aspect_ratio=aspect_uv,
+        internal_7x7_span_wh_px=(span_7_u, span_7_v),
+        outer_8x8_corners_uv=outer_map,
+        outer_8x8_edge_lengths_px=outer_edges,
+        provisional_square_centers_uv=provisional_centers,
+        board_width_mm=bw_mm,
+        square_size_mm=sq_mm,
+        scale_calibrated_mm=(bw_mm is not None),
+        a1_grid_corner=a1_grid_corner,
+        h1_grid_corner=h1_grid_corner,
+        a8_grid_corner=a8_corner,
+        h8_grid_corner=h8_corner,
+        orientation_verified=orient_verified,
+        orientation_status=orient_status,
+        algebraic_square_centers_uv=alg_centers,
+        sharpness_laplacian_var=float(det.sharpness_laplacian_var),
+        mean_brightness=float(det.mean_brightness),
+        contrast_std=float(det.contrast_std),
+        bbox_coverage_fraction=float(det.bbox_coverage_fraction),
+        min_edge_margin_px=float(det.min_edge_margin_px),
+        centroid_uv=det.centroid_uv,
+        orientation_deg=float(det.orientation_deg),
+        rejection_reasons=det.rejection_reasons,
+        visible_tag36h11_ids=visible_tags,
+        used_for_intrinsics_calibration=False,
+    )
+
+
+def draw_plain_chessboard_overlay(
+    image: np.ndarray,
+    obs: PlainChessboardObservation | None,
+    *,
+    error_message: str | None = None,
+    visible_markers: tuple[DetectedMarker, ...] | list[DetectedMarker] = (),
+) -> np.ndarray:
+    """Draw 49 internal corners, extrapolated 8x8 border, 64 square centers, and corner labels."""
+    canvas = np.asarray(image)
+    if canvas.dtype != np.uint8:
+        canvas = np.clip(canvas, 0.0, 255.0).astype(np.uint8)
+    else:
+        canvas = canvas.copy()
+    if canvas.ndim == 2:
+        canvas = np.stack([canvas, canvas, canvas], axis=2)
+    if cv2 is None:
+        return canvas
+
+    if obs is None:
+        cv2.putText(
+            canvas,
+            f"PLAIN BOARD UNDETECTED: {error_message or '49 internal corners missing'}",
+            (20, 44),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 0, 255),
+            2,
+        )
+        return canvas
+
+    poly_keys = ("grid_0_0", "grid_8_0", "grid_8_8", "grid_0_8")
+    poly = np.array([obs.outer_8x8_corners_uv[k] for k in poly_keys], dtype=np.int32).reshape(-1, 1, 2)
+    cv2.polylines(canvas, [poly], True, (0, 255, 255), 3)
+
+    for k in poly_keys:
+        u, v = obs.outer_8x8_corners_uv[k]
+        iu, iv = int(round(u)), int(round(v))
+        cv2.circle(canvas, (iu, iv), 8, (0, 255, 255), -1)
+        cv2.putText(
+            canvas,
+            k,
+            (max(8, iu - 55), max(28, iv - 14)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (0, 255, 255),
+            2,
+        )
+
+    for idx, (u, v) in enumerate(obs.corners_uv):
+        color = (0, 165, 255) if idx == 0 else (0, 255, 0)
+        cv2.circle(canvas, (int(round(u)), int(round(v))), 5 if idx > 0 else 8, color, -1)
+
+    centers_dict = (
+        obs.algebraic_square_centers_uv
+        if obs.algebraic_square_centers_uv is not None
+        else obs.provisional_square_centers_uv
+    )
+    key_corners_to_label = (
+        {"a1", "h1", "a8", "h8", "e2", "e4"}
+        if obs.algebraic_square_centers_uv is not None
+        else {"r0_c0", "r0_c7", "r7_c0", "r7_c7"}
+    )
+    for lbl, (u, v) in centers_dict.items():
+        iu, iv = int(round(u)), int(round(v))
+        cv2.circle(canvas, (iu, iv), 4, (255, 220, 0), -1)
+        if lbl in key_corners_to_label:
+            cv2.putText(
+                canvas,
+                lbl,
+                (max(8, iu - 32), max(28, iv + 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (255, 255, 255),
+                3,
+            )
+            cv2.putText(
+                canvas,
+                lbl,
+                (max(8, iu - 32), max(28, iv + 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (255, 140, 0),
+                2,
+            )
+
+    for m in visible_markers:
+        pts = np.asarray(m.corners_uv, dtype=np.int32).reshape(-1, 1, 2)
+        cv2.polylines(canvas, [pts], True, (255, 0, 255), 2)
+        cu, cv_y = int(round(m.center_uv[0])), int(round(m.center_uv[1]))
+        cv2.putText(
+            canvas,
+            f"T{int(m.marker_id)}",
+            (max(8, cu - 24), max(28, cv_y - 12)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 0, 255),
+            2,
+        )
+
+    scale_str = (
+        f"width={obs.board_width_mm:.1f}mm (sq={obs.square_size_mm:.2f}mm)"
+        if obs.scale_calibrated_mm and obs.board_width_mm is not None and obs.square_size_mm is not None
+        else f"width_px={obs.outer_8x8_edge_lengths_px['mean_width_px']:.1f}px (mm UNCONFIRMED)"
+    )
+    orient_str = (
+        f"A1={obs.a1_grid_corner}, H1={obs.h1_grid_corner}"
+        if obs.orientation_verified
+        else "PROVISIONAL (A1/H8 UNVERIFIED)"
+    )
+    banner1 = (
+        f"Frame {obs.frame_index} {obs.resolution_wh[0]}x{obs.resolution_wh[1]} | "
+        f"49/49 corners | sharp={obs.sharpness_laplacian_var:.1f} | "
+        f"H_rmse={obs.homography_reprojection_rmse_px:.3f}px"
+    )
+    banner2 = f"{scale_str} | {orient_str}"
+    cv2.putText(canvas, banner1, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.78, (0, 255, 0), 2)
+    cv2.putText(canvas, banner2, (20, 74), cv2.FONT_HERSHEY_SIMPLEX, 0.78, (0, 255, 255), 2)
+    return canvas
+
+
+def summarize_stationary_plain_chessboard_stability(records: list[dict]) -> dict:
+    """Compute stationary multi-frame corner repeatability & plain-board geometry metrics."""
+    if not records:
+        return {
+            "frames_analyzed": 0,
+            "used_for_intrinsics_calibration": False,
+            "validation_note": (
+                "Stationary plain-chessboard repeatability check only; "
+                "must not be confused with multi-view intrinsic camera calibration."
+            ),
+        }
+
+    timestamps = [float(r["timestamp_s"]) for r in records if r.get("timestamp_s") is not None]
+    distinct_ts = len({round(t, 6) for t in timestamps})
+    strictly_inc = (
+        all(timestamps[i + 1] > timestamps[i] for i in range(len(timestamps) - 1))
+        if len(timestamps) > 1
+        else True
+    )
+    duration_s = (timestamps[-1] - timestamps[0]) if len(timestamps) > 1 else 0.0
+    mean_fps = ((len(timestamps) - 1) / duration_s) if duration_s > 1e-6 else 0.0
+
+    def _stats(vals: list[float]) -> dict | None:
+        if not vals:
+            return None
+        a = np.asarray(vals, dtype=float)
+        return {
+            "mean": round(float(a.mean()), 4),
+            "std": round(float(a.std()), 4),
+            "min": round(float(a.min()), 4),
+            "max": round(float(a.max()), 4),
+        }
+
+    identical_corner_pairs = 0
+    prev_c = None
+    corner_arrays: list[np.ndarray] = []
+    centroids: list[tuple[float, float]] = []
+    rmses: list[float] = []
+    max_errs: list[float] = []
+    pitches: list[float] = []
+    outer_w: list[float] = []
+    outer_h: list[float] = []
+    sharpnesses: list[float] = []
+    brightnesses: list[float] = []
+
+    for r in records:
+        c_list = r.get("corners_uv") or []
+        if prev_c is not None and c_list == prev_c:
+            identical_corner_pairs += 1
+        prev_c = c_list
+        if len(c_list) == 49:
+            corner_arrays.append(np.asarray(c_list, dtype=float))
+        rmses.append(float(r["homography_reprojection_rmse_px"]))
+        max_errs.append(float(r["homography_max_error_px"]))
+        dims = r.get("board_dimensions_px") or {}
+        if "mean_square_pitch_px" in dims:
+            pitches.append(float(dims["mean_square_pitch_px"]))
+        edges = dims.get("outer_8x8_edge_lengths_px") or {}
+        if "mean_width_px" in edges:
+            outer_w.append(float(edges["mean_width_px"]))
+        if "mean_height_px" in edges:
+            outer_h.append(float(edges["mean_height_px"]))
+        foc = r.get("focus_and_exposure_metrics") or {}
+        if "sharpness_laplacian_var" in foc:
+            sharpnesses.append(float(foc["sharpness_laplacian_var"]))
+        if "mean_brightness" in foc:
+            brightnesses.append(float(foc["mean_brightness"]))
+        if "centroid_uv" in foc:
+            centroids.append((float(foc["centroid_uv"][0]), float(foc["centroid_uv"][1])))
+
+    corner_jitter_px: list[float] = []
+    if len(corner_arrays) >= 2:
+        stacked = np.stack(corner_arrays, axis=0)  # (N, 49, 2)
+        stds = np.std(stacked, axis=0)  # (49, 2)
+        corner_jitter_px = [float(math.hypot(float(s[0]), float(s[1]))) for s in stds]
+
+    centroid_jitter = 0.0
+    if len(centroids) >= 2:
+        c_arr = np.asarray(centroids, dtype=float)
+        c_std = np.std(c_arr, axis=0)
+        centroid_jitter = float(math.hypot(float(c_std[0]), float(c_std[1])))
+
+    return {
+        "frames_analyzed": len(records),
+        "accepted_frames_count": sum(1 for r in records if r.get("accepted")),
+        "all_49_corners_detected_frames": len(corner_arrays),
+        "distinct_timestamps_count": distinct_ts,
+        "strictly_increasing_timestamps": strictly_inc,
+        "identical_consecutive_corner_frames": identical_corner_pairs,
+        "capture_duration_s": round(duration_s, 4),
+        "mean_frame_rate_fps": round(mean_fps, 3),
+        "sharpness_laplacian_var": _stats(sharpnesses),
+        "mean_brightness": _stats(brightnesses),
+        "homography_reprojection_rmse_px": _stats(rmses),
+        "homography_max_error_px_max": round(max(max_errs), 4) if max_errs else None,
+        "mean_corner_jitter_px": (
+            round(float(np.mean(corner_jitter_px)), 4) if corner_jitter_px else 0.0
+        ),
+        "max_corner_jitter_px": (
+            round(float(np.max(corner_jitter_px)), 4) if corner_jitter_px else 0.0
+        ),
+        "centroid_jitter_px": round(centroid_jitter, 4),
+        "square_pitch_px": _stats(pitches),
+        "outer_board_width_px": _stats(outer_w),
+        "outer_board_height_px": _stats(outer_h),
+        "scale_calibrated_mm": bool(records[-1].get("scale_calibrated_mm")),
+        "orientation_verified": bool(records[-1].get("orientation_verified")),
+        "used_for_intrinsics_calibration": False,
+        "validation_note": (
+            "Stationary plain-chessboard localization & corner repeatability validation only; "
+            "identical viewpoints are NOT multi-view intrinsic calibration samples."
+        ),
+    }
 
 
 def render_synthetic_chessboard_calibration_view(
@@ -4295,6 +5280,7 @@ def run_chessboard_calibration_capture(
     completion_status = "COMPLETED"
     termination_reason = "end_of_stream"
     win_name = f"Dobot {cols}x{rows} Chessboard Calibration Capture (Q/Esc=Quit)"
+    preview_windows: set[str] = set()
 
     source = CameraSource(config, capture_factory=capture_factory)
     source.open()
@@ -4368,7 +5354,9 @@ def run_chessboard_calibration_capture(
                 log_fp.flush()
 
                 if not headless and cv2 is not None and hasattr(cv2, "imshow"):
-                    cv2.imshow(win_name, overlay)
+                    show_preview_window(
+                        win_name, overlay, initialized_windows=preview_windows
+                    )
                     key_code = cv2.waitKey(1 if config.source_type != "image" else 30) & 0xFF
                     if hasattr(cv2, "getWindowProperty"):
                         try:
@@ -4765,6 +5753,7 @@ class AprilTag32ChessboardLayout:
     marker_family: str = "tag36h11"
     movable_piece_tag_ids: frozenset[int] = frozenset()
     board_width_mm: float | None = None
+    external_anchor_tag_ids: frozenset[int] = frozenset()
 
     def __post_init__(self):
         if self.marker_family != "tag36h11":
@@ -4853,12 +5842,32 @@ class AprilTag32ChessboardLayout:
                 "registered as movable chess piece tags"
             )
 
+        anchor_ids = frozenset(int(x) for x in (self.external_anchor_tag_ids or ()))
+        for aid in anchor_ids:
+            if aid not in APRILTAG_36H11_PATTERNS:
+                raise SafetyFault(
+                    f"External anchor tag ID {aid} is not a valid AprilTag tag36h11 code"
+                )
+        anchor_board_overlap = anchor_ids & set(APRILTAG_32_BOARD_TAG_IDS)
+        if anchor_board_overlap:
+            raise SafetyFault(
+                f"Marker role conflict: printed board square tag IDs {sorted(anchor_board_overlap)} "
+                "cannot also be external anchor tags"
+            )
+        anchor_piece_overlap = anchor_ids & piece_ids
+        if anchor_piece_overlap:
+            raise SafetyFault(
+                f"Marker role conflict: external anchor tag IDs {sorted(anchor_piece_overlap)} "
+                "cannot also be registered as movable chess piece tags"
+            )
+
         object.__setattr__(self, "square_size_mm", sq_mm)
         object.__setattr__(self, "board_width_mm", bw_mm)
         object.__setattr__(self, "tag_size_mm", tg_mm)
         object.__setattr__(self, "thickness_mm", th_mm)
         object.__setattr__(self, "tag_to_square", dict(raw_map))
         object.__setattr__(self, "movable_piece_tag_ids", piece_ids)
+        object.__setattr__(self, "external_anchor_tag_ids", anchor_ids)
 
     @property
     def square_size_m(self) -> float:
@@ -4926,6 +5935,9 @@ class AprilTag32ChessboardLayout:
                 int(x) for x in (data.get("movable_piece_tag_ids") or ())
             ),
             board_width_mm=data.get("board_width_mm"),
+            external_anchor_tag_ids=frozenset(
+                int(x) for x in (data.get("external_anchor_tag_ids") or ())
+            ),
         )
 
     def to_dict(self) -> dict:
@@ -4949,6 +5961,7 @@ class AprilTag32ChessboardLayout:
                 str(tid): sq for tid, sq in sorted(self.tag_to_square.items())
             },
             "movable_piece_tag_ids": sorted(self.movable_piece_tag_ids),
+            "external_anchor_tag_ids": sorted(self.external_anchor_tag_ids),
         }
 
 
@@ -4988,6 +6001,7 @@ class AprilTag32BoardObservation:
     lower_rank_band_tag_count: int = 0
     upper_rank_band_tag_count: int = 0
     roi_recovered_tag_ids: tuple[int, ...] = ()
+    detected_external_anchor_tag_ids: tuple[int, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -5004,6 +6018,7 @@ class AprilTag32BoardObservation:
             "lower_rank_band_tag_count": int(self.lower_rank_band_tag_count),
             "upper_rank_band_tag_count": int(self.upper_rank_band_tag_count),
             "roi_recovered_tag_ids": list(self.roi_recovered_tag_ids),
+            "detected_external_anchor_tag_ids": list(self.detected_external_anchor_tag_ids),
             "detected_board_tag_ids": list(self.detected_board_tag_ids),
             "missing_board_tag_ids": list(self.missing_board_tag_ids),
             "non_board_piece_or_other_tag_ids": list(
@@ -5180,8 +6195,18 @@ def _recover_missing_board_tags_via_homography(
                 flags=cv2.INTER_LINEAR,
                 borderMode=cv2.BORDER_REPLICATE,
             )
-            # 1) Try standard + multi-pass detector on the rectified square patch
-            sub_markers = detect_apriltag_36h11_markers(patch)
+            # 1) Try standard + multi-pass detector on the rectified square patch (and glare-stretched variant)
+            sub_markers = list(detect_apriltag_36h11_markers(patch))
+            if not any(int(sm.marker_id) == int(tid) for sm in sub_markers):
+                p_low, p_high = np.percentile(patch, (5.0, 88.0))
+                if p_high - p_low >= 30.0:
+                    glare_norm = np.clip(
+                        (patch.astype(np.float32) - float(p_low))
+                        * (255.0 / float(p_high - p_low)),
+                        0.0,
+                        255.0,
+                    ).astype(np.uint8)
+                    sub_markers.extend(detect_apriltag_36h11_markers(glare_norm))
             for sm in sub_markers:
                 if int(sm.marker_id) == int(tid):
                     pts_patch = np.array(
@@ -5284,6 +6309,102 @@ def _recover_missing_board_tags_via_homography(
     )
 
 
+def _solve_board_pose_pnp(
+    obj_3d: np.ndarray,
+    img_2d: np.ndarray,
+    intrinsics: CameraIntrinsics | None,
+    *,
+    undistortion_applied: bool,
+    max_reprojection_error_px: float,
+) -> tuple[
+    tuple[float, float, float] | None,
+    tuple[float, float, float] | None,
+    tuple[tuple[float, ...], ...] | None,
+    float | None,
+]:
+    """Solve 6-DOF `camera_T_board` pose via `cv2.solvePnP` when intrinsics are available."""
+    if intrinsics is None or cv2 is None or not hasattr(cv2, "solvePnP"):
+        return None, None, None, None
+    obj_arr = np.asarray(obj_3d, dtype=np.float64).reshape(-1, 3)
+    img_arr = np.asarray(img_2d, dtype=np.float64).reshape(-1, 2)
+    k_mat = np.asarray(intrinsics.camera_matrix_K, dtype=np.float64)
+    d_vec = (
+        np.zeros(5, dtype=np.float64)
+        if undistortion_applied
+        else np.asarray(intrinsics.distortion_coeffs, dtype=np.float64)
+    )
+    ok_pnp, rvec_sol, tvec_sol = cv2.solvePnP(
+        obj_arr,
+        img_arr,
+        k_mat,
+        d_vec,
+        flags=getattr(cv2, "SOLVEPNP_ITERATIVE", 0),
+    )
+    if not ok_pnp:
+        raise SafetyFault("OpenCV solvePnP failed to estimate 6-DOF board pose")
+    r_mat, _ = cv2.Rodrigues(rvec_sol)
+    t_flat = tvec_sol.flatten()
+    if float(t_flat[2]) <= 0.0:
+        raise SafetyFault(
+            f"Invalid solvePnP board pose: board Z depth in camera frame is non-positive ({float(t_flat[2]):.4f} m)"
+        )
+    proj_pnp, _ = cv2.projectPoints(obj_arr, rvec_sol, tvec_sol, k_mat, d_vec)
+    pnp_diff = proj_pnp.reshape(-1, 2) - img_arr
+    pose_rmse_px = float(math.sqrt(float(np.mean(np.sum(pnp_diff * pnp_diff, axis=1)))))
+    if pose_rmse_px > float(max_reprojection_error_px) * 1.5:
+        raise SafetyFault(
+            f"solvePnP 3D pose reprojection RMSE {pose_rmse_px:.3f} px exceeds safe bound"
+        )
+    t_4x4 = np.eye(4, dtype=float)
+    t_4x4[:3, :3] = r_mat
+    t_4x4[:3, 3] = t_flat
+    return (
+        tuple(float(x) for x in rvec_sol.flatten()),  # type: ignore[return-value]
+        tuple(float(x) for x in t_flat),  # type: ignore[return-value]
+        tuple(tuple(float(v) for v in row) for row in t_4x4),
+        pose_rmse_px,
+    )
+
+
+def _project_image_uv_to_board_xyz_m(
+    u: float,
+    v: float,
+    *,
+    h_image_to_board: np.ndarray,
+    height_above_board_m: float = 0.0,
+    camera_T_board: tuple[tuple[float, ...], ...] | np.ndarray | None = None,
+    intrinsics: CameraIntrinsics | None = None,
+) -> tuple[float, float, float]:
+    """Project pixel `(u, v)` onto a plane parallel to the chessboard at `height_above_board_m`.
+
+    When 6-DOF `camera_T_board` and `intrinsics` are available, intersects the camera ray with
+    `z_board = normal_sign * height_above_board_m` where `normal_sign` moves toward the camera,
+    supporting both normal and left-handed printed sheets without parallax sign inversion.
+    """
+    if (
+        camera_T_board is not None
+        and intrinsics is not None
+        and (abs(float(height_above_board_m)) > 0.0)
+    ):
+        t_cb = np.asarray(camera_T_board, dtype=float)
+        r_cb = t_cb[:3, :3]
+        p_cb = t_cb[:3, 3]
+        cam_orig_b = -r_cb.T @ p_cb
+        normal_sign = 1.0 if float(cam_orig_b[2]) >= 0.0 else -1.0
+        z_b = normal_sign * float(height_above_board_m)
+        k_mat = np.asarray(intrinsics.camera_matrix_K, dtype=float)
+        ray_cam = np.linalg.inv(k_mat) @ np.array([float(u), float(v), 1.0], dtype=float)
+        ray_b = r_cb.T @ ray_cam
+        if abs(float(ray_b[2])) > 1e-6:
+            lam = (z_b - float(cam_orig_b[2])) / float(ray_b[2])
+            if lam > 0.0:
+                hit_b = cam_orig_b + lam * ray_b
+                return float(hit_b[0]), float(hit_b[1]), float(z_b)
+    pt_uv = np.array([[float(u), float(v)]], dtype=float)
+    pt_b_m = project_points_2d(h_image_to_board, pt_uv)[0]
+    return float(pt_b_m[0]), float(pt_b_m[1]), 0.0
+
+
 def localize_apriltag_32_chessboard(
     image: np.ndarray,
     layout: AprilTag32ChessboardLayout,
@@ -5347,6 +6468,7 @@ def localize_apriltag_32_chessboard(
     # Validate marker family, codebook membership, and check for duplicate IDs
     seen_ids: set[int] = set()
     board_markers: list[DetectedMarker] = []
+    anchor_tag_ids_found: list[int] = []
     other_tag_ids: list[int] = []
     assert layout.tag_to_square is not None
 
@@ -5368,6 +6490,8 @@ def localize_apriltag_32_chessboard(
 
         if mid in layout.tag_to_square:
             board_markers.append(m)
+        elif mid in layout.external_anchor_tag_ids:
+            anchor_tag_ids_found.append(mid)
         else:
             if (
                 reject_unregistered_non_board_tags
@@ -5375,7 +6499,7 @@ def localize_apriltag_32_chessboard(
             ):
                 raise SafetyFault(
                     f"Unrecognized non-board AprilTag ID {mid} detected during board localization "
-                    "(not in board tags 0..31 or registered movable_piece_tag_ids)"
+                    "(not in board tags 0..31, external anchors, or registered movable_piece_tag_ids)"
                 )
             other_tag_ids.append(mid)
 
@@ -5588,42 +6712,13 @@ def localize_apriltag_32_chessboard(
             img_2d_list.append(
                 np.array([[m.center_uv[0], m.center_uv[1]]], dtype=np.float64)
             )
-        obj_3d = np.vstack(obj_3d_list)
-        img_2d = np.vstack(img_2d_list)
-        k_mat = np.asarray(intrinsics.camera_matrix_K, dtype=np.float64)
-        d_vec = (
-            np.zeros(5, dtype=np.float64)
-            if undist_applied
-            else np.asarray(intrinsics.distortion_coeffs, dtype=np.float64)
+        pose_rvec, pose_tvec, cam_t_board_tuple, pose_rmse_px = _solve_board_pose_pnp(
+            np.vstack(obj_3d_list),
+            np.vstack(img_2d_list),
+            intrinsics,
+            undistortion_applied=undist_applied,
+            max_reprojection_error_px=max_reprojection_error_px,
         )
-        ok_pnp, rvec_sol, tvec_sol = cv2.solvePnP(
-            obj_3d,
-            img_2d,
-            k_mat,
-            d_vec,
-            flags=getattr(cv2, "SOLVEPNP_ITERATIVE", 0),
-        )
-        if not ok_pnp:
-            raise SafetyFault("OpenCV solvePnP failed to estimate 6-DOF board pose")
-        r_mat, _ = cv2.Rodrigues(rvec_sol)
-        t_flat = tvec_sol.flatten()
-        if float(t_flat[2]) <= 0.0:
-            raise SafetyFault(
-                f"Invalid solvePnP board pose: board Z depth in camera frame is non-positive ({float(t_flat[2]):.4f} m)"
-            )
-        proj_pnp, _ = cv2.projectPoints(obj_3d, rvec_sol, tvec_sol, k_mat, d_vec)
-        pnp_diff = proj_pnp.reshape(-1, 2) - img_2d
-        pose_rmse_px = float(math.sqrt(float(np.mean(np.sum(pnp_diff * pnp_diff, axis=1)))))
-        if pose_rmse_px > float(max_reprojection_error_px) * 1.5:
-            raise SafetyFault(
-                f"solvePnP 3D pose reprojection RMSE {pose_rmse_px:.3f} px exceeds safe bound"
-            )
-        t_4x4 = np.eye(4, dtype=float)
-        t_4x4[:3, :3] = r_mat
-        t_4x4[:3, 3] = t_flat
-        pose_rvec = tuple(float(x) for x in rvec_sol.flatten())  # type: ignore[assignment]
-        pose_tvec = tuple(float(x) for x in t_flat)  # type: ignore[assignment]
-        cam_t_board_tuple = tuple(tuple(float(v) for v in row) for row in t_4x4)
 
     return AprilTag32BoardObservation(
         timestamp_s=float(timestamp_s),
@@ -5658,6 +6753,7 @@ def localize_apriltag_32_chessboard(
         lower_rank_band_tag_count=lower_band_count,
         upper_rank_band_tag_count=upper_band_count,
         roi_recovered_tag_ids=tuple(roi_recovered_ids),
+        detected_external_anchor_tag_ids=tuple(sorted(anchor_tag_ids_found)),
     )
 
 
@@ -5665,49 +6761,115 @@ def draw_apriltag_32_board_overlay(
     image: np.ndarray,
     observation: AprilTag32BoardObservation,
 ) -> np.ndarray:
-    """Draw annotated evidence image for the 32-AprilTag chessboard localization."""
+    """Draw annotated evidence image for 32-AprilTag or plain-board external-anchor localization."""
     canvas = _ensure_bgr_uint8(image)
     if cv2 is None:
         return canvas
 
-    # Draw projected centers for all 64 squares (green for tagged ranks 1-2/7-8, cyan for middle ranks 3-6)
-    for sq, (u, v) in observation.all_64_squares_uv.items():
-        pt = (int(round(u)), int(round(v)))
-        is_tagged_rank = sq[1] in ("1", "2", "7", "8")
-        color = (0, 220, 0) if is_tagged_rank else (255, 200, 0)
-        cv2.circle(canvas, pt, 4, color, -1)
-        if sq in ("a1", "h1", "a8", "h8", "e4", "d4"):
-            cv2.putText(
-                canvas,
-                sq,
-                (pt[0] + 5, pt[1] - 5),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.42,
-                color,
-                1,
+    is_anchor_mode = observation.stage == "external_anchor_fallback"
+    if is_anchor_mode and observation.all_64_squares_uv:
+        # Draw full 8x8 chessboard perimeter and grid lines plus a..h / 1..8 labels
+        a1_uv = observation.all_64_squares_uv.get("a1")
+        h1_uv = observation.all_64_squares_uv.get("h1")
+        if a1_uv is not None and h1_uv is not None:
+            pts_chk = project_points_2d(
+                observation.localization.h_image_to_board,
+                np.array([a1_uv, h1_uv], dtype=float),
             )
+            sq_m_est = float(np.linalg.norm(pts_chk[1] - pts_chk[0]) / 7.0)
+            if math.isfinite(sq_m_est) and sq_m_est > 1e-4:
+                half_b = 4.0 * sq_m_est
+                h_b2i = observation.localization.h_board_to_image
+                grid_seg_pts: list[list[float]] = []
+                for k in range(-4, 5):
+                    c_m = float(k) * sq_m_est
+                    grid_seg_pts.extend(
+                        [
+                            [-half_b, c_m],
+                            [half_b, c_m],
+                            [c_m, -half_b],
+                            [c_m, half_b],
+                        ]
+                    )
+                grid_uv = project_points_2d(h_b2i, np.array(grid_seg_pts, dtype=float))
+                for idx in range(0, len(grid_uv), 2):
+                    p0 = (int(round(grid_uv[idx][0])), int(round(grid_uv[idx][1])))
+                    p1 = (int(round(grid_uv[idx + 1][0])), int(round(grid_uv[idx + 1][1])))
+                    is_outer = idx in (0, 2, 32, 34)
+                    cv2.line(
+                        canvas,
+                        p0,
+                        p1,
+                        (0, 255, 255) if is_outer else (0, 170, 110),
+                        2 if is_outer else 1,
+                    )
+
+        for sq, (u, v) in observation.all_64_squares_uv.items():
+            pt = (int(round(u)), int(round(v)))
+            cv2.circle(canvas, pt, 3, (0, 220, 0), -1)
+            show_label = (
+                sq in ("a1", "h1", "a8", "h8", "e2", "e4")
+                or sq[1] == "1"
+                or sq[0] == "a"
+            )
+            if show_label:
+                lbl = sq if sq in ("a1", "h1", "a8", "h8", "e2", "e4") else (sq[0] if sq[1] == "1" else sq[1])
+                lbl_color = (0, 255, 255) if sq in ("e2", "e4") else (180, 255, 180)
+                cv2.putText(
+                    canvas,
+                    lbl,
+                    (pt[0] + 4, pt[1] - 4),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.44 if sq in ("a1", "h1", "a8", "h8", "e2", "e4") else 0.36,
+                    lbl_color,
+                    1,
+                )
+    else:
+        # Draw projected centers for all 64 squares (green for tagged ranks 1-2/7-8, cyan for middle ranks 3-6)
+        for sq, (u, v) in observation.all_64_squares_uv.items():
+            pt = (int(round(u)), int(round(v)))
+            is_tagged_rank = sq[1] in ("1", "2", "7", "8")
+            color = (0, 220, 0) if is_tagged_rank else (255, 200, 0)
+            cv2.circle(canvas, pt, 4, color, -1)
+            if sq in ("a1", "h1", "a8", "h8", "e4", "d4"):
+                cv2.putText(
+                    canvas,
+                    sq,
+                    (pt[0] + 5, pt[1] - 5),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42,
+                    color,
+                    1,
+                )
 
     # Draw each detected AprilTag quad and ID -> square label
     for m in observation.detected_markers:
         pts = np.array([[int(round(x)), int(round(y))] for x, y in m.corners_uv], dtype=np.int32)
         cv2.polylines(canvas, [pts], isClosed=True, color=(0, 255, 120), thickness=2)
         cx, cy = int(round(m.center_uv[0])), int(round(m.center_uv[1]))
-        sq = observation.square_by_tag_id.get(m.marker_id, "?")
+        sq = observation.square_by_tag_id.get(m.marker_id, f"A{m.marker_id}" if is_anchor_mode else "?")
+        lbl_txt = sq if is_anchor_mode else f"{m.marker_id}:{sq}"
         cv2.putText(
             canvas,
-            f"{m.marker_id}:{sq}",
+            lbl_txt,
             (cx - 18, cy - 8),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.38,
+            0.40,
             (50, 255, 255),
             1,
         )
 
-    banner = (
-        f"AprilTag-32 Board: {len(observation.detected_board_tag_ids)}/32 tags | "
-        f"RMSE={observation.reprojection_rmse_px:.2f}px | "
-        f"Max={observation.localization.max_reprojection_error_m * 1000.0:.2f}mm"
-    )
+    if is_anchor_mode:
+        banner = (
+            f"Plain 8x8 + Anchors {list(observation.detected_external_anchor_tag_ids)}: "
+            f"{len(observation.detected_external_anchor_tag_ids)} active | RMSE={observation.reprojection_rmse_px:.2f}px"
+        )
+    else:
+        banner = (
+            f"AprilTag-32 Board: {len(observation.detected_board_tag_ids)}/32 tags | "
+            f"RMSE={observation.reprojection_rmse_px:.2f}px | "
+            f"Max={observation.localization.max_reprojection_error_m * 1000.0:.2f}mm"
+        )
     cv2.putText(
         canvas, banner, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 255, 0), 2
     )
@@ -5833,10 +6995,11 @@ class AprilTag32PieceSpec:
     piece_symbol: str  # 'P','N','B','R','Q','K' (white) or 'p','n','b','r','q','k' (black)
     starting_square: str
     tag_height_mm: float = 0.0
+    allow_board_tag_ids: bool = False
 
     def __post_init__(self):
         tid = int(self.tag_id)
-        if tid in APRILTAG_32_BOARD_TAG_IDS:
+        if not bool(self.allow_board_tag_ids) and tid in APRILTAG_32_BOARD_TAG_IDS:
             raise SafetyFault(
                 f"Movable piece tag ID {tid} conflicts with stationary board square tag IDs 0..31"
             )
@@ -5884,7 +7047,7 @@ class AprilTag32PieceRegistry:
                 raise SafetyFault(
                     f"Piece registry key {tid} does not match spec.tag_id {spec.tag_id}"
                 )
-            if spec.tag_id in APRILTAG_32_BOARD_TAG_IDS:
+            if not bool(spec.allow_board_tag_ids) and spec.tag_id in APRILTAG_32_BOARD_TAG_IDS:
                 raise SafetyFault(
                     f"Piece registry tag ID {spec.tag_id} conflicts with board tag IDs 0..31"
                 )
@@ -5904,8 +7067,45 @@ class AprilTag32PieceRegistry:
         return frozenset(self.pieces_by_tag_id.keys())
 
     @classmethod
-    def default_32_pieces(cls, *, default_tag_height_mm: float = 0.0) -> "AprilTag32PieceRegistry":
+    def single_piece(
+        cls,
+        *,
+        tag_id: int,
+        piece_symbol: str = "P",
+        starting_square: str = "e2",
+        tag_height_mm: float = 0.0,
+    ) -> "AprilTag32PieceRegistry":
+        """Create a single-piece registry for isolated piece tracking tests (strictly ID >= 32)."""
+        spec = AprilTag32PieceSpec(
+            tag_id=int(tag_id),
+            piece_symbol=str(piece_symbol),
+            starting_square=str(starting_square),
+            tag_height_mm=float(tag_height_mm),
+        )
+        return cls(pieces_by_tag_id={spec.tag_id: spec})
+
+    def without_tag_ids(
+        self, excluded_ids: frozenset[int] | set[int] | tuple[int, ...]
+    ) -> "AprilTag32PieceRegistry":
+        """Return a copy of this registry omitting reserved/external anchor tag IDs."""
+        excl = {int(x) for x in excluded_ids}
+        return AprilTag32PieceRegistry(
+            pieces_by_tag_id={
+                tid: spec
+                for tid, spec in self.pieces_by_tag_id.items()
+                if tid not in excl
+            }
+        )
+
+    @classmethod
+    def default_32_pieces(
+        cls,
+        *,
+        default_tag_height_mm: float = 0.0,
+        exclude_tag_ids: frozenset[int] | set[int] | tuple[int, ...] = (),
+    ) -> "AprilTag32PieceRegistry":
         """Create standard 32-piece registry using tag IDs 32..63 (White 32..47 on ranks 1..2, Black 48..63 on ranks 7..8)."""
+        excl = {int(x) for x in exclude_tag_ids}
         back_rank_white = ["R", "N", "B", "Q", "K", "B", "N", "R"]
         back_rank_black = ["r", "n", "b", "q", "k", "b", "n", "r"]
         specs: dict[int, AprilTag32PieceSpec] = {}
@@ -5946,6 +7146,8 @@ class AprilTag32PieceRegistry:
                 tag_height_mm=default_tag_height_mm,
             )
             tid += 1
+        if excl:
+            specs = {k: v for k, v in specs.items() if k not in excl}
         return cls(pieces_by_tag_id=specs)
 
     @classmethod
@@ -5998,9 +7200,11 @@ class TrackedPieceObservation:
     reprojection_error_px: float
     orientation_deg: float
     ambiguous_square: bool = False
+    out_of_board: bool = False
+    rejection_reason: str | None = None
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "tag_id": int(self.tag_id),
             "piece_symbol": self.piece_symbol,
             "piece_color": self.piece_color,
@@ -6012,7 +7216,11 @@ class TrackedPieceObservation:
             "reprojection_error_px": round(self.reprojection_error_px, 4),
             "orientation_deg": round(self.orientation_deg, 2),
             "ambiguous_square": bool(self.ambiguous_square),
+            "out_of_board": bool(self.out_of_board),
         }
+        if self.rejection_reason is not None:
+            out["rejection_reason"] = self.rejection_reason
+        return out
 
 
 @dataclass(frozen=True)
@@ -6074,9 +7282,15 @@ class DetectedChessTransition:
     confidence: float
     captured_piece_tag_id: int | None = None
     captured_piece_symbol: str | None = None
+    from_board_xy_mm: tuple[float, float] | None = None
+    to_board_xy_mm: tuple[float, float] | None = None
+    measured_displacement_mm: float | None = None
+    from_center_uv: tuple[float, float] | None = None
+    to_center_uv: tuple[float, float] | None = None
+    pixel_displacement_px: float | None = None
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "event": "PIECE_MOVE_TRANSITION",
             "uci": self.uci,
             "from_square": self.from_square,
@@ -6096,6 +7310,35 @@ class DetectedChessTransition:
             "board_displacement_mm": round(float(self.board_displacement_mm), 3),
             "confidence": round(float(self.confidence), 4),
         }
+        if self.from_board_xy_mm is not None:
+            out["from_board_xy_mm"] = [
+                round(float(self.from_board_xy_mm[0]), 3),
+                round(float(self.from_board_xy_mm[1]), 3),
+            ]
+        if self.to_board_xy_mm is not None:
+            out["to_board_xy_mm"] = [
+                round(float(self.to_board_xy_mm[0]), 3),
+                round(float(self.to_board_xy_mm[1]), 3),
+            ]
+        if self.measured_displacement_mm is not None:
+            out["measured_displacement_mm"] = round(float(self.measured_displacement_mm), 3)
+            out["displacement_error_vs_nominal_mm"] = round(
+                float(self.measured_displacement_mm) - float(self.board_displacement_mm),
+                3,
+            )
+        if self.from_center_uv is not None:
+            out["from_center_uv"] = [
+                round(float(self.from_center_uv[0]), 3),
+                round(float(self.from_center_uv[1]), 3),
+            ]
+        if self.to_center_uv is not None:
+            out["to_center_uv"] = [
+                round(float(self.to_center_uv[0]), 3),
+                round(float(self.to_center_uv[1]), 3),
+            ]
+        if self.pixel_displacement_px is not None:
+            out["pixel_displacement_px"] = round(float(self.pixel_displacement_px), 3)
+        return out
 
 
 @dataclass(frozen=True)
@@ -6112,13 +7355,16 @@ class AprilTag32BoardAndPieceFrameReport:
     detected_transitions: tuple[DetectedChessTransition, ...]
     rejected_ambiguous_tag_ids: tuple[int, ...]
     using_cached_board_reference: bool = False
+    board_localization_source: str = "board_tags_32"
+    external_anchor_observations: tuple["ExternalAnchorMeasurement", ...] = ()
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "status": "APRILTAG_32_BOARD_AND_PIECE_FRAME",
             "timestamp_s": round(float(self.timestamp_s), 6),
             "frame_index": int(self.frame_index),
             "using_cached_board_reference": bool(self.using_cached_board_reference),
+            "board_localization_source": self.board_localization_source,
             "board": self.board_observation.to_dict(),
             "piece_observation_count": len(self.piece_observations),
             "piece_observations": [p.to_dict() for p in self.piece_observations],
@@ -6132,20 +7378,26 @@ class AprilTag32BoardAndPieceFrameReport:
             "detected_transitions": [t.to_dict() for t in self.detected_transitions],
             "rejected_ambiguous_tag_ids": list(self.rejected_ambiguous_tag_ids),
         }
+        if self.external_anchor_observations:
+            out["external_anchor_observations"] = [
+                a.to_dict() for a in self.external_anchor_observations
+            ]
+        return out
 
     def to_jsonl_line(self) -> str:
         return json.dumps(self.to_dict(), sort_keys=True)
 
 
 class AprilTagBoardAndPieceTracker:
-    """Real-time tracker for the stationary 32-AprilTag chessboard and movable piece AprilTags (>= 32).
+    """Real-time tracker for either the 32-AprilTag chessboard OR a plain 8x8 chessboard with external anchors.
 
     Enforces:
-      - Strict separation between board square tags (0..31) and piece tags (>= 32).
-      - Stationary board 6-DOF pose and homography updates (with safe fallback to the last verified
-        stationary board reference when pieces partially occlude board rank tags during play).
-      - Calibrated piece position mapping in millimetres to chess squares (a1..h8) with border
-        ambiguity rejection (`max_square_radius_ratio`).
+      - Strict mode separation between 32-tag printed chessboards (IDs 0..31) and plain 8x8 chessboards
+        localized from 4 registered external anchors (e.g., IDs 40..43).
+      - Rejection of missing, duplicate, unregistered, ambiguous-border, out-of-board, and unstable
+        piece/board detections.
+      - Calibrated piece position mapping in millimetres to chess squares (a1..h8) with 6-DOF height parallax
+        compensation (`tag_height_mm`).
       - Multi-frame temporal filtering (`STABLE`, `MOVING`, `OCCLUDED`, `CAPTURED`) so transitions
         such as `e2 -> e4` are emitted only after `min_stable_frames` consistent observations.
     """
@@ -6160,18 +7412,88 @@ class AprilTagBoardAndPieceTracker:
         min_stable_frames: int = 3,
         movement_threshold_mm: float = 5.5,
         max_square_radius_ratio: float = 0.42,
-        max_occlusion_frames: int = 30,
+        max_occlusion_frames: int = 300,
         max_frame_gap_s: float = 2.0,
         min_board_tags_during_play: int = 4,
         require_both_rank_bands: bool = True,
+        external_anchor_tag_ids: frozenset[int] | set[int] | tuple[int, ...] = (),
+        external_anchor_registration: "ExternalAnchorRegistration | None" = None,
+        use_anchor_fallback: bool = True,
+        board_localization_mode: str = "auto",
+        max_piece_reprojection_error_px: float = 8.0,
+        min_piece_confidence: float = 0.25,
+        auto_detect_single_piece: bool = False,
+        auto_piece_symbol: str = "P",
+        auto_piece_starting_square: str = "e2",
+        auto_piece_height_mm: float = 0.0,
     ) -> None:
-        self.piece_registry = (
-            piece_registry
-            if piece_registry is not None
-            else AprilTag32PieceRegistry.default_32_pieces()
+        if board_localization_mode not in ("auto", "apriltag_32", "plain_external_anchors"):
+            raise SafetyFault(
+                f"Invalid board_localization_mode {board_localization_mode!r}: "
+                "expected 'auto', 'apriltag_32', or 'plain_external_anchors'"
+            )
+        if max_piece_reprojection_error_px <= 0.0:
+            raise SafetyFault("max_piece_reprojection_error_px must be > 0")
+        if not (0.0 <= float(min_piece_confidence) <= 1.0):
+            raise SafetyFault("min_piece_confidence must be in [0.0, 1.0]")
+
+        anchor_ids = (
+            frozenset(int(x) for x in (external_anchor_tag_ids or ()))
+            | frozenset(layout.external_anchor_tag_ids)
+            | (
+                frozenset(external_anchor_registration.anchors_by_id.keys())
+                if external_anchor_registration is not None
+                else frozenset()
+            )
         )
-        # Ensure layout registers the movable piece tag IDs so board localization recognizes them
-        merged_piece_ids = frozenset(layout.movable_piece_tag_ids | self.piece_registry.tag_ids)
+        self.external_anchor_tag_ids = anchor_ids
+        self.external_anchor_registration = external_anchor_registration
+        self.use_anchor_fallback = bool(use_anchor_fallback)
+        self.board_localization_mode = str(board_localization_mode)
+        if self.board_localization_mode == "auto":
+            if (
+                external_anchor_registration is not None
+                and external_anchor_registration.provenance == "measured_plain_board_external_anchors"
+            ):
+                self._resolved_board_mode = "plain_external_anchors"
+            else:
+                self._resolved_board_mode = "apriltag_32"
+        else:
+            if (
+                self.board_localization_mode == "plain_external_anchors"
+                and external_anchor_registration is None
+            ):
+                raise SafetyFault(
+                    "Plain-board external-anchor tracking requires external_anchor_registration"
+                )
+            self._resolved_board_mode = self.board_localization_mode
+
+        self.auto_detect_single_piece = bool(auto_detect_single_piece)
+        self.auto_piece_symbol = str(auto_piece_symbol)
+        self.auto_piece_starting_square = str(auto_piece_starting_square)
+        self.auto_piece_height_mm = float(auto_piece_height_mm)
+        if self.auto_detect_single_piece and self._resolved_board_mode != "plain_external_anchors":
+            raise SafetyFault(
+                "auto_detect_single_piece is only supported in plain_external_anchors mode"
+            )
+
+        if piece_registry is not None:
+            self.piece_registry = piece_registry
+        elif self.auto_detect_single_piece:
+            self.piece_registry = AprilTag32PieceRegistry(pieces_by_tag_id={})
+        else:
+            self.piece_registry = AprilTag32PieceRegistry.default_32_pieces(exclude_tag_ids=anchor_ids)
+        overlap_anchor_piece = self.piece_registry.tag_ids & anchor_ids
+        if overlap_anchor_piece:
+            raise SafetyFault(
+                f"Marker role conflict: external anchor tag IDs {sorted(overlap_anchor_piece)} "
+                "cannot also be registered as movable piece tags"
+            )
+        # Ensure layout registers non-board movable piece and external anchor tag IDs
+        merged_piece_ids = frozenset(
+            (layout.movable_piece_tag_ids | self.piece_registry.tag_ids)
+            - (set(APRILTAG_32_BOARD_TAG_IDS) if self.auto_detect_single_piece else set())
+        )
         self.layout = AprilTag32ChessboardLayout(
             square_size_mm=layout.square_size_mm,
             tag_size_mm=layout.tag_size_mm,
@@ -6180,6 +7502,7 @@ class AprilTagBoardAndPieceTracker:
             marker_family=layout.marker_family,
             movable_piece_tag_ids=merged_piece_ids,
             board_width_mm=layout.board_width_mm,
+            external_anchor_tag_ids=anchor_ids,
         )
         self.intrinsics = intrinsics
         self.undistort_processor = undistort_processor
@@ -6190,12 +7513,32 @@ class AprilTagBoardAndPieceTracker:
         self.max_frame_gap_s = float(max_frame_gap_s)
         self.min_board_tags_during_play = max(4, int(min_board_tags_during_play))
         self.require_both_rank_bands = bool(require_both_rank_bands)
+        self.max_piece_reprojection_error_px = float(max_piece_reprojection_error_px)
+        self.min_piece_confidence = float(min_piece_confidence)
 
         self._last_board_obs: AprilTag32BoardObservation | None = None
         self._last_timestamp_s: float | None = None
         self._frame_counter: int = 0
         self._tracks: dict[int, PieceTrackState] = {}
         self._transition_history: list[DetectedChessTransition] = []
+        self._settled_xy_samples: dict[tuple[int, str], list[tuple[float, float]]] = {}
+        self._candidate_xy_samples: dict[int, list[tuple[float, float]]] = {}
+        self._settled_uv_samples: dict[tuple[int, str], list[tuple[float, float]]] = {}
+        self._candidate_uv_samples: dict[int, list[tuple[float, float]]] = {}
+        self._auto_detected_piece_tag_id: int | None = None
+        self._observed_piece_tag_ids: set[int] = set()
+
+    @property
+    def resolved_board_mode(self) -> str:
+        return self._resolved_board_mode
+
+    @property
+    def auto_detected_piece_tag_id(self) -> int | None:
+        return self._auto_detected_piece_tag_id
+
+    @property
+    def detected_movable_piece_ids(self) -> tuple[int, ...]:
+        return tuple(sorted(self._observed_piece_tag_ids))
 
     @property
     def transition_history(self) -> tuple[DetectedChessTransition, ...]:
@@ -6205,25 +7548,43 @@ class AprilTagBoardAndPieceTracker:
     def tracks(self) -> dict[int, PieceTrackState]:
         return dict(self._tracks)
 
-    def _map_board_xy_m_to_square(
+    def _classify_board_xy_m(
         self, x_m: float, y_m: float
-    ) -> tuple[str | None, float, bool]:
-        """Map board coordinates `(x_m, y_m)` to `(square, dist_to_center_mm, is_ambiguous)`."""
+    ) -> tuple[str | None, float, bool, bool]:
+        """Classify `(x_m, y_m)` into `(square, dist_to_center_mm, is_ambiguous, out_of_board)`."""
         sq_m = self.layout.square_size_m
+        half_board_m = 4.0 * sq_m
         col_f = x_m / sq_m + 3.5
         row_f = y_m / sq_m + 3.5
         col_idx = int(round(col_f))
         row_idx = int(round(row_f))
-        if col_idx < 0 or col_idx > 7 or row_idx < 0 or row_idx > 7:
-            dist_mm = math.hypot(col_f - max(0, min(7, col_idx)), row_f - max(0, min(7, row_idx))) * sq_m * 1000.0
-            return None, float(dist_mm), True
+        is_out = (
+            abs(float(x_m)) > half_board_m + 1e-6
+            or abs(float(y_m)) > half_board_m + 1e-6
+            or col_idx < 0
+            or col_idx > 7
+            or row_idx < 0
+            or row_idx > 7
+        )
+        if is_out:
+            clamped_cx_m = (max(0, min(7, col_idx)) - 3.5) * sq_m
+            clamped_cy_m = (max(0, min(7, row_idx)) - 3.5) * sq_m
+            dist_mm = math.hypot(x_m - clamped_cx_m, y_m - clamped_cy_m) * 1000.0
+            return None, float(dist_mm), True, True
         sq = f"{'abcdefgh'[col_idx]}{row_idx + 1}"
         cx_m, cy_m, _ = square_position(sq, self.layout.board_geometry)
         dist_m = math.hypot(x_m - cx_m, y_m - cy_m)
         dist_mm = dist_m * 1000.0
         max_radius_m = self.max_square_radius_ratio * sq_m
         is_ambiguous = dist_m > max_radius_m
-        return (None if is_ambiguous else sq), float(dist_mm), bool(is_ambiguous)
+        return (None if is_ambiguous else sq), float(dist_mm), bool(is_ambiguous), False
+
+    def _map_board_xy_m_to_square(
+        self, x_m: float, y_m: float
+    ) -> tuple[str | None, float, bool]:
+        """Map board coordinates `(x_m, y_m)` to `(square, dist_to_center_mm, is_ambiguous)`."""
+        sq, dist_mm, is_ambiguous, _ = self._classify_board_xy_m(x_m, y_m)
+        return sq, dist_mm, is_ambiguous
 
     def _estimate_marker_reproj_error_px(
         self, marker: DetectedMarker, h_board_to_img: np.ndarray, h_img_to_board: np.ndarray
@@ -6292,8 +7653,9 @@ class AprilTagBoardAndPieceTracker:
             self.intrinsics.validate_frame_resolution(work_img)
 
         all_markers = detect_apriltag_36h11_markers(work_img)
+        is_plain_mode = self._resolved_board_mode == "plain_external_anchors"
 
-        # Check for duplicate marker IDs in the same frame
+        # Check for duplicate marker IDs in the same frame and enforce mode-specific tag allowlists
         seen_ids: set[int] = set()
         for m in all_markers:
             mid = int(m.marker_id)
@@ -6302,35 +7664,165 @@ class AprilTagBoardAndPieceTracker:
                     f"Duplicate AprilTag marker ID {mid} detected in tracking frame {f_idx}"
                 )
             seen_ids.add(mid)
-            if (
-                reject_unregistered_tags
-                and mid not in APRILTAG_32_BOARD_TAG_IDS
-                and mid not in self.piece_registry.tag_ids
-            ):
+            if reject_unregistered_tags and not self.auto_detect_single_piece:
+                if is_plain_mode:
+                    if mid in APRILTAG_32_BOARD_TAG_IDS:
+                        raise SafetyFault(
+                            f"Unexpected 32-board AprilTag ID {mid} detected in plain-board "
+                            "external-anchor mode"
+                        )
+                    if (
+                        mid not in self.external_anchor_tag_ids
+                        and mid not in self.piece_registry.tag_ids
+                    ):
+                        raise SafetyFault(
+                            f"Unregistered AprilTag ID {mid} detected in plain-board tracking: "
+                            f"expected external anchor ({sorted(self.external_anchor_tag_ids)}) "
+                            f"or registered piece tag ({sorted(self.piece_registry.tag_ids)})"
+                        )
+                elif (
+                    mid not in APRILTAG_32_BOARD_TAG_IDS
+                    and mid not in self.external_anchor_tag_ids
+                    and mid not in self.piece_registry.tag_ids
+                ):
+                    raise SafetyFault(
+                        f"Unregistered AprilTag ID {mid} detected: neither a board tag (0..31), "
+                        "an external anchor tag, nor a registered movable piece tag"
+                    )
+
+        if self.auto_detect_single_piece:
+            movable_markers = [
+                m for m in all_markers if int(m.marker_id) not in self.external_anchor_tag_ids
+            ]
+            for m in movable_markers:
+                mid = int(m.marker_id)
+                if mid not in APRILTAG_36H11_PATTERNS:
+                    raise SafetyFault(
+                        f"Detected AprilTag ID {mid} is not a valid tag36h11 code"
+                    )
+            if len(movable_markers) > 1:
                 raise SafetyFault(
-                    f"Unregistered AprilTag ID {mid} detected: neither a board tag (0..31) "
-                    "nor a registered movable piece tag"
+                    "Single movable piece expected in auto-detect mode, detected multiple non-anchor "
+                    f"marker IDs {sorted(int(m.marker_id) for m in movable_markers)}"
                 )
+            if len(movable_markers) == 1:
+                mid = int(movable_markers[0].marker_id)
+                if (
+                    self._auto_detected_piece_tag_id is not None
+                    and mid != self._auto_detected_piece_tag_id
+                ):
+                    raise SafetyFault(
+                        f"Unexpected movable piece marker ID {mid}: auto-detect mode already bound "
+                        f"to single test piece ID {self._auto_detected_piece_tag_id}"
+                    )
+                if mid not in self.piece_registry.tag_ids:
+                    new_spec = AprilTag32PieceSpec(
+                        tag_id=mid,
+                        piece_symbol=self.auto_piece_symbol,
+                        starting_square=self.auto_piece_starting_square,
+                        tag_height_mm=self.auto_piece_height_mm,
+                        allow_board_tag_ids=True,
+                    )
+                    updated_pieces = dict(self.piece_registry.pieces_by_tag_id)
+                    updated_pieces[mid] = new_spec
+                    self.piece_registry = AprilTag32PieceRegistry(pieces_by_tag_id=updated_pieces)
+                self._auto_detected_piece_tag_id = mid
 
         using_cached_board = False
-        try:
-            board_obs = localize_apriltag_32_chessboard(
-                work_img,
-                self.layout,
-                intrinsics=self.intrinsics,
-                undistort_processor=None,  # already undistorted if processor present
-                timestamp_s=timestamp_s,
-                frame_index=f_idx,
-                min_detected_board_tags=self.min_board_tags_during_play,
-                require_both_rank_bands=self.require_both_rank_bands,
-                reject_unregistered_non_board_tags=reject_unregistered_tags,
+        if is_plain_mode:
+            assert self.external_anchor_registration is not None
+            board_localization_source = "external_anchors"
+            try:
+                board_obs = localize_board_from_external_anchors(
+                    work_img,
+                    self.external_anchor_registration,
+                    intrinsics=self.intrinsics,
+                    undistortion_applied=(self.undistort_processor is not None),
+                    timestamp_s=timestamp_s,
+                    frame_index=f_idx,
+                    pre_detected_markers=all_markers,
+                    board_layout=self.layout,
+                )
+                self._last_board_obs = board_obs
+            except SafetyFault:
+                if self._last_board_obs is None:
+                    raise
+                board_obs = self._last_board_obs
+                using_cached_board = True
+                board_localization_source = "cached_board_reference"
+        else:
+            board_localization_source = "board_tags_32"
+            detected_board_count_in_markers = sum(
+                1 for m in all_markers if int(m.marker_id) in APRILTAG_32_BOARD_TAG_IDS
             )
-            self._last_board_obs = board_obs
-        except SafetyFault:
-            if self._last_board_obs is None:
-                raise
-            board_obs = self._last_board_obs
-            using_cached_board = True
+            try:
+                board_obs = localize_apriltag_32_chessboard(
+                    work_img,
+                    self.layout,
+                    intrinsics=self.intrinsics,
+                    undistort_processor=None,  # already undistorted if processor present
+                    timestamp_s=timestamp_s,
+                    frame_index=f_idx,
+                    min_detected_board_tags=self.min_board_tags_during_play,
+                    require_both_rank_bands=self.require_both_rank_bands,
+                    reject_unregistered_non_board_tags=reject_unregistered_tags,
+                    pre_detected_markers=(
+                        all_markers if detected_board_count_in_markers == 32 else None
+                    ),
+                )
+                self._last_board_obs = board_obs
+            except SafetyFault:
+                board_obs = None
+                if (
+                    self.use_anchor_fallback
+                    and self.external_anchor_registration is not None
+                ):
+                    try:
+                        board_obs = localize_board_from_external_anchors(
+                            work_img,
+                            self.external_anchor_registration,
+                            intrinsics=self.intrinsics,
+                            undistortion_applied=(self.undistort_processor is not None),
+                            timestamp_s=timestamp_s,
+                            frame_index=f_idx,
+                            pre_detected_markers=all_markers,
+                            board_layout=self.layout,
+                        )
+                        self._last_board_obs = board_obs
+                        board_localization_source = "external_anchors"
+                    except SafetyFault:
+                        board_obs = None
+                if board_obs is None:
+                    if self._last_board_obs is None:
+                        raise
+                    board_obs = self._last_board_obs
+                    using_cached_board = True
+                    board_localization_source = "cached_board_reference"
+
+        ext_anchor_obs: tuple[ExternalAnchorMeasurement, ...] = ()
+        if self.external_anchor_tag_ids:
+            try:
+                anchor_layout_for_meas = (
+                    self.external_anchor_registration.layout
+                    if self.external_anchor_registration is not None
+                    else ExternalAnchorLayout(
+                        anchor_tag_ids=tuple(sorted(self.external_anchor_tag_ids)),
+                        tag_size_mm=24.0,
+                    )
+                )
+                ext_anchor_obs = tuple(
+                    detect_and_measure_external_anchors(
+                        work_img,
+                        board_obs,
+                        anchor_layout_for_meas,
+                        intrinsics=self.intrinsics,
+                        pre_detected_markers=all_markers,
+                        require_all_anchors=False,
+                        max_tag_size_error_mm=6.0,
+                    )
+                )
+            except SafetyFault:
+                ext_anchor_obs = ()
 
         h_i2b = board_obs.localization.h_image_to_board
         h_b2i = board_obs.localization.h_board_to_image
@@ -6341,43 +7833,68 @@ class AprilTagBoardAndPieceTracker:
 
         for m in all_markers:
             mid = int(m.marker_id)
-            if mid in APRILTAG_32_BOARD_TAG_IDS:
+            if mid in self.external_anchor_tag_ids:
+                continue
+            if not is_plain_mode and mid in APRILTAG_32_BOARD_TAG_IDS:
                 continue
             if mid not in self.piece_registry.tag_ids:
                 rejected_ambiguous.append(mid)
                 continue
 
             spec = self.piece_registry.pieces_by_tag_id[mid]
-            pt_uv = np.array([[m.center_uv[0], m.center_uv[1]]], dtype=float)
-            pt_b_m = project_points_2d(h_i2b, pt_uv)[0]
-            x_m, y_m = float(pt_b_m[0]), float(pt_b_m[1])
+            height_m = spec.tag_height_mm / 1000.0
+            x_m, y_m, _ = _project_image_uv_to_board_xyz_m(
+                m.center_uv[0],
+                m.center_uv[1],
+                h_image_to_board=h_i2b,
+                height_above_board_m=height_m,
+                camera_T_board=board_obs.camera_T_board,
+                intrinsics=self.intrinsics,
+            )
 
-            # Optional 3D height parallax correction when camera 6-DOF pose and piece tag_height_mm > 0 are known
-            if (
-                spec.tag_height_mm > 0.0
-                and board_obs.camera_T_board is not None
-                and self.intrinsics is not None
-            ):
-                # Ray-plane intersection at z_board = tag_height_m
-                z_h = spec.tag_height_mm / 1000.0
-                t_cb = np.asarray(board_obs.camera_T_board, dtype=float)
-                r_cb = t_cb[:3, :3]
-                p_cb = t_cb[:3, 3]
-                k_mat = np.asarray(self.intrinsics.camera_matrix_K, dtype=float)
-                ray_cam = np.linalg.inv(k_mat) @ np.array([m.center_uv[0], m.center_uv[1], 1.0], dtype=float)
-                ray_b = r_cb.T @ ray_cam
-                cam_orig_b = -r_cb.T @ p_cb
-                if abs(float(ray_b[2])) > 1e-6:
-                    lam = (z_h - float(cam_orig_b[2])) / float(ray_b[2])
-                    if lam > 0.0:
-                        hit_b = cam_orig_b + lam * ray_b
-                        x_m, y_m = float(hit_b[0]), float(hit_b[1])
+            # Evaluate piece quad geometry squareness in the piece plane to reject distorted/blurred tags
+            corner_xy_m = [
+                _project_image_uv_to_board_xyz_m(
+                    cu,
+                    cv_pt,
+                    h_image_to_board=h_i2b,
+                    height_above_board_m=height_m,
+                    camera_T_board=board_obs.camera_T_board,
+                    intrinsics=self.intrinsics,
+                )[:2]
+                for cu, cv_pt in m.corners_uv
+            ]
+            side_lengths_m = [
+                math.hypot(
+                    corner_xy_m[(i + 1) % 4][0] - corner_xy_m[i][0],
+                    corner_xy_m[(i + 1) % 4][1] - corner_xy_m[i][1],
+                )
+                for i in range(4)
+            ]
+            max_side_m = max(side_lengths_m) if side_lengths_m else 0.0
+            min_side_m = min(side_lengths_m) if side_lengths_m else 0.0
+            quad_squareness = (min_side_m / max_side_m) if max_side_m > 1e-9 else 0.0
 
             x_mm, y_mm = x_m * 1000.0, y_m * 1000.0
-            sq, dist_mm, is_ambig = self._map_board_xy_m_to_square(x_m, y_m)
+            sq, dist_mm, is_ambig, is_out = self._classify_board_xy_m(x_m, y_m)
             reproj_px = self._estimate_marker_reproj_error_px(m, h_b2i, h_i2b)
             conf = float(getattr(m, "confidence", 1.0))
-            if is_ambig or sq is None:
+
+            rejection_reason: str | None = None
+            if is_out:
+                rejection_reason = "out_of_board"
+            elif is_ambig or sq is None:
+                rejection_reason = "ambiguous_square_border"
+            elif not math.isfinite(reproj_px) or reproj_px > self.max_piece_reprojection_error_px:
+                rejection_reason = "unstable_high_reprojection_error"
+            elif not math.isfinite(conf) or conf < self.min_piece_confidence:
+                rejection_reason = "unstable_low_confidence"
+            elif quad_squareness < 0.45:
+                rejection_reason = "unstable_distorted_marker"
+
+            eff_ambig = bool(is_ambig or rejection_reason is not None)
+            eff_sq = None if eff_ambig else sq
+            if eff_ambig:
                 rejected_ambiguous.append(mid)
 
             p_obs = TrackedPieceObservation(
@@ -6386,15 +7903,18 @@ class AprilTagBoardAndPieceTracker:
                 piece_color=spec.color,
                 center_uv=(float(m.center_uv[0]), float(m.center_uv[1])),
                 board_xy_mm=(x_mm, y_mm),
-                square=sq,
+                square=eff_sq,
                 distance_to_square_center_mm=dist_mm,
                 confidence=conf,
                 reprojection_error_px=reproj_px,
                 orientation_deg=float(m.orientation_deg),
-                ambiguous_square=is_ambig,
+                ambiguous_square=eff_ambig,
+                out_of_board=is_out,
+                rejection_reason=rejection_reason,
             )
             piece_obs_list.append(p_obs)
             observed_piece_map[mid] = p_obs
+            self._observed_piece_tag_ids.add(mid)
 
         piece_obs_list.sort(key=lambda x: x.tag_id)
         transitions_this_frame: list[DetectedChessTransition] = []
@@ -6409,8 +7929,26 @@ class AprilTagBoardAndPieceTracker:
                 if prev is None:
                     # First time seeing this piece marker
                     cand_sq = obs.square
-                    consec = 1 if (cand_sq is not None and not obs.ambiguous_square) else 0
+                    can_advance = (
+                        cand_sq is not None
+                        and not obs.ambiguous_square
+                        and not using_cached_board
+                    )
+                    consec = 1 if can_advance else 0
+                    if consec == 1 and cand_sq is not None:
+                        self._candidate_xy_samples[tid] = [obs.board_xy_mm]
+                        self._candidate_uv_samples[tid] = [obs.center_uv]
+                    else:
+                        self._candidate_xy_samples[tid] = []
+                        self._candidate_uv_samples[tid] = []
                     is_stable = consec >= self.min_stable_frames
+                    if is_stable and cand_sq is not None:
+                        self._settled_xy_samples.setdefault((tid, cand_sq), []).append(
+                            obs.board_xy_mm
+                        )
+                        self._settled_uv_samples.setdefault((tid, cand_sq), []).append(
+                            obs.center_uv
+                        )
                     self._tracks[tid] = PieceTrackState(
                         tag_id=tid,
                         piece_symbol=obs.piece_symbol,
@@ -6433,7 +7971,8 @@ class AprilTagBoardAndPieceTracker:
                     )
                     vel_mm_s = disp_mm / dt if dt > 1e-4 else 0.0
                     is_step_stationary = (
-                        disp_mm <= self.movement_threshold_mm
+                        not using_cached_board
+                        and disp_mm <= self.movement_threshold_mm
                         and obs.square is not None
                         and not obs.ambiguous_square
                         and obs.square == prev.candidate_square
@@ -6441,22 +7980,84 @@ class AprilTagBoardAndPieceTracker:
                     if is_step_stationary:
                         consec = prev.consecutive_stable_frames + 1
                         cand_sq = obs.square
-                    elif obs.square is not None and not obs.ambiguous_square:
+                        self._candidate_xy_samples.setdefault(tid, []).append(obs.board_xy_mm)
+                        self._candidate_uv_samples.setdefault(tid, []).append(obs.center_uv)
+                    elif (
+                        not using_cached_board
+                        and obs.square is not None
+                        and not obs.ambiguous_square
+                    ):
                         consec = 1
                         cand_sq = obs.square
+                        self._candidate_xy_samples[tid] = [obs.board_xy_mm]
+                        self._candidate_uv_samples[tid] = [obs.center_uv]
                     else:
                         consec = 0
                         cand_sq = None
+                        self._candidate_xy_samples[tid] = []
+                        self._candidate_uv_samples[tid] = []
 
                     prev_stable_sq = prev.stable_square
                     if consec >= self.min_stable_frames and cand_sq is not None:
                         new_status = "STABLE"
                         new_stable_sq = cand_sq
+                        settled_list = self._settled_xy_samples.setdefault((tid, cand_sq), [])
+                        settled_uv_list = self._settled_uv_samples.setdefault((tid, cand_sq), [])
+                        if prev_stable_sq != new_stable_sq:
+                            settled_list.clear()
+                            settled_list.extend(self._candidate_xy_samples.get(tid, [obs.board_xy_mm]))
+                            settled_uv_list.clear()
+                            settled_uv_list.extend(self._candidate_uv_samples.get(tid, [obs.center_uv]))
+                        else:
+                            settled_list.append(obs.board_xy_mm)
+                            settled_uv_list.append(obs.center_uv)
+                            if len(settled_list) > 50:
+                                del settled_list[:-50]
+                            if len(settled_uv_list) > 50:
+                                del settled_uv_list[:-50]
+
                         if prev_stable_sq is not None and new_stable_sq != prev_stable_sq:
                             # Verified transition prev_stable_sq -> new_stable_sq!
                             bx0, by0, _ = square_position(prev_stable_sq, self.layout.board_geometry)
                             bx1, by1, _ = square_position(new_stable_sq, self.layout.board_geometry)
                             move_disp_mm = math.hypot(bx1 - bx0, by1 - by0) * 1000.0
+                            from_samples = self._settled_xy_samples.get((tid, prev_stable_sq))
+                            to_samples = settled_list
+                            if from_samples:
+                                fx = float(np.mean([p[0] for p in from_samples]))
+                                fy = float(np.mean([p[1] for p in from_samples]))
+                                from_xy = (fx, fy)
+                            else:
+                                from_xy = (float(bx0 * 1000.0), float(by0 * 1000.0))
+                            if to_samples:
+                                tx = float(np.mean([p[0] for p in to_samples]))
+                                ty = float(np.mean([p[1] for p in to_samples]))
+                                to_xy = (tx, ty)
+                            else:
+                                to_xy = obs.board_xy_mm
+                            measured_disp_mm = math.hypot(
+                                to_xy[0] - from_xy[0], to_xy[1] - from_xy[1]
+                            )
+                            from_uv_samples = self._settled_uv_samples.get((tid, prev_stable_sq))
+                            if from_uv_samples:
+                                from_uv = (
+                                    float(np.mean([p[0] for p in from_uv_samples])),
+                                    float(np.mean([p[1] for p in from_uv_samples])),
+                                )
+                            else:
+                                from_uv = board_obs.all_64_squares_uv.get(prev_stable_sq)
+                            if settled_uv_list:
+                                to_uv = (
+                                    float(np.mean([p[0] for p in settled_uv_list])),
+                                    float(np.mean([p[1] for p in settled_uv_list])),
+                                )
+                            else:
+                                to_uv = obs.center_uv
+                            pixel_disp_px = (
+                                math.hypot(to_uv[0] - from_uv[0], to_uv[1] - from_uv[1])
+                                if from_uv is not None and to_uv is not None
+                                else None
+                            )
 
                             # Check if an opponent piece previously occupied new_stable_sq (capture)
                             cap_tid: int | None = None
@@ -6500,6 +8101,12 @@ class AprilTagBoardAndPieceTracker:
                                 confidence=obs.confidence,
                                 captured_piece_tag_id=cap_tid,
                                 captured_piece_symbol=cap_sym,
+                                from_board_xy_mm=from_xy,
+                                to_board_xy_mm=to_xy,
+                                measured_displacement_mm=measured_disp_mm,
+                                from_center_uv=from_uv,
+                                to_center_uv=to_uv,
+                                pixel_displacement_px=pixel_disp_px,
                             )
                             transitions_this_frame.append(transition)
                             self._transition_history.append(transition)
@@ -6570,6 +8177,8 @@ class AprilTagBoardAndPieceTracker:
             detected_transitions=tuple(transitions_this_frame),
             rejected_ambiguous_tag_ids=tuple(sorted(set(rejected_ambiguous))),
             using_cached_board_reference=using_cached_board,
+            board_localization_source=board_localization_source,
+            external_anchor_observations=ext_anchor_obs,
         )
 
 
@@ -6577,49 +8186,1825 @@ def draw_apriltag_board_and_piece_tracking_overlay(
     image: np.ndarray,
     report: AprilTag32BoardAndPieceFrameReport,
 ) -> np.ndarray:
-    """Render an annotated camera preview showing board localization, piece tracks, and transitions."""
+    """Render an annotated camera preview showing board localization, external anchors, piece tracks, and transitions."""
     canvas = draw_apriltag_32_board_overlay(image, report.board_observation)
+    if report.external_anchor_observations:
+        canvas = draw_external_anchors_overlay(canvas, report.external_anchor_observations)
     if cv2 is None:
         return canvas
 
+    settled_xy_by_tid: dict[int, tuple[float, float]] = {}
     for p_obs in report.piece_observations:
         u, v = int(round(p_obs.center_uv[0])), int(round(p_obs.center_uv[1]))
         tr = report.piece_tracks.get(p_obs.tag_id)
         status = tr.status if tr is not None else "MOVING"
-        if p_obs.ambiguous_square:
+        if p_obs.rejection_reason is not None or p_obs.ambiguous_square:
             color = (0, 0, 255)
-        elif status == "STABLE":
-            color = (255, 180, 0)
+            sq_label = "OUT" if p_obs.out_of_board else "AMBIG"
+            rej_tag = f" REJ:{p_obs.rejection_reason}" if p_obs.rejection_reason else ""
+            label = (
+                f"P{p_obs.tag_id}({p_obs.piece_symbol}@{sq_label} "
+                f"{p_obs.board_xy_mm[0]:.1f},{p_obs.board_xy_mm[1]:.1f}mm{rej_tag})"
+            )
         else:
-            color = (0, 165, 255)
-        cv2.circle(canvas, (u, v), 10, color, 2)
-        sq_label = p_obs.square or "?"
-        label = f"P{p_obs.tag_id}({p_obs.piece_symbol}@{sq_label}:{status})"
+            color = (255, 180, 0) if status == "STABLE" else (0, 165, 255)
+            sq_label = p_obs.square or "?"
+            label = (
+                f"P{p_obs.tag_id}({p_obs.piece_symbol}@{sq_label} "
+                f"{p_obs.board_xy_mm[0]:.1f},{p_obs.board_xy_mm[1]:.1f}mm {status})"
+            )
+            if tr is not None and tr.stable_square is not None and tr.stable_square != p_obs.square:
+                settled_uv = report.board_observation.all_64_squares_uv.get(tr.stable_square)
+                if settled_uv is not None:
+                    p0 = (int(round(settled_uv[0])), int(round(settled_uv[1])))
+                    cv2.arrowedLine(canvas, p0, (u, v), (0, 220, 255), 2, tipLength=0.15)
+        cv2.circle(canvas, (u, v), 11, color, 2)
         cv2.putText(
             canvas,
             label,
-            (u - 28, v + 20),
+            (max(8, u - 40), max(22, v + 22)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.40,
+            0.44,
             color,
             1,
         )
+        settled_xy_by_tid[p_obs.tag_id] = p_obs.board_xy_mm
 
     if report.detected_transitions:
         last_tr = report.detected_transitions[-1]
+        if last_tr.from_center_uv is not None and last_tr.to_center_uv is not None:
+            p0 = (int(round(last_tr.from_center_uv[0])), int(round(last_tr.from_center_uv[1])))
+            p1 = (int(round(last_tr.to_center_uv[0])), int(round(last_tr.to_center_uv[1])))
+            cv2.arrowedLine(canvas, p0, p1, (0, 255, 255), 3, tipLength=0.18)
+        disp_val = (
+            last_tr.measured_displacement_mm
+            if last_tr.measured_displacement_mm is not None
+            else last_tr.board_displacement_mm
+        )
+        px_part = (
+            f" / {last_tr.pixel_displacement_px:.1f}px"
+            if last_tr.pixel_displacement_px is not None
+            else ""
+        )
         move_banner = (
-            f"Move: {last_tr.piece_symbol} {last_tr.from_square}->{last_tr.to_square} "
-            f"({last_tr.board_displacement_mm:.1f}mm)"
+            f"CONFIRMED MOVE P{last_tr.piece_tag_id}: {last_tr.from_square}->{last_tr.to_square} "
+            f"({disp_val:.2f}mm{px_part})"
         )
         cv2.putText(
             canvas,
             move_banner,
-            (12, 52),
+            (12, 54),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.58,
+            0.60,
             (0, 220, 255),
             2,
         )
+    elif report.rejected_ambiguous_tag_ids:
+        rej_banner = f"REJECTED TAG(S): {list(report.rejected_ambiguous_tag_ids)} (unstable/ambiguous/out-of-board)"
+        cv2.putText(
+            canvas,
+            rej_banner,
+            (12, 54),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 0, 255),
+            2,
+        )
+    elif report.using_cached_board_reference:
+        cv2.putText(
+            canvas,
+            "ANCHORS OCCLUDED: USING CACHED BOARD REF (HOLDING STABILITY)",
+            (12, 54),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 140, 255),
+            2,
+        )
     return canvas
+
+
+def compute_guided_move_distance_report(
+    *,
+    start_observation: TrackedPieceObservation,
+    end_observation: TrackedPieceObservation,
+    transition: DetectedChessTransition | None,
+    board_width_mm: float,
+    square_size_mm: float,
+    piece_height_mm: float = 0.0,
+    expected_from_square: str = "e2",
+    expected_to_square: str = "e4",
+    board_reprojection_rmse_start_px: float | None = None,
+    board_reprojection_rmse_end_px: float | None = None,
+    registration_anchor_rmse_mm: float | None = None,
+    camera_T_board: tuple[tuple[float, ...], ...] | None = None,
+    board_width_physically_verified: bool = False,
+    piece_height_physically_verified: bool = False,
+) -> dict:
+    """Compute Phase 4 planar displacement, error metrics, and parallax caveats for a guided move."""
+    geom = BoardGeometry(float(square_size_mm) / 1000.0, 0.01)
+    src_cx_m, src_cy_m, _ = square_position(expected_from_square, geom)
+    dst_cx_m, dst_cy_m, _ = square_position(expected_to_square, geom)
+    src_cx_mm = float(src_cx_m) * 1000.0
+    src_cy_mm = float(src_cy_m) * 1000.0
+    dst_cx_mm = float(dst_cx_m) * 1000.0
+    dst_cy_mm = float(dst_cy_m) * 1000.0
+
+    sx_mm = float(start_observation.board_xy_mm[0])
+    sy_mm = float(start_observation.board_xy_mm[1])
+    ex_mm = float(end_observation.board_xy_mm[0])
+    ey_mm = float(end_observation.board_xy_mm[1])
+
+    actual_disp_mm = math.hypot(ex_mm - sx_mm, ey_mm - sy_mm)
+    expected_disp_mm = math.hypot(dst_cx_mm - src_cx_mm, dst_cy_mm - src_cy_mm)
+    signed_err_mm = actual_disp_mm - expected_disp_mm
+    abs_err_mm = abs(signed_err_mm)
+    rel_err_pct = (abs_err_mm / expected_disp_mm * 100.0) if expected_disp_mm > 1e-9 else 0.0
+
+    tilt_deg: float | None = None
+    parallax_mm_per_mm_h: float | None = None
+    cam_dist_mm: float | None = None
+    if camera_T_board is not None and len(camera_T_board) >= 3:
+        r02 = float(camera_T_board[0][2])
+        r12 = float(camera_T_board[1][2])
+        r22 = float(camera_T_board[2][2])
+        tz = float(camera_T_board[2][3])
+        tilt_rad = math.atan2(math.hypot(r02, r12), max(abs(r22), 1e-9))
+        tilt_deg = math.degrees(tilt_rad)
+        parallax_mm_per_mm_h = math.tan(tilt_rad)
+        cam_dist_mm = abs(tz) * 1000.0
+
+    return {
+        "recorded_dimensions": {
+            "board_width_mm": round(float(board_width_mm), 4),
+            "square_size_mm": round(float(square_size_mm), 4),
+            "expected_move_uci": f"{expected_from_square}{expected_to_square}",
+            "expected_displacement_mm": round(expected_disp_mm, 4),
+            "expected_start_square_center_mm": [round(src_cx_mm, 3), round(src_cy_mm, 3)],
+            "expected_end_square_center_mm": [round(dst_cx_mm, 3), round(dst_cy_mm, 3)],
+            "ruler_verified": bool(board_width_physically_verified),
+            "provenance_note": (
+                "Board width and nominal square spacing come from previously recorded measurements; "
+                "physical millimeter-level accuracy claims require fresh ruler verification of the current printout."
+            ),
+        },
+        "assumptions": {
+            "piece_marker_height_mm": round(float(piece_height_mm), 3),
+            "piece_marker_height_ruler_verified": bool(piece_height_physically_verified),
+            "plane_projection_note": (
+                "Marker center is intersected with z = piece_marker_height_mm in board coordinates; "
+                "when height=0.0 is assumed without caliper measurement, any elevated tag thickness introduces lateral parallax."
+            ),
+        },
+        "parallax_analysis": {
+            "camera_tilt_deg": round(tilt_deg, 2) if tilt_deg is not None else None,
+            "camera_distance_mm": round(cam_dist_mm, 2) if cam_dist_mm is not None else None,
+            "lateral_parallax_mm_per_mm_height": (
+                round(parallax_mm_per_mm_h, 4) if parallax_mm_per_mm_h is not None else None
+            ),
+            "note": (
+                "Because the camera views obliquely, unmodeled tag elevation dz shifts board-plane coordinates by ~dz * tan(tilt); "
+                "coplanar start/end translations cancel most constant offset, leaving small perspective scale effects (~dz / Z)."
+            ),
+        },
+        "camera_derived_estimates": {
+            "detected_start_board_xy_mm": [round(sx_mm, 3), round(sy_mm, 3)],
+            "detected_end_board_xy_mm": [round(ex_mm, 3), round(ey_mm, 3)],
+            "actual_planar_displacement_mm": round(actual_disp_mm, 3),
+            "signed_distance_error_mm": round(signed_err_mm, 3),
+            "absolute_distance_error_mm": round(abs_err_mm, 3),
+            "relative_error_pct": round(rel_err_pct, 3),
+            "transition_measured_displacement_mm": (
+                round(float(transition.measured_displacement_mm), 3)
+                if transition is not None and transition.measured_displacement_mm is not None
+                else None
+            ),
+            "transition_pixel_displacement_px": (
+                round(float(transition.pixel_displacement_px), 2)
+                if transition is not None and transition.pixel_displacement_px is not None
+                else None
+            ),
+            "start_square_center_residual_mm": round(
+                float(start_observation.distance_to_square_center_mm), 3
+            ),
+            "start_square_center_dx_dy_mm": [
+                round(sx_mm - src_cx_mm, 3),
+                round(sy_mm - src_cy_mm, 3),
+            ],
+            "end_square_center_residual_mm": round(
+                float(end_observation.distance_to_square_center_mm), 3
+            ),
+            "end_square_center_dx_dy_mm": [
+                round(ex_mm - dst_cx_mm, 3),
+                round(ey_mm - dst_cy_mm, 3),
+            ],
+            "start_confidence": round(float(start_observation.confidence), 4),
+            "end_confidence": round(float(end_observation.confidence), 4),
+            "transition_confidence": (
+                round(float(transition.confidence), 4) if transition is not None else None
+            ),
+            "start_piece_reprojection_error_px": round(
+                float(start_observation.reprojection_error_px), 3
+            ),
+            "end_piece_reprojection_error_px": round(
+                float(end_observation.reprojection_error_px), 3
+            ),
+            "board_pose_reprojection_rmse_start_px": (
+                round(float(board_reprojection_rmse_start_px), 4)
+                if board_reprojection_rmse_start_px is not None
+                else None
+            ),
+            "board_pose_reprojection_rmse_end_px": (
+                round(float(board_reprojection_rmse_end_px), 4)
+                if board_reprojection_rmse_end_px is not None
+                else None
+            ),
+            "registration_anchor_rmse_mm": (
+                round(float(registration_anchor_rmse_mm), 4)
+                if registration_anchor_rmse_mm is not None
+                else None
+            ),
+        },
+    }
+
+
+def draw_guided_e2_e4_demo_overlay(
+    image: np.ndarray,
+    report: AprilTag32BoardAndPieceFrameReport | None,
+    *,
+    stage_label: str,
+    instruction_text: str,
+    substatus_text: str = "",
+    detected_fixed_ids: tuple[int, ...] | list[int] = (),
+    detected_piece_id: int | None = None,
+    source_square: str = "e2",
+    dest_square: str = "e4",
+    square_size_mm: float = 34.875,
+    countdown_remaining_s: float | None = None,
+    verified: bool | None = None,
+    measured_displacement_mm: float | None = None,
+    expected_displacement_mm: float | None = None,
+    live_displacement_mm: float | None = None,
+    error_mm: float | None = None,
+    recording_active: bool = True,
+    recorded_frame_count: int | None = None,
+    cached_board_obs: AprilTag32BoardObservation | None = None,
+    cached_anchors: tuple[ExternalAnchorMeasurement, ...] = (),
+) -> np.ndarray:
+    """Render guided live E2->E4 demonstration overlay with square highlights, HUD, recording status, and countdown."""
+    if report is not None:
+        canvas = draw_apriltag_board_and_piece_tracking_overlay(image, report)
+        eff_board = report.board_observation
+        piece_obs = report.piece_observations[0] if len(report.piece_observations) == 1 else None
+    else:
+        raw_arr = np.asarray(image)
+        if raw_arr.ndim == 2:
+            canvas = np.stack([raw_arr, raw_arr, raw_arr], axis=2).copy()
+        else:
+            canvas = raw_arr.copy()
+        if cached_board_obs is not None:
+            canvas = draw_apriltag_32_board_overlay(canvas, cached_board_obs)
+        if cached_anchors:
+            canvas = draw_external_anchors_overlay(canvas, cached_anchors)
+        eff_board = cached_board_obs
+        piece_obs = None
+
+    if cv2 is None:
+        return canvas
+
+    h_img, w_img = canvas.shape[:2]
+    scale = max(0.55, w_img / 1600.0)
+    thick = max(1, int(round(scale * 2.0)))
+
+    # Highlight source (E2) and destination (E4) square boundaries on board plane
+    if eff_board is not None and hasattr(eff_board, "localization"):
+        geom = BoardGeometry(float(square_size_mm) / 1000.0, 0.01)
+        half_m = (float(square_size_mm) / 1000.0) * 0.5
+        h_b2i = eff_board.localization.h_board_to_image
+        overlay_tint = canvas.copy()
+        for sq_name, bgr, tag_txt in (
+            (source_square, (60, 230, 80), f"{source_square.upper()} [SRC]"),
+            (dest_square, (0, 215, 255), f"{dest_square.upper()} [DST]"),
+        ):
+            try:
+                cx_m, cy_m, _ = square_position(sq_name, geom)
+                sq_corners_m = np.array(
+                    [
+                        [cx_m - half_m, cy_m - half_m],
+                        [cx_m + half_m, cy_m - half_m],
+                        [cx_m + half_m, cy_m + half_m],
+                        [cx_m - half_m, cy_m + half_m],
+                    ],
+                    dtype=float,
+                )
+                sq_uv = project_points_2d(h_b2i, sq_corners_m)
+                poly = np.round(sq_uv).astype(np.int32).reshape(-1, 1, 2)
+                cv2.fillPoly(overlay_tint, [poly], bgr)
+                cv2.polylines(canvas, [poly], True, bgr, max(2, thick + 1))
+                tx = int(round(float(np.min(sq_uv[:, 0]))))
+                ty = max(int(round(36 * scale)), int(round(float(np.min(sq_uv[:, 1])) - 8 * scale)))
+                cv2.putText(
+                    canvas,
+                    tag_txt,
+                    (tx, ty),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55 * scale,
+                    bgr,
+                    max(2, thick),
+                )
+            except Exception:
+                pass
+        cv2.addWeighted(overlay_tint, 0.16, canvas, 0.84, 0.0, canvas)
+
+    # Top semi-transparent HUD banner so instructions & telemetry remain legible (ROI-only copy avoids full-frame copy lag)
+    hud_h = min(h_img // 3, int(round(170 * scale)))
+    hud_roi = canvas[:hud_h, :]
+    hud_bg = hud_roi.copy()
+    cv2.rectangle(hud_bg, (0, 0), (w_img, hud_h), (18, 22, 28), -1)
+    cv2.addWeighted(hud_bg, 0.84, hud_roi, 0.16, 0.0, hud_roi)
+
+    if verified is True:
+        headline_color = (80, 255, 110)
+    elif verified is False:
+        headline_color = (70, 70, 255)
+    elif countdown_remaining_s is not None and countdown_remaining_s > 0.0:
+        headline_color = (0, 220, 255)
+    elif "READY" in instruction_text or "MOVE NOW" in instruction_text:
+        headline_color = (80, 245, 170)
+    else:
+        headline_color = (255, 225, 120)
+
+    cv2.putText(
+        canvas,
+        instruction_text,
+        (int(round(20 * scale)), int(round(48 * scale))),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.90 * scale,
+        headline_color,
+        max(2, thick + 1),
+    )
+
+    fixed_txt = list(detected_fixed_ids)
+    pid_txt = f"ID {detected_piece_id}" if detected_piece_id is not None else "Searching..."
+    if piece_obs is not None:
+        sq_txt = piece_obs.square or ("OUT" if piece_obs.out_of_board else "AMBIG")
+        pos_txt = (
+            f"@{sq_txt} ({piece_obs.board_xy_mm[0]:.1f}, {piece_obs.board_xy_mm[1]:.1f} mm, "
+            f"conf={piece_obs.confidence:.3f})"
+        )
+    else:
+        pos_txt = substatus_text or "monitoring"
+    reproj_txt = (
+        f"RMSE={eff_board.reprojection_rmse_px:.2f}px"
+        if eff_board is not None
+        else "board=cached"
+    )
+    line2 = f"Stage: {stage_label} | Fixed Markers: {fixed_txt} | Piece: {pid_txt} {pos_txt} | {reproj_txt}"
+    cv2.putText(
+        canvas,
+        line2,
+        (int(round(20 * scale)), int(round(92 * scale))),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.56 * scale,
+        (240, 240, 240),
+        max(1, thick),
+    )
+
+    if measured_displacement_mm is not None and expected_displacement_mm is not None:
+        err_part = f" | Abs Error: {error_mm:.2f} mm" if error_mm is not None else ""
+        line3 = (
+            f"Displacement: {measured_displacement_mm:.2f} mm "
+            f"(Expected {expected_displacement_mm:.2f} mm{err_part})"
+        )
+    elif expected_displacement_mm is not None:
+        live_part = f"{live_displacement_mm:.1f} mm" if live_displacement_mm is not None else "-- mm"
+        sub_part = f" | {substatus_text}" if substatus_text else ""
+        line3 = (
+            f"Displacement: {live_part} (Nominal {source_square.upper()}->{dest_square.upper()}: "
+            f"{expected_displacement_mm:.2f} mm){sub_part}"
+        )
+    else:
+        line3 = substatus_text or (
+            f"Target move: {source_square.upper()} -> {dest_square.upper()} | Press Q/Esc to abort"
+        )
+    cv2.putText(
+        canvas,
+        line3,
+        (int(round(20 * scale)), int(round(136 * scale))),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55 * scale,
+        (190, 235, 255),
+        max(1, thick),
+    )
+
+    # Top-right recording status badge (always visible during guided demo)
+    rec_margin = int(round(20 * scale))
+    rec_w = int(round(225 * scale))
+    rec_h = int(round(48 * scale))
+    rec_x1 = max(20, w_img - rec_w - rec_margin)
+    rec_y1 = int(round(14 * scale))
+    rec_bg = (30, 30, 140) if recording_active else (55, 55, 55)
+    rec_border = (80, 90, 255) if recording_active else (160, 160, 160)
+    cv2.rectangle(canvas, (rec_x1, rec_y1), (rec_x1 + rec_w, rec_y1 + rec_h), rec_bg, -1)
+    cv2.rectangle(canvas, (rec_x1, rec_y1), (rec_x1 + rec_w, rec_y1 + rec_h), rec_border, max(1, thick))
+    dot_r = max(4, int(round(8 * scale)))
+    dot_cx = rec_x1 + int(round(20 * scale))
+    dot_cy = rec_y1 + rec_h // 2
+    cv2.circle(
+        canvas,
+        (dot_cx, dot_cy),
+        dot_r,
+        (60, 60, 255) if recording_active else (180, 180, 180),
+        -1,
+    )
+    frame_suffix = f" ({recorded_frame_count}f)" if recorded_frame_count is not None else ""
+    rec_txt = f"{'REC MP4' if recording_active else 'REC OFF'}{frame_suffix}"
+    cv2.putText(
+        canvas,
+        rec_txt,
+        (dot_cx + int(round(16 * scale)), rec_y1 + int(round(32 * scale))),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.56 * scale,
+        (255, 255, 255),
+        max(1, thick),
+    )
+
+    # Prominent countdown pill in top-right HUD + centered countdown banner directly below HUD
+    if countdown_remaining_s is not None and countdown_remaining_s > 0.0:
+        cd_num = max(1, int(math.ceil(float(countdown_remaining_s))))
+        cd_txt = f"MOVE IN {cd_num}s"
+        box_w = int(round(255 * scale))
+        box_h = int(round(62 * scale))
+        x1 = max(20, rec_x1 - box_w - int(round(16 * scale)))
+        y1 = int(round(12 * scale))
+        cv2.rectangle(canvas, (x1, y1), (x1 + box_w, y1 + box_h), (0, 140, 255), -1)
+        cv2.rectangle(canvas, (x1, y1), (x1 + box_w, y1 + box_h), (255, 255, 255), max(2, thick))
+        cv2.putText(
+            canvas,
+            cd_txt,
+            (x1 + int(round(20 * scale)), y1 + int(round(43 * scale))),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.95 * scale,
+            (255, 255, 255),
+            max(2, thick + 1),
+        )
+        banner_txt = f"COUNTDOWN: {cd_num}"
+        banner_font_scale = 1.6 * scale
+        banner_thick = max(3, thick + 2)
+        (tw, th), baseline = cv2.getTextSize(
+            banner_txt, cv2.FONT_HERSHEY_SIMPLEX, banner_font_scale, banner_thick
+        )
+        pad_x = int(round(36 * scale))
+        pad_y = int(round(18 * scale))
+        bw = min(w_img - 20, tw + 2 * pad_x)
+        bh = th + baseline + 2 * pad_y
+        bx1 = max(10, (w_img - bw) // 2)
+        by1 = min(max(hud_h + int(round(14 * scale)), int(round(18 * scale))), max(10, h_img - bh - 10))
+        banner_roi = canvas[by1 : by1 + bh, bx1 : bx1 + bw]
+        if banner_roi.size > 0:
+            banner_bg = banner_roi.copy()
+            cv2.rectangle(banner_bg, (0, 0), (bw, bh), (0, 95, 215), -1)
+            cv2.addWeighted(banner_bg, 0.86, banner_roi, 0.14, 0.0, banner_roi)
+        cv2.rectangle(canvas, (bx1, by1), (bx1 + bw, by1 + bh), (255, 255, 255), max(2, thick))
+        text_x = bx1 + max(8, (bw - tw) // 2)
+        text_y = by1 + pad_y + th
+        cv2.putText(
+            canvas,
+            banner_txt,
+            (text_x, text_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            banner_font_scale,
+            (255, 255, 255),
+            banner_thick,
+        )
+    return canvas
+
+
+def summarize_stationary_board_pose_stability(records: list[dict]) -> dict:
+    """Compute stationary multi-frame board detection & 6-DOF pose stability metrics.
+
+    Explicitly marks `used_for_intrinsics_calibration=False` so identical stationary frames
+    are never confused with multi-view intrinsic calibration samples.
+    """
+    if not records:
+        return {
+            "frames_analyzed": 0,
+            "used_for_intrinsics_calibration": False,
+            "validation_note": (
+                "Stationary board-pose stability validation only; "
+                "identical frames must not be used for intrinsic calibration."
+            ),
+        }
+
+    timestamps = [float(r["timestamp_s"]) for r in records if r.get("timestamp_s") is not None]
+    distinct_ts = len({round(t, 6) for t in timestamps})
+    strictly_inc = all(
+        timestamps[i + 1] > timestamps[i] for i in range(len(timestamps) - 1)
+    ) if len(timestamps) > 1 else True
+    duration_s = (timestamps[-1] - timestamps[0]) if len(timestamps) > 1 else 0.0
+    mean_fps = ((len(timestamps) - 1) / duration_s) if duration_s > 1e-6 else 0.0
+
+    tag_counts = [int(r.get("detected_board_tag_count", 0)) for r in records]
+    reproj_rmses = [
+        float(r["reprojection_rmse_px"])
+        for r in records
+        if r.get("reprojection_rmse_px") is not None
+    ]
+    max_err_pxs = [
+        float(r["max_reprojection_error_px"])
+        for r in records
+        if r.get("max_reprojection_error_px") is not None
+    ]
+    max_err_mms = [
+        float(r["max_reprojection_error_mm"])
+        for r in records
+        if r.get("max_reprojection_error_mm") is not None
+    ]
+    pose_rmses = [
+        float(r["pose_reprojection_rmse_px"])
+        for r in records
+        if r.get("pose_reprojection_rmse_px") is not None
+    ]
+    tvecs_mm = [
+        [float(v) * 1000.0 for v in r["pose_tvec_m"]]
+        for r in records
+        if r.get("pose_tvec_m") is not None
+    ]
+    rvecs_rad = [
+        [float(v) for v in r["pose_rvec_rad"]]
+        for r in records
+        if r.get("pose_rvec_rad") is not None
+    ]
+
+    # Check pixel jitter per tag center across stationary frames
+    centers_by_tid: dict[str, list[tuple[float, float]]] = {}
+    identical_center_pairs = 0
+    prev_centers = None
+    for r in records:
+        tc = r.get("tag_centers_uv") or {}
+        if prev_centers is not None and tc == prev_centers:
+            identical_center_pairs += 1
+        prev_centers = tc
+        for tid_k, uv in tc.items():
+            centers_by_tid.setdefault(str(tid_k), []).append((float(uv[0]), float(uv[1])))
+
+    tag_center_stds_px: list[float] = []
+    for pts in centers_by_tid.values():
+        if len(pts) >= 2:
+            arr_uv = np.asarray(pts, dtype=float)
+            std_uv = np.std(arr_uv, axis=0)
+            tag_center_stds_px.append(float(math.hypot(float(std_uv[0]), float(std_uv[1]))))
+
+    def _stats_1d(vals: list[float]) -> dict | None:
+        if not vals:
+            return None
+        a = np.asarray(vals, dtype=float)
+        return {
+            "mean": round(float(a.mean()), 4),
+            "std": round(float(a.std()), 4),
+            "min": round(float(a.min()), 4),
+            "max": round(float(a.max()), 4),
+        }
+
+    tvec_arr = np.asarray(tvecs_mm, dtype=float) if tvecs_mm else None
+    rvec_arr = np.asarray(rvecs_rad, dtype=float) if rvecs_rad else None
+
+    return {
+        "frames_analyzed": len(records),
+        "distinct_timestamps_count": distinct_ts,
+        "strictly_increasing_timestamps": strictly_inc,
+        "identical_consecutive_tag_center_frames": identical_center_pairs,
+        "capture_duration_s": round(duration_s, 4),
+        "mean_frame_rate_fps": round(mean_fps, 3),
+        "detected_board_tag_count_min": min(tag_counts) if tag_counts else 0,
+        "detected_board_tag_count_max": max(tag_counts) if tag_counts else 0,
+        "detected_board_tag_count_mean": round(float(np.mean(tag_counts)), 3) if tag_counts else 0.0,
+        "all_32_detected_frames": sum(1 for c in tag_counts if c == 32),
+        "reprojection_rmse_px": _stats_1d(reproj_rmses),
+        "max_reprojection_error_px_max": round(max(max_err_pxs), 4) if max_err_pxs else None,
+        "max_reprojection_error_mm_max": round(max(max_err_mms), 4) if max_err_mms else None,
+        "pose_reprojection_rmse_px": _stats_1d(pose_rmses),
+        "pose_tvec_mm_mean": (
+            [round(float(x), 4) for x in tvec_arr.mean(axis=0)]
+            if tvec_arr is not None
+            else None
+        ),
+        "pose_tvec_mm_std": (
+            [round(float(x), 4) for x in tvec_arr.std(axis=0)]
+            if tvec_arr is not None
+            else None
+        ),
+        "pose_translation_jitter_norm_std_mm": (
+            round(float(np.linalg.norm(tvec_arr.std(axis=0))), 4)
+            if tvec_arr is not None
+            else None
+        ),
+        "pose_rvec_rad_mean": (
+            [round(float(x), 6) for x in rvec_arr.mean(axis=0)]
+            if rvec_arr is not None
+            else None
+        ),
+        "pose_rvec_mrad_std": (
+            [round(float(x * 1000.0), 4) for x in rvec_arr.std(axis=0)]
+            if rvec_arr is not None
+            else None
+        ),
+        "mean_tag_center_jitter_px": (
+            round(float(np.mean(tag_center_stds_px)), 4)
+            if tag_center_stds_px
+            else 0.0
+        ),
+        "max_tag_center_jitter_px": (
+            round(float(np.max(tag_center_stds_px)), 4)
+            if tag_center_stds_px
+            else 0.0
+        ),
+        "used_for_intrinsics_calibration": False,
+        "validation_note": (
+            "Stationary board-pose stability validation only; "
+            "stationary frames are NOT diverse intrinsic calibration views."
+        ),
+    }
+
+
+DEFAULT_EXTERNAL_ANCHOR_TAG_IDS: tuple[int, ...] = (40, 41, 42, 43)
+
+
+@dataclass(frozen=True)
+class ExternalAnchorLayout:
+    """Physical specification for external AprilTag36h11 corner anchors (e.g., IDs 40..43, 24 mm)."""
+
+    anchor_tag_ids: tuple[int, ...] = DEFAULT_EXTERNAL_ANCHOR_TAG_IDS
+    tag_size_mm: float = 24.0
+    marker_family: str = "tag36h11"
+    anchor_height_mm: float = 0.0
+
+    def __post_init__(self):
+        if self.marker_family != "tag36h11":
+            raise SafetyFault(
+                f"Unsupported external anchor marker_family {self.marker_family!r}: expected 'tag36h11'"
+            )
+        if (
+            self.tag_size_mm is None
+            or isinstance(self.tag_size_mm, bool)
+            or not isinstance(self.tag_size_mm, (int, float))
+            or not math.isfinite(float(self.tag_size_mm))
+            or float(self.tag_size_mm) <= 0.0
+        ):
+            raise SafetyFault(
+                f"External anchor tag_size_mm must be positive and finite, got {self.tag_size_mm!r}"
+            )
+        if (
+            isinstance(self.anchor_height_mm, bool)
+            or not isinstance(self.anchor_height_mm, (int, float))
+            or not math.isfinite(float(self.anchor_height_mm))
+            or float(self.anchor_height_mm) < 0.0
+        ):
+            raise SafetyFault(
+                f"External anchor anchor_height_mm must be finite and >= 0, got {self.anchor_height_mm!r}"
+            )
+        ids = tuple(sorted({int(x) for x in self.anchor_tag_ids}))
+        if len(ids) != len(self.anchor_tag_ids) or len(ids) < 4:
+            raise SafetyFault(
+                f"ExternalAnchorLayout requires at least 4 distinct tag IDs, got {self.anchor_tag_ids!r}"
+            )
+        for tid in ids:
+            if tid in APRILTAG_32_BOARD_TAG_IDS:
+                raise SafetyFault(
+                    f"External anchor tag ID {tid} conflicts with printed board square tags 0..31"
+                )
+            if tid not in APRILTAG_36H11_PATTERNS:
+                raise SafetyFault(
+                    f"External anchor tag ID {tid} is not a valid AprilTag tag36h11 code"
+                )
+        object.__setattr__(self, "anchor_tag_ids", ids)
+        object.__setattr__(self, "tag_size_mm", float(self.tag_size_mm))
+        object.__setattr__(self, "anchor_height_mm", float(self.anchor_height_mm))
+
+    @property
+    def tag_size_m(self) -> float:
+        return self.tag_size_mm / 1000.0
+
+    @property
+    def anchor_height_m(self) -> float:
+        return self.anchor_height_mm / 1000.0
+
+    def to_dict(self) -> dict:
+        return {
+            "marker_role": "external_board_corner_anchor",
+            "marker_family": self.marker_family,
+            "anchor_tag_ids": list(self.anchor_tag_ids),
+            "tag_size_mm": round(self.tag_size_mm, 4),
+            "anchor_height_mm": round(self.anchor_height_mm, 4),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ExternalAnchorLayout":
+        return cls(
+            anchor_tag_ids=tuple(int(x) for x in (data.get("anchor_tag_ids") or DEFAULT_EXTERNAL_ANCHOR_TAG_IDS)),
+            tag_size_mm=float(data.get("tag_size_mm", 24.0)),
+            marker_family=str(data.get("marker_family", "tag36h11")),
+            anchor_height_mm=float(data.get("anchor_height_mm", 0.0)),
+        )
+
+
+@dataclass(frozen=True)
+class ExternalAnchorMeasurement:
+    """Measured board-relative geometry of one external AprilTag36h11 corner anchor."""
+
+    tag_id: int
+    center_uv: tuple[float, float]
+    corners_uv: tuple[tuple[float, float], ...]
+    board_center_xyz_m: tuple[float, float, float]
+    board_corners_xyz_m: tuple[tuple[float, float, float], ...]
+    board_xy_mm: tuple[float, float]
+    measured_side_lengths_mm: tuple[float, float, float, float]
+    mean_measured_tag_size_mm: float
+    tag_size_error_mm: float
+    board_yaw_deg: float
+    nearest_board_corner: str
+    confidence: float
+    sample_count: int = 1
+    center_std_mm: tuple[float, float] = (0.0, 0.0)
+    center_std_px: tuple[float, float] = (0.0, 0.0)
+
+    def to_dict(self) -> dict:
+        return {
+            "tag_id": int(self.tag_id),
+            "center_uv": [round(self.center_uv[0], 3), round(self.center_uv[1], 3)],
+            "corners_uv": [
+                [round(float(c[0]), 3), round(float(c[1]), 3)] for c in self.corners_uv
+            ],
+            "board_center_xyz_m": [round(float(v), 6) for v in self.board_center_xyz_m],
+            "board_corners_xyz_m": [
+                [round(float(v), 6) for v in pt] for pt in self.board_corners_xyz_m
+            ],
+            "board_xy_mm": [
+                round(float(self.board_xy_mm[0]), 3),
+                round(float(self.board_xy_mm[1]), 3),
+            ],
+            "measured_side_lengths_mm": [
+                round(float(s), 3) for s in self.measured_side_lengths_mm
+            ],
+            "mean_measured_tag_size_mm": round(float(self.mean_measured_tag_size_mm), 3),
+            "tag_size_error_mm": round(float(self.tag_size_error_mm), 3),
+            "board_yaw_deg": round(float(self.board_yaw_deg), 2),
+            "nearest_board_corner": self.nearest_board_corner,
+            "confidence": round(float(self.confidence), 4),
+            "sample_count": int(self.sample_count),
+            "center_std_mm": [
+                round(float(self.center_std_mm[0]), 4),
+                round(float(self.center_std_mm[1]), 4),
+            ],
+            "center_std_px": [
+                round(float(self.center_std_px[0]), 4),
+                round(float(self.center_std_px[1]), 4),
+            ],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ExternalAnchorMeasurement":
+        return cls(
+            tag_id=int(data["tag_id"]),
+            center_uv=(float(data["center_uv"][0]), float(data["center_uv"][1])),
+            corners_uv=tuple((float(c[0]), float(c[1])) for c in data["corners_uv"]),
+            board_center_xyz_m=tuple(float(v) for v in data["board_center_xyz_m"]),  # type: ignore[arg-type]
+            board_corners_xyz_m=tuple(
+                tuple(float(v) for v in pt) for pt in data["board_corners_xyz_m"]  # type: ignore[misc]
+            ),
+            board_xy_mm=(float(data["board_xy_mm"][0]), float(data["board_xy_mm"][1])),
+            measured_side_lengths_mm=tuple(float(v) for v in data["measured_side_lengths_mm"]),  # type: ignore[arg-type]
+            mean_measured_tag_size_mm=float(data["mean_measured_tag_size_mm"]),
+            tag_size_error_mm=float(data["tag_size_error_mm"]),
+            board_yaw_deg=float(data["board_yaw_deg"]),
+            nearest_board_corner=str(data["nearest_board_corner"]),
+            confidence=float(data.get("confidence", 1.0)),
+            sample_count=int(data.get("sample_count", 1)),
+            center_std_mm=tuple(float(v) for v in data.get("center_std_mm", (0.0, 0.0))),  # type: ignore[arg-type]
+            center_std_px=tuple(float(v) for v in data.get("center_std_px", (0.0, 0.0))),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True)
+class ExternalAnchorRegistration:
+    """Registered board-relative 3D/2D geometry for external corner anchors."""
+
+    layout: ExternalAnchorLayout
+    board_layout: AprilTag32ChessboardLayout
+    anchors_by_id: dict[int, ExternalAnchorMeasurement]
+    provenance: str = "measured_board_relative_calibrated"
+    frame_count: int = 1
+    camera_id: str | None = None
+    board_pose_reprojection_rmse_px: float | None = None
+    anchor_only_board_reproj_rmse_px: float | None = None
+    anchor_only_board_rmse_mm: float | None = None
+    leave_one_anchor_out_rmse_mm: float | None = None
+    leave_one_anchor_out_max_error_mm: float | None = None
+    anchors_enclosed_area_mm2: float = 0.0
+    camera_T_board: tuple[tuple[float, ...], ...] | None = None
+
+    def __post_init__(self):
+        if set(self.anchors_by_id.keys()) != set(self.layout.anchor_tag_ids):
+            raise SafetyFault(
+                f"ExternalAnchorRegistration mismatch: expected anchors {list(self.layout.anchor_tag_ids)}, "
+                f"got {sorted(self.anchors_by_id.keys())}"
+            )
+        if not math.isfinite(float(self.anchors_enclosed_area_mm2)) or self.anchors_enclosed_area_mm2 <= 0.0:
+            raise SafetyFault(
+                f"Degenerate external anchor polygon area: {self.anchors_enclosed_area_mm2}"
+            )
+
+    def to_dict(self) -> dict:
+        return {
+            "schema_version": 1,
+            "status": "EXTERNAL_ANCHORS_BOARD_RELATIVE_REGISTERED",
+            "provenance": self.provenance,
+            "frame_count": int(self.frame_count),
+            "camera_id": self.camera_id,
+            "anchor_layout": self.layout.to_dict(),
+            "board_layout": self.board_layout.to_dict(),
+            "board_pose_reprojection_rmse_px": (
+                round(float(self.board_pose_reprojection_rmse_px), 4)
+                if self.board_pose_reprojection_rmse_px is not None
+                else None
+            ),
+            "anchor_only_board_reproj_rmse_px": (
+                round(float(self.anchor_only_board_reproj_rmse_px), 4)
+                if self.anchor_only_board_reproj_rmse_px is not None
+                else None
+            ),
+            "anchor_only_board_rmse_mm": (
+                round(float(self.anchor_only_board_rmse_mm), 4)
+                if self.anchor_only_board_rmse_mm is not None
+                else None
+            ),
+            "leave_one_anchor_out_rmse_mm": (
+                round(float(self.leave_one_anchor_out_rmse_mm), 4)
+                if self.leave_one_anchor_out_rmse_mm is not None
+                else None
+            ),
+            "leave_one_anchor_out_max_error_mm": (
+                round(float(self.leave_one_anchor_out_max_error_mm), 4)
+                if self.leave_one_anchor_out_max_error_mm is not None
+                else None
+            ),
+            "anchors_enclosed_area_mm2": round(float(self.anchors_enclosed_area_mm2), 2),
+            "camera_T_board": (
+                [list(r) for r in self.camera_T_board]
+                if self.camera_T_board is not None
+                else None
+            ),
+            "anchors": {
+                str(tid): m.to_dict() for tid, m in sorted(self.anchors_by_id.items())
+            },
+        }
+
+    def save_json(self, path: Path | str) -> Path:
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(self.to_dict(), indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        return out_path
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ExternalAnchorRegistration":
+        if not isinstance(data, dict) or "anchors" not in data:
+            raise SafetyFault("Invalid ExternalAnchorRegistration JSON payload")
+        a_layout = ExternalAnchorLayout.from_dict(data["anchor_layout"])
+        b_layout = AprilTag32ChessboardLayout.from_dict(data["board_layout"])
+        anchors = {
+            int(k): ExternalAnchorMeasurement.from_dict(v)
+            for k, v in data["anchors"].items()
+        }
+        cam_t_raw = data.get("camera_T_board")
+        cam_t = (
+            tuple(tuple(float(v) for v in r) for r in cam_t_raw)
+            if cam_t_raw is not None
+            else None
+        )
+        return cls(
+            layout=a_layout,
+            board_layout=b_layout,
+            anchors_by_id=anchors,
+            provenance=str(data.get("provenance", "measured_board_relative_calibrated")),
+            frame_count=int(data.get("frame_count", 1)),
+            camera_id=data.get("camera_id"),
+            board_pose_reprojection_rmse_px=data.get("board_pose_reprojection_rmse_px"),
+            anchor_only_board_reproj_rmse_px=data.get("anchor_only_board_reproj_rmse_px"),
+            anchor_only_board_rmse_mm=data.get("anchor_only_board_rmse_mm"),
+            leave_one_anchor_out_rmse_mm=data.get("leave_one_anchor_out_rmse_mm"),
+            leave_one_anchor_out_max_error_mm=data.get("leave_one_anchor_out_max_error_mm"),
+            anchors_enclosed_area_mm2=float(data.get("anchors_enclosed_area_mm2", 0.0)),
+            camera_T_board=cam_t,
+        )
+
+    @classmethod
+    def load_file(cls, path: Path | str) -> "ExternalAnchorRegistration":
+        p = Path(path)
+        if not p.is_file():
+            raise SafetyFault(f"External anchor registration file not found: {p}")
+        return cls.from_dict(json.loads(p.read_text(encoding="utf-8")))
+
+
+def _polygon_area_2d(pts_xy: np.ndarray) -> float:
+    """Compute unsigned area of an ordered or centroid-sorted 2D quad/polygon."""
+    pts = np.asarray(pts_xy, dtype=float).reshape(-1, 2)
+    if len(pts) < 3:
+        return 0.0
+    center = pts.mean(axis=0)
+    angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
+    ordered = pts[np.argsort(angles)]
+    x = ordered[:, 0]
+    y = ordered[:, 1]
+    return float(0.5 * abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+
+
+def _nearest_chess_corner_label(x_mm: float, y_mm: float) -> str:
+    """Describe which board corner quadrant `(a1, h1, h8, a8)` lies closest to `(x_mm, y_mm)`."""
+    file_lbl = "a" if x_mm < 0.0 else "h"
+    rank_lbl = "1" if y_mm < 0.0 else "8"
+    return f"{file_lbl}{rank_lbl}"
+
+
+def detect_and_measure_external_anchors(
+    image: np.ndarray,
+    board_obs: AprilTag32BoardObservation,
+    anchor_layout: ExternalAnchorLayout,
+    *,
+    intrinsics: CameraIntrinsics | None = None,
+    pre_detected_markers: tuple[DetectedMarker, ...] | list[DetectedMarker] | None = None,
+    require_all_anchors: bool = True,
+    max_tag_size_error_mm: float = 4.0,
+) -> tuple[ExternalAnchorMeasurement, ...]:
+    """Detect external corner AprilTag36h11 markers and measure their coordinates in the board frame."""
+    markers = (
+        tuple(pre_detected_markers)
+        if pre_detected_markers is not None
+        else detect_apriltag_36h11_markers(image)
+    )
+    anchor_set = set(anchor_layout.anchor_tag_ids)
+    by_id: dict[int, DetectedMarker] = {}
+    for m in markers:
+        mid = int(m.marker_id)
+        if mid not in anchor_set:
+            continue
+        if m.family != anchor_layout.marker_family:
+            raise SafetyFault(
+                f"External anchor tag {mid} has unexpected family {m.family!r} "
+                f"(expected {anchor_layout.marker_family!r})"
+            )
+        if mid not in APRILTAG_36H11_PATTERNS:
+            raise SafetyFault(f"External anchor tag {mid} is not a valid tag36h11 code")
+        if mid in by_id:
+            raise SafetyFault(f"Duplicate external anchor tag ID {mid} detected in frame")
+        by_id[mid] = m
+
+    missing = sorted(anchor_set - set(by_id.keys()))
+    if require_all_anchors and missing:
+        raise SafetyFault(
+            f"Missing required external anchor AprilTag ID(s): {missing} "
+            f"(detected={sorted(by_id.keys())})"
+        )
+
+    h_i2b = board_obs.localization.h_image_to_board
+    h_above_m = anchor_layout.anchor_height_m
+    results: list[ExternalAnchorMeasurement] = []
+
+    for mid in sorted(by_id.keys()):
+        m = by_id[mid]
+        cx_m, cy_m, cz_m = _project_image_uv_to_board_xyz_m(
+            m.center_uv[0],
+            m.center_uv[1],
+            h_image_to_board=h_i2b,
+            height_above_board_m=h_above_m,
+            camera_T_board=board_obs.camera_T_board,
+            intrinsics=intrinsics,
+        )
+        corners_b: list[tuple[float, float, float]] = []
+        for cu, cv_pt in m.corners_uv:
+            bx, by, bz = _project_image_uv_to_board_xyz_m(
+                cu,
+                cv_pt,
+                h_image_to_board=h_i2b,
+                height_above_board_m=h_above_m,
+                camera_T_board=board_obs.camera_T_board,
+                intrinsics=intrinsics,
+            )
+            corners_b.append((bx, by, bz))
+
+        sides_mm: list[float] = []
+        for idx in range(4):
+            p0 = corners_b[idx]
+            p1 = corners_b[(idx + 1) % 4]
+            sides_mm.append(
+                math.hypot((p1[0] - p0[0]) * 1000.0, (p1[1] - p0[1]) * 1000.0)
+            )
+        mean_side_mm = float(sum(sides_mm) / 4.0)
+        size_err_mm = mean_side_mm - float(anchor_layout.tag_size_mm)
+        if abs(size_err_mm) > float(max_tag_size_error_mm):
+            raise SafetyFault(
+                f"External anchor tag {mid} measured marker width {mean_side_mm:.2f} mm "
+                f"differs from configured {anchor_layout.tag_size_mm:.2f} mm by {size_err_mm:+.2f} mm "
+                f"(limit +-{max_tag_size_error_mm:.2f} mm)"
+            )
+
+        yaw_deg = float(
+            math.degrees(
+                math.atan2(
+                    corners_b[1][1] - corners_b[0][1],
+                    corners_b[1][0] - corners_b[0][0],
+                )
+            )
+        )
+        x_mm, y_mm = cx_m * 1000.0, cy_m * 1000.0
+        results.append(
+            ExternalAnchorMeasurement(
+                tag_id=mid,
+                center_uv=(float(m.center_uv[0]), float(m.center_uv[1])),
+                corners_uv=tuple((float(c[0]), float(c[1])) for c in m.corners_uv),
+                board_center_xyz_m=(cx_m, cy_m, cz_m),
+                board_corners_xyz_m=tuple(corners_b),
+                board_xy_mm=(x_mm, y_mm),
+                measured_side_lengths_mm=tuple(sides_mm),  # type: ignore[arg-type]
+                mean_measured_tag_size_mm=mean_side_mm,
+                tag_size_error_mm=size_err_mm,
+                board_yaw_deg=yaw_deg,
+                nearest_board_corner=_nearest_chess_corner_label(x_mm, y_mm),
+                confidence=float(getattr(m, "confidence", 1.0)),
+            )
+        )
+    return tuple(results)
+
+
+def _finalize_external_anchor_registration(
+    *,
+    per_anchor_samples: dict[int, list[ExternalAnchorMeasurement]],
+    last_meas_map: dict[int, ExternalAnchorMeasurement],
+    last_ref_obj_3d: np.ndarray,
+    last_ref_img_2d: np.ndarray,
+    ref_label: str,
+    last_undistortion_applied: bool,
+    board_pose_rmses: list[float],
+    last_camera_T_board: tuple[tuple[float, ...], ...] | None,
+    layout_with_anchors: AprilTag32ChessboardLayout,
+    anchor_layout: ExternalAnchorLayout,
+    eff_intrinsics: CameraIntrinsics | None,
+    frame_count: int,
+    provenance: str,
+    max_cross_validation_error_mm: float,
+    max_reprojection_error_px: float,
+    require_anchors_outside_board: bool = False,
+    measured_anchor_coords_mm: dict[int, tuple[float, float]] | None = None,
+    output_json_path: Path | str | None = None,
+) -> ExternalAnchorRegistration:
+    """Average multi-frame anchor poses, check physical constraints, and run leave-one-out cross-validation."""
+    averaged_anchors: dict[int, ExternalAnchorMeasurement] = {}
+    anchor_centers_mm: list[tuple[float, float]] = []
+    half_board_mm = 4.0 * float(layout_with_anchors.square_size_mm or 0.0)
+
+    if measured_anchor_coords_mm is not None:
+        missing_meas = [
+            aid for aid in anchor_layout.anchor_tag_ids if aid not in measured_anchor_coords_mm
+        ]
+        if missing_meas:
+            raise SafetyFault(
+                f"measured_anchor_coords_mm missing required anchor IDs: {missing_meas}"
+            )
+
+    for aid in anchor_layout.anchor_tag_ids:
+        samples = per_anchor_samples[aid]
+        centers_uv_arr = np.asarray([s.center_uv for s in samples], dtype=float)
+        corners_uv_arr = np.asarray([s.corners_uv for s in samples], dtype=float)
+        centers_3d_arr = np.asarray([s.board_center_xyz_m for s in samples], dtype=float)
+        corners_3d_arr = np.asarray([s.board_corners_xyz_m for s in samples], dtype=float)
+
+        mean_uv = centers_uv_arr.mean(axis=0)
+        mean_corners_uv = corners_uv_arr.mean(axis=0)
+        mean_center_3d = centers_3d_arr.mean(axis=0)
+        mean_corners_3d = corners_3d_arr.mean(axis=0)
+        std_mm = np.std(centers_3d_arr[:, :2] * 1000.0, axis=0)
+        std_px = np.std(centers_uv_arr, axis=0)
+
+        sides_mm = tuple(
+            math.hypot(
+                (float(mean_corners_3d[(i + 1) % 4, 0]) - float(mean_corners_3d[i, 0])) * 1000.0,
+                (float(mean_corners_3d[(i + 1) % 4, 1]) - float(mean_corners_3d[i, 1])) * 1000.0,
+            )
+            for i in range(4)
+        )
+        mean_side = float(sum(sides_mm) / 4.0)
+        yaw_deg = float(
+            math.degrees(
+                math.atan2(
+                    float(mean_corners_3d[1, 1] - mean_corners_3d[0, 1]),
+                    float(mean_corners_3d[1, 0] - mean_corners_3d[0, 0]),
+                )
+            )
+        )
+        x_mm = float(mean_center_3d[0] * 1000.0)
+        y_mm = float(mean_center_3d[1] * 1000.0)
+        if require_anchors_outside_board and half_board_mm > 0.0:
+            if abs(x_mm) <= half_board_mm and abs(y_mm) <= half_board_mm:
+                raise SafetyFault(
+                    f"External anchor tag {aid} center ({x_mm:.2f}, {y_mm:.2f}) mm lies inside "
+                    f"the chessboard (half-width {half_board_mm:.2f} mm); place anchors 40..43 outside the board"
+                )
+        if measured_anchor_coords_mm is not None:
+            mx_mm, my_mm = measured_anchor_coords_mm[aid]
+            diff_mm = math.hypot(x_mm - float(mx_mm), y_mm - float(my_mm))
+            if diff_mm > float(max_cross_validation_error_mm):
+                raise SafetyFault(
+                    f"Anchor {aid} visual position ({x_mm:.2f}, {y_mm:.2f}) mm disagrees with "
+                    f"measured ({float(mx_mm):.2f}, {float(my_mm):.2f}) mm by {diff_mm:.2f} mm "
+                    f"(limit {max_cross_validation_error_mm:.2f} mm)"
+                )
+
+        anchor_centers_mm.append((x_mm, y_mm))
+        averaged_anchors[aid] = ExternalAnchorMeasurement(
+            tag_id=aid,
+            center_uv=(float(mean_uv[0]), float(mean_uv[1])),
+            corners_uv=tuple((float(p[0]), float(p[1])) for p in mean_corners_uv),
+            board_center_xyz_m=tuple(float(v) for v in mean_center_3d),  # type: ignore[arg-type]
+            board_corners_xyz_m=tuple(
+                tuple(float(v) for v in row) for row in mean_corners_3d  # type: ignore[misc]
+            ),
+            board_xy_mm=(x_mm, y_mm),
+            measured_side_lengths_mm=sides_mm,  # type: ignore[arg-type]
+            mean_measured_tag_size_mm=mean_side,
+            tag_size_error_mm=mean_side - float(anchor_layout.tag_size_mm),
+            board_yaw_deg=yaw_deg,
+            nearest_board_corner=_nearest_chess_corner_label(x_mm, y_mm),
+            confidence=float(np.mean([s.confidence for s in samples])),
+            sample_count=len(samples),
+            center_std_mm=(float(std_mm[0]), float(std_mm[1])),
+            center_std_px=(float(std_px[0]), float(std_px[1])),
+        )
+
+    centers_arr = np.asarray(anchor_centers_mm, dtype=float)
+    if np.linalg.matrix_rank(centers_arr - centers_arr.mean(axis=0)) < 2:
+        raise SafetyFault(
+            "External corner anchors are collinear; 4 non-collinear corner anchors required"
+        )
+    area_mm2 = _polygon_area_2d(centers_arr)
+    min_expected_area_mm2 = (4.0 * float(layout_with_anchors.square_size_mm or 34.875)) ** 2
+    if area_mm2 < min_expected_area_mm2:
+        raise SafetyFault(
+            f"External anchor polygon area {area_mm2:.1f} mm^2 is too small "
+            f"(expected >= {min_expected_area_mm2:.1f} mm^2)"
+        )
+
+    anchor_obj_3d = np.vstack(
+        [np.asarray(averaged_anchors[aid].board_corners_xyz_m, dtype=float) for aid in anchor_layout.anchor_tag_ids]
+    )
+    anchor_img_2d = np.vstack(
+        [np.asarray(last_meas_map[aid].corners_uv, dtype=float) for aid in anchor_layout.anchor_tag_ids]
+    )
+    h_b2i_anc = estimate_homography(anchor_obj_3d[:, :2], anchor_img_2d)
+    h_i2b_anc = estimate_homography(anchor_img_2d, anchor_obj_3d[:, :2])
+
+    if eff_intrinsics is not None and cv2 is not None and hasattr(cv2, "solvePnP"):
+        rvec_anc_t, tvec_anc_t, cam_t_board_anc, _ = _solve_board_pose_pnp(
+            anchor_obj_3d,
+            anchor_img_2d,
+            eff_intrinsics,
+            undistortion_applied=bool(last_undistortion_applied),
+            max_reprojection_error_px=max(float(max_reprojection_error_px), 10.0),
+        )
+        assert cam_t_board_anc is not None and rvec_anc_t is not None and tvec_anc_t is not None
+        k_mat = np.asarray(eff_intrinsics.camera_matrix_K, dtype=np.float64)
+        d_vec = (
+            np.zeros(5, dtype=np.float64)
+            if last_undistortion_applied
+            else np.asarray(eff_intrinsics.distortion_coeffs, dtype=np.float64)
+        )
+        proj_ref_uv, _ = cv2.projectPoints(
+            last_ref_obj_3d.astype(np.float64),
+            np.asarray(rvec_anc_t, dtype=np.float64),
+            np.asarray(tvec_anc_t, dtype=np.float64),
+            k_mat,
+            d_vec,
+        )
+        px_errs = np.linalg.norm(proj_ref_uv.reshape(-1, 2) - last_ref_img_2d, axis=1)
+        mm_errs: list[float] = []
+        for idx in range(len(last_ref_img_2d)):
+            bx_m, by_m, _ = _project_image_uv_to_board_xyz_m(
+                float(last_ref_img_2d[idx, 0]),
+                float(last_ref_img_2d[idx, 1]),
+                h_image_to_board=h_i2b_anc,
+                height_above_board_m=0.0,
+                camera_T_board=cam_t_board_anc,
+                intrinsics=eff_intrinsics,
+            )
+            mm_errs.append(
+                math.hypot(
+                    (bx_m - float(last_ref_obj_3d[idx, 0])) * 1000.0,
+                    (by_m - float(last_ref_obj_3d[idx, 1])) * 1000.0,
+                )
+            )
+        anchor_only_px_rmse = float(math.sqrt(float(np.mean(px_errs ** 2))))
+        anchor_only_mm_rmse = float(math.sqrt(float(np.mean(np.asarray(mm_errs) ** 2))))
+    else:
+        ref_xy = last_ref_obj_3d[:, :2]
+        proj_uv = project_points_2d(h_b2i_anc, ref_xy)
+        proj_xy = project_points_2d(h_i2b_anc, last_ref_img_2d)
+        anchor_only_px_rmse = float(
+            math.sqrt(float(np.mean(np.sum((proj_uv - last_ref_img_2d) ** 2, axis=1))))
+        )
+        anchor_only_mm_rmse = float(
+            math.sqrt(float(np.mean(np.sum(((proj_xy - ref_xy) * 1000.0) ** 2, axis=1))))
+        )
+
+    loo_errs_mm: list[float] = []
+    for held_aid in anchor_layout.anchor_tag_ids:
+        train_obj = np.vstack(
+            [
+                np.asarray(averaged_anchors[aid].board_corners_xyz_m, dtype=float)
+                for aid in anchor_layout.anchor_tag_ids
+                if aid != held_aid
+            ]
+        )
+        train_img = np.vstack(
+            [
+                np.asarray(last_meas_map[aid].corners_uv, dtype=float)
+                for aid in anchor_layout.anchor_tag_ids
+                if aid != held_aid
+            ]
+        )
+        h_loo = estimate_homography(train_img, train_obj[:, :2])
+        held_uv = np.array([last_meas_map[held_aid].center_uv], dtype=float)
+        pred_xy = project_points_2d(h_loo, held_uv)[0]
+        true_xy = np.asarray(averaged_anchors[held_aid].board_center_xyz_m[:2], dtype=float)
+        loo_errs_mm.append(float(np.linalg.norm((pred_xy - true_xy) * 1000.0)))
+
+    loo_rmse_mm = float(math.sqrt(float(np.mean(np.asarray(loo_errs_mm) ** 2))))
+    loo_max_mm = float(max(loo_errs_mm))
+
+    if anchor_only_mm_rmse > float(max_cross_validation_error_mm):
+        raise SafetyFault(
+            f"External anchor vs {ref_label} cross-validation RMSE {anchor_only_mm_rmse:.3f} mm "
+            f"exceeds limit {max_cross_validation_error_mm:.3f} mm"
+        )
+    if anchor_only_px_rmse > float(max_reprojection_error_px):
+        raise SafetyFault(
+            f"External anchor vs {ref_label} reprojection RMSE {anchor_only_px_rmse:.3f} px "
+            f"exceeds limit {max_reprojection_error_px:.3f} px"
+        )
+
+    reg = ExternalAnchorRegistration(
+        layout=anchor_layout,
+        board_layout=layout_with_anchors,
+        anchors_by_id=averaged_anchors,
+        provenance=provenance,
+        frame_count=frame_count,
+        camera_id=eff_intrinsics.camera_id if eff_intrinsics is not None else None,
+        board_pose_reprojection_rmse_px=(
+            float(np.mean(board_pose_rmses)) if board_pose_rmses else None
+        ),
+        anchor_only_board_reproj_rmse_px=anchor_only_px_rmse,
+        anchor_only_board_rmse_mm=anchor_only_mm_rmse,
+        leave_one_anchor_out_rmse_mm=loo_rmse_mm,
+        leave_one_anchor_out_max_error_mm=loo_max_mm,
+        anchors_enclosed_area_mm2=area_mm2,
+        camera_T_board=last_camera_T_board,
+    )
+    if output_json_path is not None:
+        reg.save_json(output_json_path)
+    return reg
+
+
+def register_board_relative_external_anchors(
+    frames: list[tuple[np.ndarray, float, int]] | tuple[tuple[np.ndarray, float, int], ...],
+    board_layout: AprilTag32ChessboardLayout,
+    anchor_layout: ExternalAnchorLayout,
+    *,
+    intrinsics: CameraIntrinsics | None = None,
+    undistort_processor: CameraUndistortionProcessor | None = None,
+    min_detected_board_tags: int = 16,
+    require_all_32_board_tags: bool = False,
+    max_tag_size_error_mm: float = 4.0,
+    max_cross_validation_error_mm: float = 4.0,
+    max_reprojection_error_px: float = 10.0,
+    output_json_path: Path | str | None = None,
+) -> ExternalAnchorRegistration:
+    """Register 4 external corner anchors relative to the 32-AprilTag chessboard and cross-validate accuracy."""
+    if not frames:
+        raise SafetyFault("Cannot register external anchors with zero frames")
+
+    layout_with_anchors = AprilTag32ChessboardLayout(
+        square_size_mm=board_layout.square_size_mm,
+        tag_size_mm=board_layout.tag_size_mm,
+        thickness_mm=board_layout.thickness_mm,
+        tag_to_square=board_layout.tag_to_square,
+        marker_family=board_layout.marker_family,
+        movable_piece_tag_ids=board_layout.movable_piece_tag_ids,
+        board_width_mm=board_layout.board_width_mm,
+        external_anchor_tag_ids=frozenset(anchor_layout.anchor_tag_ids)
+        | board_layout.external_anchor_tag_ids,
+    )
+
+    per_anchor_samples: dict[int, list[ExternalAnchorMeasurement]] = {
+        aid: [] for aid in anchor_layout.anchor_tag_ids
+    }
+    last_board_obs: AprilTag32BoardObservation | None = None
+    last_meas_map: dict[int, ExternalAnchorMeasurement] = {}
+    board_pose_rmses: list[float] = []
+    eff_intrinsics = intrinsics
+
+    for img, ts_s, f_idx in frames:
+        work_img = np.asarray(img)
+        undist_applied = False
+        if undistort_processor is not None:
+            work_img = undistort_processor.undistort_frame(work_img)
+            undist_applied = True
+            if eff_intrinsics is None:
+                eff_intrinsics = undistort_processor.intrinsics
+        markers = detect_apriltag_36h11_markers(work_img)
+        b_obs = localize_apriltag_32_chessboard(
+            work_img,
+            layout_with_anchors,
+            intrinsics=eff_intrinsics,
+            undistort_processor=None,
+            timestamp_s=ts_s,
+            frame_index=f_idx,
+            min_detected_board_tags=min_detected_board_tags,
+            require_all_32=require_all_32_board_tags,
+            reject_unregistered_non_board_tags=False,
+            pre_detected_markers=markers,
+        )
+        if undist_applied:
+            object.__setattr__(b_obs, "undistortion_applied", True)
+        meas_list = detect_and_measure_external_anchors(
+            work_img,
+            b_obs,
+            anchor_layout,
+            intrinsics=eff_intrinsics,
+            pre_detected_markers=markers,
+            require_all_anchors=True,
+            max_tag_size_error_mm=max_tag_size_error_mm,
+        )
+        for meas in meas_list:
+            per_anchor_samples[meas.tag_id].append(meas)
+            last_meas_map[meas.tag_id] = meas
+        last_board_obs = b_obs
+        if b_obs.pose_reprojection_rmse_px is not None:
+            board_pose_rmses.append(float(b_obs.pose_reprojection_rmse_px))
+
+    assert last_board_obs is not None
+    board_tag_obj_3d = np.array(
+        [layout_with_anchors.tag_center_board_xyz_m(tid) for tid in last_board_obs.detected_board_tag_ids],
+        dtype=float,
+    )
+    board_tag_img_2d = np.array(
+        [last_board_obs.tag_centers_uv[tid] for tid in last_board_obs.detected_board_tag_ids],
+        dtype=float,
+    )
+    return _finalize_external_anchor_registration(
+        per_anchor_samples=per_anchor_samples,
+        last_meas_map=last_meas_map,
+        last_ref_obj_3d=board_tag_obj_3d,
+        last_ref_img_2d=board_tag_img_2d,
+        ref_label="32-board",
+        last_undistortion_applied=bool(last_board_obs.undistortion_applied),
+        board_pose_rmses=board_pose_rmses,
+        last_camera_T_board=last_board_obs.camera_T_board,
+        layout_with_anchors=layout_with_anchors,
+        anchor_layout=anchor_layout,
+        eff_intrinsics=eff_intrinsics,
+        frame_count=len(frames),
+        provenance="measured_board_relative_calibrated",
+        max_cross_validation_error_mm=max_cross_validation_error_mm,
+        max_reprojection_error_px=max_reprojection_error_px,
+        output_json_path=output_json_path,
+    )
+
+
+def discover_plain_board_fixed_anchors(
+    frames: list[tuple[np.ndarray, float, int]] | tuple[tuple[np.ndarray, float, int], ...],
+    *,
+    intrinsics: CameraIntrinsics | None = None,
+    undistort_processor: CameraUndistortionProcessor | None = None,
+    apply_undistortion: bool = True,
+    allow_uncalibrated_raw: bool = False,
+) -> dict[str, tuple[int, ...]]:
+    """Automatically classify visible tag36h11 markers around vs. inside a plain 8x8 chessboard."""
+    if not frames:
+        raise SafetyFault("Cannot discover fixed anchors on plain chessboard with zero frames")
+
+    eff_intrinsics = intrinsics
+    consistent_outer: set[int] | None = None
+    all_in_board: set[int] = set()
+    all_outer_seen: set[int] = set()
+
+    for img, _ts_s, _f_idx in frames:
+        work_img, _undist_applied, frame_intr, _det, _h_g2i, h_i2g, _rmse, _max_err = (
+            _detect_plain_corners_and_homography(
+                img,
+                intrinsics=eff_intrinsics,
+                undistort_processor=undistort_processor,
+                apply_undistortion=apply_undistortion,
+                allow_uncalibrated_raw=allow_uncalibrated_raw,
+            )
+        )
+        if eff_intrinsics is None and frame_intr is not None:
+            eff_intrinsics = frame_intr
+        markers = detect_apriltag_36h11_markers(work_img)
+        frame_outer: set[int] = set()
+        for m in markers:
+            mid = int(m.marker_id)
+            gx, gy = project_points_2d(
+                h_i2g, np.array([[float(m.center_uv[0]), float(m.center_uv[1])]], dtype=float)
+            )[0]
+            inside_board = 0.0 <= float(gx) <= 8.0 and 0.0 <= float(gy) <= 8.0
+            if inside_board:
+                all_in_board.add(mid)
+            elif mid not in APRILTAG_32_BOARD_TAG_IDS:
+                frame_outer.add(mid)
+                all_outer_seen.add(mid)
+        consistent_outer = (
+            frame_outer if consistent_outer is None else (consistent_outer & frame_outer)
+        )
+
+    fixed_ids = tuple(sorted(consistent_outer or ()))
+    if len(fixed_ids) < 4:
+        raise SafetyFault(
+            f"Expected at least 4 consistent fixed external anchor markers outside the plain "
+            f"8x8 chessboard across all frames, detected consistent={list(fixed_ids)} "
+            f"(ever_seen_outside={sorted(all_outer_seen)}, inside_board={sorted(all_in_board)})"
+        )
+    return {
+        "fixed_anchor_ids": fixed_ids,
+        "in_board_marker_ids": tuple(sorted(all_in_board)),
+    }
+
+
+def register_plain_chessboard_external_anchors(
+    frames: list[tuple[np.ndarray, float, int]] | tuple[tuple[np.ndarray, float, int], ...],
+    *,
+    board_width_mm: float,
+    a1_grid_corner: str,
+    h1_grid_corner: str,
+    anchor_layout: ExternalAnchorLayout,
+    intrinsics: CameraIntrinsics | None = None,
+    undistort_processor: CameraUndistortionProcessor | None = None,
+    apply_undistortion: bool = True,
+    allow_uncalibrated_raw: bool = False,
+    thickness_mm: float = 10.0,
+    h8_grid_corner: str | None = None,
+    measured_anchor_coords_mm: dict[int, tuple[float, float]] | None = None,
+    require_anchors_outside_board: bool = True,
+    max_tag_size_error_mm: float = 4.0,
+    max_cross_validation_error_mm: float = 4.0,
+    max_reprojection_error_px: float = 10.0,
+    output_json_path: Path | str | None = None,
+) -> ExternalAnchorRegistration:
+    """Register 4 fixed tag36h11 corner anchors relative to a verified plain 8x8 chessboard."""
+    if not frames:
+        raise SafetyFault("Cannot register external anchors on plain chessboard with zero frames")
+    if (
+        isinstance(board_width_mm, bool)
+        or not isinstance(board_width_mm, (int, float))
+        or not math.isfinite(float(board_width_mm))
+        or float(board_width_mm) <= 0.0
+    ):
+        raise SafetyFault(f"board_width_mm must be finite and positive, got {board_width_mm!r}")
+
+    bw_mm = float(board_width_mm)
+    sq_mm = bw_mm / 8.0
+    sq_m = sq_mm / 1000.0
+    p_a1, e_file, e_rank, _, _ = _resolve_plain_board_orientation_vectors(
+        a1_grid_corner, h1_grid_corner, h8_grid_corner=h8_grid_corner
+    )
+
+    layout_with_anchors = AprilTag32ChessboardLayout(
+        board_width_mm=bw_mm,
+        square_size_mm=sq_mm,
+        tag_size_mm=min(float(anchor_layout.tag_size_mm), sq_mm),
+        thickness_mm=float(thickness_mm),
+        external_anchor_tag_ids=frozenset(anchor_layout.anchor_tag_ids),
+    )
+
+    grid_corners_sq = np.array(
+        [[float(c + 1), float(r + 1)] for r in range(7) for c in range(7)],
+        dtype=float,
+    )
+    delta_sq = grid_corners_sq - p_a1
+    u_alg_sq = delta_sq @ e_file
+    v_alg_sq = delta_sq @ e_rank
+    board_49_obj_3d = np.column_stack(
+        [(u_alg_sq - 4.0) * sq_m, (v_alg_sq - 4.0) * sq_m, np.zeros(49, dtype=float)]
+    )
+
+    per_anchor_samples: dict[int, list[ExternalAnchorMeasurement]] = {
+        aid: [] for aid in anchor_layout.anchor_tag_ids
+    }
+    last_meas_map: dict[int, ExternalAnchorMeasurement] = {}
+    last_img_49: np.ndarray | None = None
+    last_undist_applied = False
+    last_cam_t_board: tuple[tuple[float, ...], ...] | None = None
+    board_pose_rmses: list[float] = []
+    eff_intrinsics = intrinsics
+
+    for img, ts_s, f_idx in frames:
+        work_img, undist_applied, frame_intr, det, _, _, rmse_px, max_err_px = (
+            _detect_plain_corners_and_homography(
+                img,
+                intrinsics=eff_intrinsics,
+                undistort_processor=undistort_processor,
+                apply_undistortion=apply_undistortion,
+                allow_uncalibrated_raw=allow_uncalibrated_raw,
+            )
+        )
+        if eff_intrinsics is None and frame_intr is not None:
+            eff_intrinsics = frame_intr
+        img_49 = np.asarray(det.corners_uv, dtype=float)
+        h_b2i = estimate_homography(board_49_obj_3d[:, :2], img_49)
+        h_i2b = estimate_homography(img_49, board_49_obj_3d[:, :2])
+        pose_rvec, pose_tvec, cam_t_board, pose_rmse = _solve_board_pose_pnp(
+            board_49_obj_3d,
+            img_49,
+            eff_intrinsics,
+            undistortion_applied=undist_applied,
+            max_reprojection_error_px=max(float(max_reprojection_error_px), 10.0),
+        )
+        loc = BoardLocalization(
+            marker_centers_uv={"plain_center": tuple(float(x) for x in det.centroid_uv)},  # type: ignore[arg-type]
+            h_board_to_image=h_b2i,
+            h_image_to_board=h_i2b,
+            max_reprojection_error_m=0.003,
+        )
+        dummy_bg = layout_with_anchors.board_geometry
+        all_64 = {
+            f"{f}{r}": square_to_image_uv(loc, dummy_bg, f"{f}{r}")
+            for f in "abcdefgh"
+            for r in "12345678"
+        }
+        plain_as_obs = AprilTag32BoardObservation(
+            timestamp_s=float(ts_s),
+            frame_index=int(f_idx),
+            marker_family="tag36h11",
+            stage="plain_chessboard_49_corners",
+            expected_board_tag_ids=APRILTAG_32_BOARD_TAG_IDS,
+            detected_board_tag_ids=(),
+            missing_board_tag_ids=APRILTAG_32_BOARD_TAG_IDS,
+            non_board_piece_or_other_tag_ids=(),
+            square_by_tag_id={},
+            tag_id_by_square={},
+            tag_centers_uv={},
+            tag_orientations_deg={},
+            circular_mean_orientation_deg=0.0,
+            max_orientation_deviation_deg=0.0,
+            orientation_verified=True,
+            localization=loc,
+            reprojection_rmse_px=rmse_px,
+            max_reprojection_error_px=max_err_px,
+            per_tag_reprojection_error_px={},
+            per_tag_reprojection_error_mm={},
+            all_64_squares_uv=all_64,
+            undistortion_applied=undist_applied,
+            pose_rvec_rad=pose_rvec,
+            pose_tvec_m=pose_tvec,
+            camera_T_board=cam_t_board,
+            pose_reprojection_rmse_px=pose_rmse,
+            detected_markers=(),
+            detected_external_anchor_tag_ids=tuple(sorted(anchor_layout.anchor_tag_ids)),
+        )
+        markers = detect_apriltag_36h11_markers(work_img)
+        meas_list = detect_and_measure_external_anchors(
+            work_img,
+            plain_as_obs,
+            anchor_layout,
+            intrinsics=eff_intrinsics,
+            pre_detected_markers=markers,
+            require_all_anchors=True,
+            max_tag_size_error_mm=max_tag_size_error_mm,
+        )
+        for meas in meas_list:
+            per_anchor_samples[meas.tag_id].append(meas)
+            last_meas_map[meas.tag_id] = meas
+        last_img_49 = img_49
+        last_undist_applied = undist_applied
+        last_cam_t_board = cam_t_board
+        if pose_rmse is not None:
+            board_pose_rmses.append(float(pose_rmse))
+
+    assert last_img_49 is not None
+    return _finalize_external_anchor_registration(
+        per_anchor_samples=per_anchor_samples,
+        last_meas_map=last_meas_map,
+        last_ref_obj_3d=board_49_obj_3d,
+        last_ref_img_2d=last_img_49,
+        ref_label="plain-chessboard-49-corners",
+        last_undistortion_applied=last_undist_applied,
+        board_pose_rmses=board_pose_rmses,
+        last_camera_T_board=last_cam_t_board,
+        layout_with_anchors=layout_with_anchors,
+        anchor_layout=anchor_layout,
+        eff_intrinsics=eff_intrinsics,
+        frame_count=len(frames),
+        provenance="measured_plain_board_external_anchors",
+        max_cross_validation_error_mm=max_cross_validation_error_mm,
+        max_reprojection_error_px=max_reprojection_error_px,
+        require_anchors_outside_board=require_anchors_outside_board,
+        measured_anchor_coords_mm=measured_anchor_coords_mm,
+        output_json_path=output_json_path,
+    )
+
+
+def localize_board_from_external_anchors(
+    image: np.ndarray,
+    registration: ExternalAnchorRegistration,
+    *,
+    intrinsics: CameraIntrinsics | None = None,
+    undistortion_applied: bool = False,
+    timestamp_s: float = 0.0,
+    frame_index: int = 0,
+    min_anchors: int = 3,
+    max_reprojection_error_px: float = 10.0,
+    pre_detected_markers: tuple[DetectedMarker, ...] | list[DetectedMarker] | None = None,
+    board_layout: AprilTag32ChessboardLayout | None = None,
+) -> AprilTag32BoardObservation:
+    """Localize the chessboard pose and all 64 squares from registered external corner anchors."""
+    markers = (
+        tuple(pre_detected_markers)
+        if pre_detected_markers is not None
+        else detect_apriltag_36h11_markers(image)
+    )
+    reg_ids = set(registration.anchors_by_id.keys())
+    found_anchors: dict[int, DetectedMarker] = {}
+    for m in markers:
+        mid = int(m.marker_id)
+        if mid in reg_ids:
+            if mid in found_anchors:
+                raise SafetyFault(f"Duplicate external anchor tag {mid} detected")
+            found_anchors[mid] = m
+
+    if len(found_anchors) < max(2, int(min_anchors)):
+        raise SafetyFault(
+            f"Insufficient external anchors for board fallback: {len(found_anchors)} < {max(2, int(min_anchors))}"
+        )
+
+    obj_3d_corners = np.vstack(
+        [
+            np.asarray(registration.anchors_by_id[aid].board_corners_xyz_m, dtype=float)
+            for aid in sorted(found_anchors.keys())
+        ]
+    )
+    img_2d_corners = np.vstack(
+        [
+            np.asarray(found_anchors[aid].corners_uv, dtype=float)
+            for aid in sorted(found_anchors.keys())
+        ]
+    )
+
+    pose_rvec, pose_tvec, cam_t_board_tuple, pose_rmse_px = _solve_board_pose_pnp(
+        obj_3d_corners,
+        img_2d_corners,
+        intrinsics,
+        undistortion_applied=undistortion_applied,
+        max_reprojection_error_px=max_reprojection_error_px,
+    )
+
+    active_layout = board_layout or registration.board_layout
+    bg = active_layout.board_geometry
+
+    if pose_rvec is not None and pose_tvec is not None and intrinsics is not None and cv2 is not None:
+        # Derive exact z_board=0 planar homography from the 6-DOF pose on the board surface
+        board_span = 4.0 * bg.square_size
+        plane_pts_3d = np.array(
+            [
+                [-board_span, -board_span, 0.0],
+                [board_span, -board_span, 0.0],
+                [board_span, board_span, 0.0],
+                [-board_span, board_span, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        k_mat = np.asarray(intrinsics.camera_matrix_K, dtype=np.float64)
+        d_vec = (
+            np.zeros(5, dtype=np.float64)
+            if undistortion_applied
+            else np.asarray(intrinsics.distortion_coeffs, dtype=np.float64)
+        )
+        proj_plane_uv, _ = cv2.projectPoints(
+            plane_pts_3d,
+            np.asarray(pose_rvec, dtype=np.float64),
+            np.asarray(pose_tvec, dtype=np.float64),
+            k_mat,
+            d_vec,
+        )
+        plane_uv = proj_plane_uv.reshape(4, 2)
+        h_b2i = estimate_homography(plane_pts_3d[:, :2], plane_uv)
+        h_i2b = estimate_homography(plane_uv, plane_pts_3d[:, :2])
+        proj_corners_uv, _ = cv2.projectPoints(
+            obj_3d_corners.astype(np.float64),
+            np.asarray(pose_rvec, dtype=np.float64),
+            np.asarray(pose_tvec, dtype=np.float64),
+            k_mat,
+            d_vec,
+        )
+        err_px_arr = np.linalg.norm(proj_corners_uv.reshape(-1, 2) - img_2d_corners, axis=1)
+    else:
+        h_b2i = estimate_homography(obj_3d_corners[:, :2], img_2d_corners)
+        h_i2b = estimate_homography(img_2d_corners, obj_3d_corners[:, :2])
+        proj_uv = project_points_2d(h_b2i, obj_3d_corners[:, :2])
+        err_px_arr = np.linalg.norm(proj_uv - img_2d_corners, axis=1)
+
+    rmse_px = float(math.sqrt(float(np.mean(err_px_arr ** 2))))
+    max_err_px = float(err_px_arr.max())
+    if max_err_px > float(max_reprojection_error_px) * 1.5:
+        raise SafetyFault(
+            f"External anchor localization reprojection error {max_err_px:.3f} px exceeds limit"
+        )
+
+    loc = BoardLocalization(
+        marker_centers_uv={
+            f"anchor_{aid}": (
+                float(found_anchors[aid].center_uv[0]),
+                float(found_anchors[aid].center_uv[1]),
+            )
+            for aid in sorted(found_anchors.keys())
+        },
+        h_board_to_image=h_b2i,
+        h_image_to_board=h_i2b,
+        max_reprojection_error_m=0.003,
+    )
+    all_64_uv = {
+        f"{f}{r}": square_to_image_uv(loc, bg, f"{f}{r}")
+        for f in "abcdefgh"
+        for r in "12345678"
+    }
+    return AprilTag32BoardObservation(
+        timestamp_s=float(timestamp_s),
+        frame_index=int(frame_index),
+        marker_family=registration.layout.marker_family,
+        stage="external_anchor_fallback",
+        expected_board_tag_ids=APRILTAG_32_BOARD_TAG_IDS,
+        detected_board_tag_ids=(),
+        missing_board_tag_ids=APRILTAG_32_BOARD_TAG_IDS,
+        non_board_piece_or_other_tag_ids=(),
+        square_by_tag_id={},
+        tag_id_by_square={},
+        tag_centers_uv={
+            aid: (float(found_anchors[aid].center_uv[0]), float(found_anchors[aid].center_uv[1]))
+            for aid in sorted(found_anchors.keys())
+        },
+        tag_orientations_deg={
+            aid: float(found_anchors[aid].orientation_deg)
+            for aid in sorted(found_anchors.keys())
+        },
+        circular_mean_orientation_deg=0.0,
+        max_orientation_deviation_deg=0.0,
+        orientation_verified=True,
+        localization=loc,
+        reprojection_rmse_px=rmse_px,
+        max_reprojection_error_px=max_err_px,
+        per_tag_reprojection_error_px={},
+        per_tag_reprojection_error_mm={},
+        all_64_squares_uv=all_64_uv,
+        undistortion_applied=undistortion_applied,
+        pose_rvec_rad=pose_rvec,
+        pose_tvec_m=pose_tvec,
+        camera_T_board=cam_t_board_tuple,
+        pose_reprojection_rmse_px=pose_rmse_px,
+        detected_markers=tuple(found_anchors[aid] for aid in sorted(found_anchors.keys())),
+        detected_external_anchor_tag_ids=tuple(sorted(found_anchors.keys())),
+    )
+
+
+def draw_external_anchors_overlay(
+    image: np.ndarray,
+    anchors: tuple[ExternalAnchorMeasurement, ...] | list[ExternalAnchorMeasurement],
+) -> np.ndarray:
+    """Draw external corner AprilTag anchors (`A40`..`A43`) and board mm coordinates onto an image."""
+    canvas = np.asarray(image)
+    if canvas.dtype != np.uint8:
+        canvas = np.clip(canvas, 0.0, 255.0).astype(np.uint8)
+    else:
+        canvas = canvas.copy()
+    if canvas.ndim == 2:
+        canvas = np.stack([canvas, canvas, canvas], axis=2)
+    if cv2 is None:
+        return canvas
+    for anc in anchors:
+        pts = np.asarray(anc.corners_uv, dtype=np.int32).reshape(-1, 1, 2)
+        cv2.polylines(canvas, [pts], True, (255, 0, 255), 2)
+        u, v = int(round(anc.center_uv[0])), int(round(anc.center_uv[1]))
+        cv2.circle(canvas, (u, v), 5, (255, 0, 255), -1)
+        label = (
+            f"A{anc.tag_id}({anc.board_xy_mm[0]:.1f},{anc.board_xy_mm[1]:.1f}mm "
+            f"{anc.mean_measured_tag_size_mm:.1f}mm)"
+        )
+        cv2.putText(
+            canvas,
+            label,
+            (max(4, u - 65), max(18, v - 14)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.44,
+            (255, 0, 255),
+            2,
+        )
+    return canvas
+
 
 
