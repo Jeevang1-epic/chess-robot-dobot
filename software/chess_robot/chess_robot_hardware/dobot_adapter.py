@@ -138,16 +138,16 @@ ALARM_DESCRIPTIONS = {
     0x31: "Move radial reach limit alarm",
     0x32: "Move singularity alarm",
     0x33: "Move joint limit alarm",
-    0x40: "Overspeed alarm",
-    0x50: "Joint 1 positive limit alarm",
-    0x51: "Joint 1 negative limit alarm",
-    0x52: "Joint 2 positive limit alarm",
-    0x53: "Joint 2 negative limit alarm",
-    0x54: "Joint 3 positive limit alarm",
-    0x55: "Joint 3 negative limit alarm",
-    0x56: "Joint 4 positive limit alarm",
-    0x57: "Joint 4 negative limit alarm",
-    0x58: "Parallel linkage coupling limit alarm",
+    0x40: "Joint 1 positive limit alarm",
+    0x41: "Joint 1 negative limit alarm",
+    0x42: "Joint 2 positive limit alarm",
+    0x43: "Joint 2 negative limit alarm",
+    0x44: "Joint 3 positive limit alarm",
+    0x45: "Joint 3 negative limit alarm",
+    0x46: "Joint 4 positive limit alarm",
+    0x47: "Joint 4 negative limit alarm",
+    0x48: "Parallelogram positive limit alarm",
+    0x49: "Parallelogram negative limit alarm",
 }
 
 
@@ -784,9 +784,13 @@ class DobotUSBTransport:
             self.faulted = True
             raise
 
-    def get_alarms(self) -> DobotAlarmState:
+    def read_alarms_raw(self) -> DobotAlarmState:
+        """Read current hardware alarm bitmask without latching faulted on active alarms."""
         _, _, raw = self._transact(CMD_GET_ALARMS_STATE, rw=False, is_queued=False)
-        state = DobotAlarmState.from_bytes(raw)
+        return DobotAlarmState.from_bytes(raw)
+
+    def get_alarms(self) -> DobotAlarmState:
+        state = self.read_alarms_raw()
         if state.has_alarm:
             self.faulted = True
             raise SafetyFault(
@@ -794,8 +798,8 @@ class DobotUSBTransport:
             )
         return state
 
-    def get_pose(self) -> DobotPose:
-        self.get_alarms()
+    def read_pose_raw(self) -> DobotPose:
+        """Read current Dobot pose/joint payload without enforcing workspace bounds."""
         start, end, raw = self._transact(CMD_GET_POSE, rw=False, is_queued=False)
         if len(raw) != 32:
             self.faulted = True
@@ -805,16 +809,29 @@ class DobotUSBTransport:
             self.faulted = True
             raise SafetyFault("Nonfinite Dobot pose/joint readback")
         x_mm, y_mm, z_mm, r_deg, j1, j2, j3, j4 = vals
+        return DobotPose(x_mm, y_mm, z_mm, r_deg, j1, j2, j3, j4, start, end)
+
+    def get_pose(self) -> DobotPose:
+        self.get_alarms()
+        pose = self.read_pose_raw()
         try:
-            self.limits.validate_cartesian_mm(x_mm, y_mm, z_mm, r_deg)
-            self.limits.validate_joints(j1, j2, j3, j4)
-            fk_x, fk_y, fk_z, _ = self.kinematics.fk_mm(j1, j2, j3, j4)
-            if math.hypot(fk_x - x_mm, fk_y - y_mm) > 2.0 or abs(fk_z - z_mm) > 2.0:
+            self.limits.validate_cartesian_mm(
+                pose.x_mm, pose.y_mm, pose.z_mm, pose.r_deg
+            )
+            self.limits.validate_joints(
+                pose.j1_deg, pose.j2_deg, pose.j3_deg, pose.j4_deg
+            )
+            fk_x, fk_y, fk_z, _ = self.kinematics.fk_mm(
+                pose.j1_deg, pose.j2_deg, pose.j3_deg, pose.j4_deg
+            )
+            if (
+                math.hypot(fk_x - pose.x_mm, fk_y - pose.y_mm) > 2.0
+                or abs(fk_z - pose.z_mm) > 2.0
+            ):
                 raise SafetyFault("Dobot Cartesian pose disagrees with joint readback")
         except Exception:
             self.faulted = True
             raise
-        pose = DobotPose(x_mm, y_mm, z_mm, r_deg, j1, j2, j3, j4, start, end)
         self.latest_pose = pose
         return pose
 
@@ -1312,6 +1329,38 @@ def discover_dual_dobot_arms(
     }
 
 
+def verify_dobot_port_serial(
+    port: str,
+    *,
+    expected_serial: str = LEFT_DOBOT_USB_SERIAL,
+    port_records: list[dict] | tuple[dict, ...] | None = None,
+    comports_provider=None,
+) -> dict:
+    """Passively verify without opening serial that `port` binds to `expected_serial`."""
+    records = (
+        tuple(port_records)
+        if port_records is not None
+        else enumerate_dobot_serial_devices(comports_provider=comports_provider)
+    )
+    matches = [
+        dict(rec)
+        for rec in records
+        if str(rec.get("device") or "") == str(port)
+        or str(rec.get("path") or "") == str(port)
+    ]
+    if not matches:
+        raise SafetyFault(
+            f"DOBOT PORT NOT FOUND: {port!r} is not present among enumerated USB serial ports"
+        )
+    rec = matches[0]
+    found_serial = _extract_serial_from_record(rec)
+    if found_serial != str(expected_serial):
+        raise SafetyFault(
+            f"DOBOT USB SERIAL MISMATCH on {port!r}: expected {expected_serial!r}, got {found_serial!r}"
+        )
+    return rec
+
+
 class ReadOnlySerialGuard:
     """Hardware-level serial wrapper that blocks any Dobot V2 packet other than read-only queries."""
 
@@ -1762,6 +1811,25 @@ class WorkspaceObstacle:
                     f"violates static obstacle '{self.name}' in frame '{self.frame}' "
                     f"(clearance {dist_xy:.3f} m < required {self.radius_m + tool_margin_m:.3f} m)"
                 )
+
+    def check_segment_clearance(
+        self,
+        start_xyz_m: np.ndarray,
+        end_xyz_m: np.ndarray,
+        *,
+        tool_margin_m: float = 0.008,
+        step_m: float = 0.005,
+    ) -> None:
+        p0 = vector(start_xyz_m, 3)
+        p1 = vector(end_xyz_m, 3)
+        dist = float(np.linalg.norm(p1 - p0))
+        n_steps = max(2, int(math.ceil(dist / max(float(step_m), 1e-4))) + 1)
+        for idx in range(n_steps):
+            alpha = idx / (n_steps - 1)
+            self.check_point_clearance(
+                (1.0 - alpha) * p0 + alpha * p1,
+                tool_margin_m=tool_margin_m,
+            )
 
 
 ALL_64_SQUARES = frozenset(f"{f}{r}" for f in "abcdefgh" for r in "12345678")
@@ -2384,6 +2452,19 @@ class DobotCommissioningChecklist:
         return self.to_dict()
 
 
+def _pose_mm_deg_dict(pose: DobotPose) -> dict[str, float]:
+    return {
+        "x_mm": round(pose.x_mm, 4),
+        "y_mm": round(pose.y_mm, 4),
+        "z_mm": round(pose.z_mm, 4),
+        "r_deg": round(pose.r_deg, 4),
+        "j1_deg": round(pose.j1_deg, 4),
+        "j2_deg": round(pose.j2_deg, 4),
+        "j3_deg": round(pose.j3_deg, 4),
+        "j4_deg": round(pose.j4_deg, 4),
+    }
+
+
 def open_dobot_serial_no_reset(
     port: str,
     *,
@@ -2456,6 +2537,7 @@ class SingleDobotCommissioningController:
             max_step_xyz_mm=float(max_guarded_step_mm),
             max_step_r_deg=0.5,
             max_age_s=0.5,
+            command_timeout_s=10.0,
         )
         self.kinematics = DobotKinematics(self.limits)
         self.max_guarded_step_mm = float(max_guarded_step_mm)
@@ -2547,17 +2629,68 @@ class SingleDobotCommissioningController:
             "hardware_commands": 0,
         }
 
+    def evaluate_pose_readiness(
+        self,
+        pose: DobotPose,
+        alarms: DobotAlarmState,
+        *,
+        min_safe_z_mm: float = 5.0,
+    ) -> tuple[bool, list[str], dict]:
+        """Evaluate alarms, workspace/joint bounds, FK consistency, and board Z clearance without raising."""
+        blockers: list[str] = []
+        if alarms.has_alarm:
+            blockers.append(
+                f"Active Dobot alarm(s) {list(alarms.active_indices)}: {list(alarms.descriptions)}"
+            )
+        try:
+            self.limits.validate_cartesian_mm(
+                pose.x_mm, pose.y_mm, pose.z_mm, pose.r_deg
+            )
+        except Exception as exc:
+            blockers.append(str(exc))
+        try:
+            self.limits.validate_joints(
+                pose.j1_deg, pose.j2_deg, pose.j3_deg, pose.j4_deg
+            )
+        except Exception as exc:
+            blockers.append(str(exc))
+
+        fk_x, fk_y, fk_z, fk_r = self.kinematics.fk_mm(
+            pose.j1_deg, pose.j2_deg, pose.j3_deg, pose.j4_deg
+        )
+        fk_radial_err = math.hypot(fk_x - pose.x_mm, fk_y - pose.y_mm)
+        fk_z_err = abs(fk_z - pose.z_mm)
+        if fk_radial_err > 2.0 or fk_z_err > 2.0:
+            blockers.append(
+                f"FK/Cartesian discrepancy radial={fk_radial_err:.3f} mm, z={fk_z_err:.3f} mm exceeds 2.0 mm"
+            )
+        if pose.z_mm < float(min_safe_z_mm):
+            blockers.append(
+                f"Current Z={pose.z_mm:.3f} mm is below min_safe_z_mm={float(min_safe_z_mm):.1f} mm"
+            )
+        fk_consistency = {
+            "fk_x_mm": round(fk_x, 4),
+            "fk_y_mm": round(fk_y, 4),
+            "fk_z_mm": round(fk_z, 4),
+            "fk_r_deg": round(fk_r, 4),
+            "radial_discrepancy_mm": round(fk_radial_err, 4),
+            "z_discrepancy_mm": round(fk_z_err, 4),
+        }
+        return (len(blockers) == 0), blockers, fk_consistency
+
     def inspect_power_and_controller_status_readonly(
         self,
         serial_stream,
         *,
+        min_safe_z_mm: float = 5.0,
         clock=time.monotonic,
     ) -> dict:
         """Query read-only STM32 MCU identity, uptime, HHT trigger, TCP bias, alarms, and pose without any writes.
 
         Explicitly documents that Dobot V2 firmware has no 12V motor power sense register
         and that changing GET_POSE values never prove physical motor motion without independent
-        camera or gravity-tilt verification.
+        camera or gravity-tilt verification. Does not raise on active limit alarms or retracted
+        rest poses; instead reports `arm_ready=False` and explicit `readiness_blockers`.
         """
         transport = DobotUSBTransport(
             serial_stream,
@@ -2606,9 +2739,12 @@ class SingleDobotCommissioningController:
             )
             hht_trig_output = bool(hht_out_raw[0]) if len(hht_out_raw) >= 1 else False
 
-            alarms = transport.get_alarms()
-            pose = transport.get_pose()
+            alarms = transport.read_alarms_raw()
+            pose = transport.read_pose_raw()
             queue_idx = transport.get_queued_cmd_index()
+            arm_ready, readiness_blockers, fk_consistency = self.evaluate_pose_readiness(
+                pose, alarms, min_safe_z_mm=min_safe_z_mm
+            )
 
             return {
                 "status": "READ_ONLY_CONTROLLER_DIAGNOSTICS_CAPTURED",
@@ -2629,17 +2765,12 @@ class SingleDobotCommissioningController:
                 "hht_trig_output_active": hht_trig_output,
                 "alarms_hex": alarms.raw_bytes.hex(),
                 "active_alarm_indices": list(alarms.active_indices),
+                "active_alarm_descriptions": list(alarms.descriptions),
                 "queued_cmd_current_index": queue_idx,
-                "pose_mm_deg": {
-                    "x_mm": round(pose.x_mm, 4),
-                    "y_mm": round(pose.y_mm, 4),
-                    "z_mm": round(pose.z_mm, 4),
-                    "r_deg": round(pose.r_deg, 4),
-                    "j1_deg": round(pose.j1_deg, 4),
-                    "j2_deg": round(pose.j2_deg, 4),
-                    "j3_deg": round(pose.j3_deg, 4),
-                    "j4_deg": round(pose.j4_deg, 4),
-                },
+                "pose_mm_deg": _pose_mm_deg_dict(pose),
+                "fk_consistency_mm": fk_consistency,
+                "arm_ready": arm_ready,
+                "readiness_blockers": readiness_blockers,
                 "hardware_telemetry_limitations": {
                     "dtr_rts_reset_prevention_required": True,
                     "usb_5v_powers_mcu_and_tilt_sensors_when_12v_off": True,
@@ -2648,6 +2779,90 @@ class SingleDobotCommissioningController:
                     "independent_verification_required": "FIXED_MVS_CAMERA_OR_VISUAL_REFERENCE",
                 },
                 "write_commands_sent": 0,
+                "motion_commands_sent": 0,
+                "hardware_commands": 0,
+            }
+        finally:
+            if getattr(serial_stream, "is_open", False):
+                serial_stream.close()
+
+    def clear_alarms_after_reposition(
+        self,
+        serial_stream,
+        *,
+        confirm_repositioned: bool = False,
+        min_safe_z_mm: float = 5.0,
+        clock=time.monotonic,
+    ) -> dict:
+        """Clear latched controller alarms ONLY after verifying arm is physically inside safe free-space bounds."""
+        if not confirm_repositioned:
+            raise SafetyFault(
+                "ALARM CLEAR BLOCKED: confirm_repositioned=True is required after manually "
+                "repositioning the arm off physical limit switches"
+            )
+        non_motion_checklist = DobotCommissioningChecklist(
+            gates={
+                name: CommissioningGateRecord(
+                    gate_name=name,
+                    passed=True,
+                    evidence_path="supervised_com5_non_motion_alarm_clear",
+                    verified_by="operator_reposition_confirmation",
+                    notes="Non-motion alarm clear after verified free-space reposition",
+                )
+                for name in COMMISSIONING_GATE_NAMES
+            },
+            hardware_execution_authorized=True,
+        )
+        transport = DobotUSBTransport(
+            serial_stream,
+            self.limits,
+            allow_writes=True,
+            mode="hardware",
+            commissioning_checklist=non_motion_checklist,
+            clock=clock,
+        )
+        try:
+            alarms_before = transport.read_alarms_raw()
+            pose_before = transport.read_pose_raw()
+            _, blockers_before, fk_before = self.evaluate_pose_readiness(
+                pose_before, alarms_before, min_safe_z_mm=min_safe_z_mm
+            )
+            geometry_blockers = [
+                b for b in blockers_before if not b.startswith("Active Dobot alarm")
+            ]
+            if geometry_blockers:
+                raise SafetyFault(
+                    "ALARM CLEAR BLOCKED: arm is still outside safe free-space bounds "
+                    f"({'; '.join(geometry_blockers)}). Hold the forearm Unlock button and move "
+                    f"to r in [{self.limits.radial_reach_mm[0]:.0f}, {self.limits.radial_reach_mm[1]:.0f}] mm, "
+                    f"z >= {min_safe_z_mm:.1f} mm first."
+                )
+            transport._transact(
+                CMD_CLEAR_ALL_ALARMS_STATE, rw=True, is_queued=False
+            )
+            alarms_after = transport.read_alarms_raw()
+            pose_after = transport.read_pose_raw()
+            arm_ready_after, blockers_after, _ = self.evaluate_pose_readiness(
+                pose_after, alarms_after, min_safe_z_mm=min_safe_z_mm
+            )
+            return {
+                "status": (
+                    "ALARMS_CLEARED_ARM_READY"
+                    if arm_ready_after
+                    else "ALARMS_STILL_ACTIVE_OR_BLOCKED"
+                ),
+                "arm_side": self.connected_arm_side,
+                "port": self.connected_port,
+                "serial_number": self.connected_serial,
+                "alarms_before_hex": alarms_before.raw_bytes.hex(),
+                "active_alarms_before": list(alarms_before.active_indices),
+                "alarms_after_hex": alarms_after.raw_bytes.hex(),
+                "active_alarms_after": list(alarms_after.active_indices),
+                "active_alarm_descriptions_after": list(alarms_after.descriptions),
+                "pose_mm_deg": _pose_mm_deg_dict(pose_after),
+                "fk_consistency_mm": fk_before,
+                "arm_ready": arm_ready_after,
+                "readiness_blockers": blockers_after,
                 "motion_commands_sent": 0,
             }
         finally:
@@ -2742,6 +2957,7 @@ class SingleDobotCommissioningController:
                 "accel_ratio_pct": 15.0,
             },
             "end_effector_actions": "DISABLED_NONE",
+            "min_safe_z_mm": float(min_safe_z_mm),
             "requires_explicit_operator_go": True,
             "hardware_commands": 0,
         }
@@ -2783,11 +2999,12 @@ class SingleDobotCommissioningController:
             tag_x_mm, tag_y_mm = centers_mm[str(int(tag_id))]
         else:
             raise SafetyFault(f"Requested AprilTag ID {tag_id} is not present in the calibrated grid")
+        t_mat = workspace_config.require_arm_transform(self.connected_arm_side)
+        height_sign = resolve_board_height_z_sign(t_mat)
         board_pt_m = np.array(
-            [tag_x_mm / 1000.0, tag_y_mm / 1000.0, hover_clearance_z_mm / 1000.0],
+            [tag_x_mm / 1000.0, tag_y_mm / 1000.0, height_sign * float(hover_clearance_z_mm) / 1000.0],
             dtype=float,
         )
-        t_mat = workspace_config.require_arm_transform(self.connected_arm_side)
         robot_pt_mm = (t_mat[:3, :3] @ board_pt_m + t_mat[:3, 3]) * 1000.0
         tx, ty, tz = float(robot_pt_mm[0]), float(robot_pt_mm[1]), float(robot_pt_mm[2])
         tr = float(current_pose.r_deg)
@@ -2899,6 +3116,15 @@ class SingleDobotCommissioningController:
             )
 
             target = plan["target_pose_mm_deg"]
+            if "min_safe_z_mm" in plan:
+                min_safe_z = float(plan["min_safe_z_mm"])
+                if before_pose.z_mm < min_safe_z or float(target["z_mm"]) < min_safe_z:
+                    raise SafetyFault(
+                        f"GUARDED MOTION ABORTED BEFORE WRITE: Z violates min_safe_z_mm={min_safe_z:.1f} mm"
+                    )
+            transport._transact(
+                CMD_SET_QUEUED_CMD_START_EXEC, rw=True, is_queued=False
+            )
             after_pose = transport.move_ptp_mm(
                 float(target["x_mm"]),
                 float(target["y_mm"]),
@@ -2954,6 +3180,93 @@ class SingleDobotCommissioningController:
         finally:
             if getattr(serial_stream, "is_open", False):
                 serial_stream.close()
+
+
+def _validate_se3_transform(mat: np.ndarray, name: str) -> np.ndarray:
+    """Validate that `mat` is a finite 4x4 SE(3) homogeneous rigid transform."""
+    arr = np.asarray(mat, dtype=float)
+    if arr.shape != (4, 4) or not np.isfinite(arr).all():
+        raise SafetyFault(f"Invalid {name}: expected finite 4x4 SE(3) matrix, got shape {arr.shape}")
+    r_mat = arr[:3, :3]
+    if not np.allclose(r_mat.T @ r_mat, np.eye(3), atol=1e-3) or abs(float(np.linalg.det(r_mat)) - 1.0) > 1e-3:
+        raise SafetyFault(f"Invalid {name}: upper-left 3x3 block is not a proper SO(3) rotation")
+    if not np.allclose(arr[3, :], [0.0, 0.0, 0.0, 1.0], atol=1e-5):
+        raise SafetyFault(f"Invalid {name}: bottom row must be [0, 0, 0, 1]")
+    return arr.copy()
+
+
+def resolve_board_height_z_sign(
+    base_T_board: np.ndarray,
+    camera_T_board: np.ndarray | None = None,
+    *,
+    min_vertical_alignment: float = 0.7,
+) -> float:
+    """Return the board-frame Z sign (`+1.0` or `-1.0`) that moves strictly UP (`+Z_robot_base`).
+
+    On printed boards whose file axis (`a -> h`) is mirrored right-to-left relative to rank
+    (`1 -> 8`), right-handed `+Z_board = X_board x Y_board` points DOWN into the desk
+    (`base_T_board[2, 2] < 0`). Positive clearance above the board must multiply by `-1.0` so
+    DOBOT targets move strictly UP (`+Z_robot_base`) rather than downward into the table.
+    """
+    t_bb = _validate_se3_transform(base_T_board, "base_T_board")
+    board_z_in_base_z = float(t_bb[2, 2])
+    if not math.isfinite(board_z_in_base_z) or abs(board_z_in_base_z) < float(min_vertical_alignment):
+        raise SafetyFault(
+            f"Board plane is not horizontal relative to robot base (|base_T_board[2,2]|={abs(board_z_in_base_z):.4f} "
+            f"< {float(min_vertical_alignment):.2f}); refusing ambiguous height direction"
+        )
+    height_sign = 1.0 if board_z_in_base_z > 0.0 else -1.0
+
+    if camera_T_board is not None:
+        t_cb = _validate_se3_transform(camera_T_board, "camera_T_board")
+        if float(t_cb[2, 3]) <= 0.0:
+            raise SafetyFault(
+                f"Invalid camera_T_board Z depth ({float(t_cb[2, 3]):.4f} m <= 0)"
+            )
+        cam_origin_z_board = float((-t_cb[:3, :3].T @ t_cb[:3, 3])[2])
+        cam_optical_z_in_base_z = float((t_bb[:3, :3] @ t_cb[:3, :3].T)[2, 2])
+        if cam_origin_z_board * board_z_in_base_z <= 0.0 or cam_optical_z_in_base_z >= -0.3:
+            raise SafetyFault(
+                "Board Z-axis orientation mismatch between base_T_board and overhead camera_T_board "
+                f"(base_T_board[2,2]={board_z_in_base_z:+.4f}, cam_origin_z_board={cam_origin_z_board:+.4f} m, "
+                f"cam_optical_z_in_base={cam_optical_z_in_base_z:+.4f})"
+            )
+
+    return height_sign
+
+
+def _board_point_for_obstacle(
+    obs: WorkspaceObstacle,
+    point_board_m: np.ndarray,
+    height_sign: float,
+) -> np.ndarray:
+    pt = np.asarray(point_board_m, dtype=float)
+    if height_sign < 0.0 and obs.z_min_m >= -1e-6 and obs.z_max_m > 0.0:
+        return np.array([float(pt[0]), float(pt[1]), -float(pt[2])], dtype=float)
+    return pt
+
+
+def _check_obstacles_clearance(
+    obstacles: tuple[WorkspaceObstacle, ...],
+    *,
+    arm_frame: str,
+    pt_board_m: np.ndarray,
+    pt_base_m: np.ndarray,
+    prev_board_pt: np.ndarray | None = None,
+    prev_base_pt: np.ndarray | None = None,
+    height_sign: float = 1.0,
+) -> None:
+    for obs in obstacles:
+        if obs.frame == "board":
+            curr = _board_point_for_obstacle(obs, pt_board_m, height_sign)
+            obs.check_point_clearance(curr)
+            if prev_board_pt is not None:
+                prev = _board_point_for_obstacle(obs, prev_board_pt, height_sign)
+                obs.check_segment_clearance(prev, curr)
+        elif obs.frame == arm_frame:
+            obs.check_point_clearance(pt_base_m)
+            if prev_base_pt is not None:
+                obs.check_segment_clearance(prev_base_pt, pt_base_m)
 
 
 def register_measured_board_to_dobot_calibration(
@@ -3019,10 +3332,13 @@ def register_measured_board_to_dobot_calibration(
             f"Invalid rotation matrix in board-to-{arm_side}-Dobot transform (ortho_err={ortho_err:.2e}, det={det_r:.6f})"
         )
 
+    t_cam_board = None
     t_base_cam_list = None
     t_cam_board_list = None
     if camera_T_board is not None:
         t_cam_board = transform(np.asarray(camera_T_board, dtype=float))
+    height_sign = resolve_board_height_z_sign(t_base_board, t_cam_board)
+    if t_cam_board is not None:
         t_base_cam = transform(t_base_board @ np.linalg.inv(t_cam_board))
         t_cam_board_list = t_cam_board.tolist()
         t_base_cam_list = t_base_cam.tolist()
@@ -3041,6 +3357,9 @@ def register_measured_board_to_dobot_calibration(
         "is_physical_hardware_calibration": provenance != "synthetic_test_fixture",
         f"base_{arm_side}_T_board": t_base_board.tolist(),
         f"board_T_base_{arm_side}": t_board_base.tolist(),
+        "board_normal_z_in_base": round(float(t_base_board[2, 2]), 6),
+        "board_height_z_sign": float(height_sign),
+        "board_xy_handedness": "right_handed_xy_z_up" if height_sign > 0.0 else "mirrored_xy_z_down",
         "camera_T_board": t_cam_board_list,
         f"base_{arm_side}_T_camera": t_base_cam_list,
         "rotation_orthogonality_error": round(ortho_err, 9),
@@ -3229,11 +3548,20 @@ def propose_guarded_vision_target(
     object.__setattr__(board_obs, "undistortion_applied", True)
 
     # Stage 5: Board-to-robot coordinate transformation
+    height_sign = resolve_board_height_z_sign(t_base_board, board_obs.camera_T_board)
     bx_m, by_m, _ = square_position(target_square, board_layout_32.board_geometry)
-    bz_m = float(hover_clearance_z_mm) / 1000.0
+    bz_m = height_sign * float(hover_clearance_z_mm) / 1000.0
+    surface_board_m = np.array([float(bx_m), float(by_m), 0.0], dtype=float)
     target_board_m = np.array([float(bx_m), float(by_m), bz_m], dtype=float)
 
+    surface_base_m = t_base_board[:3, :3] @ surface_board_m + t_base_board[:3, 3]
     target_base_m = t_base_board[:3, :3] @ target_board_m + t_base_board[:3, 3]
+    min_up_clearance_m = (float(min_safe_board_clearance_z_mm) * 0.7) / 1000.0 - 1e-6
+    if float(target_base_m[2] - surface_base_m[2]) < min_up_clearance_m:
+        raise SafetyFault(
+            f"Unsafe robot base Z clearance at {target_square}: "
+            f"delta_z={(target_base_m[2] - surface_base_m[2]) * 1000.0:.2f} mm < required positive clearance"
+        )
     target_base_mm = target_base_m * 1000.0
     tx_mm, ty_mm, tz_mm = (
         float(target_base_mm[0]),
@@ -3280,11 +3608,13 @@ def propose_guarded_vision_target(
         )
 
     arm_frame = f"{arm_side}_robot_base"
-    for obs in obstacles:
-        if obs.frame == "board":
-            obs.check_point_clearance(target_board_m)
-        elif obs.frame == arm_frame:
-            obs.check_point_clearance(target_base_m)
+    _check_obstacles_clearance(
+        obstacles,
+        arm_frame=arm_frame,
+        pt_board_m=target_board_m,
+        pt_base_m=target_base_m,
+        height_sign=height_sign,
+    )
 
     # Stage 7: Guarded target proposal with physical-motion lockout enforced
     return {
@@ -3299,6 +3629,7 @@ def propose_guarded_vision_target(
             "7_guarded_target_proposed_motion_locked",
         ],
         "arm_side": arm_side,
+        "board_height_z_sign": float(height_sign),
         "target_square": target_square,
         "target_square_tag_id": board_layout_32.square_to_tag.get(target_square),
         "target_square_image_uv": [
@@ -3345,3 +3676,384 @@ def propose_guarded_vision_target(
         },
         "hardware_commands": 0,
     }
+
+
+@dataclass(frozen=True)
+class CameraBoardRobotTransformChain:
+    """Validated 3D coordinate transformation chain: Camera <-> Chessboard <-> DOBOT Base.
+
+    Combines:
+      - `camera_T_board` (4x4 SE(3) from 32-AprilTag `solvePnP` board pose in metres)
+      - `base_T_board` (4x4 SE(3) from measured `DualDobotWorkspaceConfig` in metres)
+      - Optional `base_T_camera_extrinsic` (4x4 SE(3) independently measured hand-eye/extrinsic
+        transform in metres for cross-checking board-pose consistency)
+    """
+
+    arm_side: str
+    camera_T_board: np.ndarray
+    base_T_board: np.ndarray
+    base_T_camera_extrinsic: np.ndarray | None = None
+    max_extrinsic_consistency_error_mm: float = 5.0
+
+    def __post_init__(self):
+        if self.arm_side not in ("left", "right"):
+            raise ValueError(f"arm_side must be 'left' or 'right', got {self.arm_side!r}")
+        t_cb = _validate_se3_transform(self.camera_T_board, "camera_T_board")
+        t_bb = _validate_se3_transform(self.base_T_board, f"base_{self.arm_side}_T_board")
+        if float(t_cb[2, 3]) <= 0.0:
+            raise SafetyFault(
+                f"Invalid camera_T_board Z depth ({float(t_cb[2, 3]):.4f} m <= 0)"
+            )
+        t_bc_ext = None
+        if self.base_T_camera_extrinsic is not None:
+            t_bc_ext = _validate_se3_transform(
+                self.base_T_camera_extrinsic, f"base_{self.arm_side}_T_camera_extrinsic"
+            )
+            # Verify translation consistency between (base_T_camera_extrinsic @ camera_T_board) and base_T_board
+            implied_bb = t_bc_ext @ t_cb
+            trans_err_mm = float(np.linalg.norm(implied_bb[:3, 3] - t_bb[:3, 3]) * 1000.0)
+            if trans_err_mm > float(self.max_extrinsic_consistency_error_mm):
+                raise SafetyFault(
+                    f"Hand-eye extrinsic mismatch: ||base_T_camera_extrinsic * camera_T_board - base_T_board|| "
+                    f"= {trans_err_mm:.3f} mm exceeds limit {self.max_extrinsic_consistency_error_mm:.3f} mm"
+                )
+        object.__setattr__(self, "camera_T_board", t_cb)
+        object.__setattr__(self, "base_T_board", t_bb)
+        object.__setattr__(self, "base_T_camera_extrinsic", t_bc_ext)
+
+    @property
+    def board_T_camera(self) -> np.ndarray:
+        return np.linalg.inv(self.camera_T_board)
+
+    @property
+    def base_T_camera(self) -> np.ndarray:
+        return self.base_T_board @ np.linalg.inv(self.camera_T_board)
+
+    def board_to_camera_m(self, point_board_m: np.ndarray | tuple[float, float, float]) -> np.ndarray:
+        pt = np.asarray(point_board_m, dtype=float).reshape(3)
+        return self.camera_T_board[:3, :3] @ pt + self.camera_T_board[:3, 3]
+
+    def camera_to_board_m(self, point_camera_m: np.ndarray | tuple[float, float, float]) -> np.ndarray:
+        pt = np.asarray(point_camera_m, dtype=float).reshape(3)
+        inv_t = self.board_T_camera
+        return inv_t[:3, :3] @ pt + inv_t[:3, 3]
+
+    def board_to_robot_base_m(self, point_board_m: np.ndarray | tuple[float, float, float]) -> np.ndarray:
+        pt = np.asarray(point_board_m, dtype=float).reshape(3)
+        return self.base_T_board[:3, :3] @ pt + self.base_T_board[:3, 3]
+
+    def board_to_robot_base_mm(self, point_board_m: np.ndarray | tuple[float, float, float]) -> np.ndarray:
+        return self.board_to_robot_base_m(point_board_m) * 1000.0
+
+    def camera_to_robot_base_m(self, point_camera_m: np.ndarray | tuple[float, float, float]) -> np.ndarray:
+        pt = np.asarray(point_camera_m, dtype=float).reshape(3)
+        t_bc = self.base_T_camera
+        return t_bc[:3, :3] @ pt + t_bc[:3, 3]
+
+    def verify_point_consistency_m(self, point_board_m: np.ndarray | tuple[float, float, float]) -> float:
+        pt_cam = self.board_to_camera_m(point_board_m)
+        pt_base_via_cam = self.camera_to_robot_base_m(pt_cam)
+        pt_base_direct = self.board_to_robot_base_m(point_board_m)
+        err_m = float(np.linalg.norm(pt_base_via_cam - pt_base_direct))
+        if err_m > 1e-6:
+            raise SafetyFault(
+                f"Transform chain inconsistency for point {point_board_m}: {err_m:.2e} m"
+            )
+        return err_m
+
+
+def plan_supervised_dobot_move_dry_run(
+    image: np.ndarray,
+    camera_intrinsics,
+    board_layout_32,
+    workspace_config: DualDobotWorkspaceConfig,
+    *,
+    from_square: str,
+    to_square: str,
+    piece_symbol: str = "P",
+    arm_side: str = "left",
+    is_capture: bool = False,
+    capture_slot: str = "capture_0",
+    capture_slot_board_xyz_m: tuple[float, float, float] | None = None,
+    hover_clearance_z_mm: float = 45.0,
+    grasp_z_mm: float = 12.0,
+    min_safe_board_clearance_z_mm: float = 5.0,
+    open_gripper_percent: float = 100.0,
+    closed_gripper_percent: float = 35.0,
+    wrist_r_deg: float = 0.0,
+    timestamp_s: float = 0.0,
+    now_s: float | None = None,
+    max_age_s: float = 1.0,
+    allow_synthetic_fixture: bool = False,
+    obstacles: tuple[WorkspaceObstacle, ...] = (),
+    base_T_camera_extrinsic: np.ndarray | None = None,
+    commissioning_checklist: DobotCommissioningChecklist | None = None,
+    undistort_processor=None,
+) -> dict:
+    """Plan and dry-run verify a complete chess move (pickup, lift, transfer, placement, release) on DOBOT.
+
+    Enforces:
+      - Real physical motion is disabled (`hardware_commands = 0`, `physical_motion_locked = True`).
+      - Rejects synthetic camera intrinsics or robot workspace calibration unless `allow_synthetic_fixture=True`.
+      - Requires a localized 32-AprilTag chessboard with a valid 6-DOF `camera_T_board` pose.
+      - Validates `CameraBoardRobotTransformChain` (`camera -> board -> robot`), workspace reachability,
+        4-DOF inverse kinematics (`j1..j4` and `j3 - j2` coupling), board Z clearance, and obstacle clearance
+        across all pickup, lift, transfer, placement, and release waypoints and linear segments.
+      - Reports whether operator hardware authorization (`commissioning_checklist`) is ready or blocked.
+    """
+    from chess_robot_core import square_position
+    from .camera_pipeline import (
+        AprilTag32ChessboardLayout,
+        CameraIntrinsics,
+        CameraUndistortionProcessor,
+        _is_valid_algebraic_square_name,
+        localize_apriltag_32_chessboard,
+    )
+
+    if not isinstance(camera_intrinsics, CameraIntrinsics):
+        raise SafetyFault(
+            "NOT CALIBRATED: valid CameraIntrinsics is required for supervised DOBOT move planning"
+        )
+    if not isinstance(board_layout_32, AprilTag32ChessboardLayout):
+        raise SafetyFault(
+            "NOT CALIBRATED: valid AprilTag32ChessboardLayout is required for supervised DOBOT move planning"
+        )
+    if not _is_valid_algebraic_square_name(from_square):
+        raise SafetyFault(f"Invalid source chess square {from_square!r}")
+    if not _is_valid_algebraic_square_name(to_square):
+        raise SafetyFault(f"Invalid destination chess square {to_square!r}")
+    if from_square == to_square:
+        raise SafetyFault(f"Source and destination squares must differ, got {from_square!r}")
+    if arm_side not in ("left", "right"):
+        raise ValueError(f"arm_side must be 'left' or 'right', got {arm_side!r}")
+    if abs(float(wrist_r_deg)) > 1e-6:
+        raise SafetyFault(
+            "J4 LOCKOUT: non-zero wrist rotation (wrist_r_deg != 0) is locked out"
+        )
+    if not (0.0 <= float(closed_gripper_percent) < float(open_gripper_percent) <= 100.0):
+        raise SafetyFault(
+            f"Invalid gripper open/close percentages: closed={closed_gripper_percent}, open={open_gripper_percent}"
+        )
+
+    if not allow_synthetic_fixture:
+        if camera_intrinsics.provenance == "synthetic_test_fixture":
+            raise SafetyFault(
+                "SYNTHETIC CALIBRATION REJECTED: camera_intrinsics has provenance 'synthetic_test_fixture'; "
+                "real measured camera calibration is required"
+            )
+        if workspace_config.provenance == "synthetic_test_fixture":
+            raise SafetyFault(
+                "SYNTHETIC CALIBRATION REJECTED: workspace_config has provenance 'synthetic_test_fixture'; "
+                "real measured board-to-DOBOT calibration is required"
+            )
+
+    if float(grasp_z_mm) < float(min_safe_board_clearance_z_mm):
+        raise SafetyFault(
+            f"Unsafe grasp height {grasp_z_mm:.2f} mm < minimum safe board clearance "
+            f"{min_safe_board_clearance_z_mm:.2f} mm"
+        )
+    if float(hover_clearance_z_mm) <= float(grasp_z_mm):
+        raise SafetyFault(
+            f"hover_clearance_z_mm ({hover_clearance_z_mm:.2f} mm) must exceed grasp_z_mm ({grasp_z_mm:.2f} mm)"
+        )
+
+    t_base_board = workspace_config.require_arm_transform(arm_side)
+
+    # 1. Undistort frame and localize 32-AprilTag chessboard with 6-DOF solvePnP pose
+    proc = undistort_processor or CameraUndistortionProcessor(camera_intrinsics)
+    undist_frame = proc.undistort_frame(image)
+    board_obs = localize_apriltag_32_chessboard(
+        undist_frame,
+        board_layout_32,
+        intrinsics=camera_intrinsics,
+        undistort_processor=None,
+        timestamp_s=timestamp_s,
+        now_s=now_s,
+        max_age_s=max_age_s,
+    )
+    object.__setattr__(board_obs, "undistortion_applied", True)
+
+    if board_obs.camera_T_board is None:
+        raise SafetyFault(
+            "Cannot plan DOBOT move: 6-DOF board pose (camera_T_board) is unavailable"
+        )
+
+    chain = CameraBoardRobotTransformChain(
+        arm_side=arm_side,
+        camera_T_board=np.asarray(board_obs.camera_T_board, dtype=float),
+        base_T_board=t_base_board,
+        base_T_camera_extrinsic=base_T_camera_extrinsic,
+    )
+    height_sign = resolve_board_height_z_sign(chain.base_T_board, chain.camera_T_board)
+
+    bg = board_layout_32.board_geometry
+    hover_z_m = height_sign * float(hover_clearance_z_mm) / 1000.0
+    grasp_z_m = height_sign * float(grasp_z_mm) / 1000.0
+
+    def _loc_xy_m(loc: str) -> tuple[float, float]:
+        if loc.startswith("capture_"):
+            if capture_slot_board_xyz_m is not None:
+                return float(capture_slot_board_xyz_m[0]), float(capture_slot_board_xyz_m[1])
+            # Default calibrated capture tray slot offset beside file a/h
+            side_x = -4.75 * bg.square_size if arm_side == "left" else 4.75 * bg.square_size
+            return float(side_x), 0.0
+        bx, by, _ = square_position(loc, bg)
+        return float(bx), float(by)
+
+    transfer_specs: list[tuple[str, str, str]] = []
+    if is_capture:
+        transfer_specs.append((to_square, capture_slot, "captured_piece"))
+    transfer_specs.append((from_square, to_square, piece_symbol))
+
+    limits = DobotLimits(
+        tool_offset_r_mm=59.7,
+        tool_offset_z_mm=0.0,
+        radial_reach_mm=(110.0, 315.0),
+        z_bounds_mm=(-50.0, 160.0),
+    )
+    kin = DobotKinematics(limits)
+    arm_frame = f"{arm_side}_robot_base"
+
+    planned_stages: list[dict] = []
+    prev_board_pt: np.ndarray | None = None
+    prev_base_pt: np.ndarray | None = None
+
+    min_up_clearance_m = (float(min_safe_board_clearance_z_mm) * 0.7) / 1000.0 - 1e-6
+
+    for t_idx, (src_loc, dst_loc, p_sym) in enumerate(transfer_specs):
+        sx, sy = _loc_xy_m(src_loc)
+        dx, dy = _loc_xy_m(dst_loc)
+        if float(chain.board_to_robot_base_m((sx, sy, hover_z_m))[2]) <= float(
+            chain.board_to_robot_base_m((sx, sy, grasp_z_m))[2]
+        ):
+            raise SafetyFault(
+                f"Hover Z must be strictly above grasp Z in robot base frame for {src_loc}->{dst_loc}"
+            )
+        stage_defs = [
+            ("pickup_approach", (sx, sy, hover_z_m), float(open_gripper_percent)),
+            ("pickup_open_gripper", (sx, sy, hover_z_m), float(open_gripper_percent)),
+            ("pickup_descend", (sx, sy, grasp_z_m), float(open_gripper_percent)),
+            ("pickup_grasp", (sx, sy, grasp_z_m), float(closed_gripper_percent)),
+            ("lift", (sx, sy, hover_z_m), float(closed_gripper_percent)),
+            ("transfer", (dx, dy, hover_z_m), float(closed_gripper_percent)),
+            ("placement_lower", (dx, dy, grasp_z_m), float(closed_gripper_percent)),
+            ("release", (dx, dy, grasp_z_m), float(open_gripper_percent)),
+            ("retreat", (dx, dy, hover_z_m), float(open_gripper_percent)),
+        ]
+        for stg_name, (bx, by, bz), grip_pct in stage_defs:
+            pt_board_m = np.array([bx, by, bz], dtype=float)
+            chain.verify_point_consistency_m(pt_board_m)
+            pt_cam_m = chain.board_to_camera_m(pt_board_m)
+            surface_base_m = chain.board_to_robot_base_m(np.array([bx, by, 0.0], dtype=float))
+            pt_base_m = chain.board_to_robot_base_m(pt_board_m)
+            if float(pt_base_m[2] - surface_base_m[2]) < min_up_clearance_m:
+                raise SafetyFault(
+                    f"Unsafe robot base Z clearance at stage {stg_name} ({src_loc}->{dst_loc}): "
+                    f"delta_z={(pt_base_m[2] - surface_base_m[2]) * 1000.0:.2f} mm"
+                )
+            pt_base_mm = pt_base_m * 1000.0
+            tx_mm, ty_mm, tz_mm = (
+                float(pt_base_mm[0]),
+                float(pt_base_mm[1]),
+                float(pt_base_mm[2]),
+            )
+
+            limits.validate_cartesian_mm(tx_mm, ty_mm, tz_mm, 0.0)
+            j1_deg, j2_deg, j3_deg, j4_deg = kin.ik_mm(tx_mm, ty_mm, tz_mm, 0.0)
+            fk_x, fk_y, fk_z, _ = kin.fk_mm(j1_deg, j2_deg, j3_deg, j4_deg)
+            ik_fk_err_mm = math.sqrt(
+                (fk_x - tx_mm) ** 2 + (fk_y - ty_mm) ** 2 + (fk_z - tz_mm) ** 2
+            )
+            if ik_fk_err_mm > 1e-3:
+                raise SafetyFault(
+                    f"DOBOT IK/FK consistency check failed at stage {stg_name} ({src_loc}->{dst_loc}): {ik_fk_err_mm:.5f} mm"
+                )
+
+            _check_obstacles_clearance(
+                obstacles,
+                arm_frame=arm_frame,
+                pt_board_m=pt_board_m,
+                pt_base_m=pt_base_m,
+                prev_board_pt=prev_board_pt,
+                prev_base_pt=prev_base_pt,
+                height_sign=height_sign,
+            )
+
+            prev_board_pt = pt_board_m
+            prev_base_pt = pt_base_m
+
+            planned_stages.append(
+                {
+                    "stage_index": len(planned_stages),
+                    "transfer_index": t_idx,
+                    "stage": stg_name,
+                    "piece": p_sym,
+                    "source": src_loc,
+                    "destination": dst_loc,
+                    "gripper_percent": round(grip_pct, 1),
+                    "board_xyz_m": [round(float(v), 6) for v in pt_board_m],
+                    "camera_xyz_m": [round(float(v), 6) for v in pt_cam_m],
+                    "robot_base_xyz_mm": [
+                        round(tx_mm, 4),
+                        round(ty_mm, 4),
+                        round(tz_mm, 4),
+                    ],
+                    "joints_deg": [
+                        round(j1_deg, 4),
+                        round(j2_deg, 4),
+                        round(j3_deg, 4),
+                        round(j4_deg, 4),
+                    ],
+                    "ik_fk_error_mm": round(ik_fk_err_mm, 6),
+                }
+            )
+
+    checklist_ready = False
+    checklist_missing: list[str] = []
+    if commissioning_checklist is not None:
+        checklist_ready = bool(commissioning_checklist.all_passed)
+        checklist_missing = list(commissioning_checklist.missing_gates)
+    else:
+        checklist_missing = ["commissioning_checklist_not_provided"]
+
+    return {
+        "status": "SUPERVISED_DOBOT_MOVE_DRY_RUN_VERIFIED_MOTION_LOCKED",
+        "arm_side": arm_side,
+        "board_height_z_sign": float(height_sign),
+        "uci": f"{from_square}{to_square}",
+        "from_square": from_square,
+        "to_square": to_square,
+        "piece_symbol": piece_symbol,
+        "is_capture": bool(is_capture),
+        "stage_count": len(planned_stages),
+        "stages": planned_stages,
+        "transforms": {
+            "camera_T_board": [list(row) for row in chain.camera_T_board.tolist()],
+            f"base_{arm_side}_T_board": [list(row) for row in chain.base_T_board.tolist()],
+            f"base_{arm_side}_T_camera": [list(row) for row in chain.base_T_camera.tolist()],
+        },
+        "board_observation_summary": {
+            "detected_board_tag_count": len(board_obs.detected_board_tag_ids),
+            "missing_board_tag_count": len(board_obs.missing_board_tag_ids),
+            "reprojection_rmse_px": round(board_obs.reprojection_rmse_px, 4),
+            "pose_reprojection_rmse_px": (
+                round(board_obs.pose_reprojection_rmse_px, 4)
+                if board_obs.pose_reprojection_rmse_px is not None
+                else None
+            ),
+        },
+        "operator_authorization_readiness": {
+            "commissioning_all_gates_passed": checklist_ready,
+            "missing_gates": checklist_missing,
+            "physical_motion_enabled": False,
+        },
+        "safety_lockouts": {
+            "physical_motion_locked": True,
+            "requires_explicit_operator_go": True,
+            "allow_writes": False,
+            "serial_connections_opened": 0,
+            "hardware_commands": 0,
+        },
+        "hardware_commands": 0,
+    }
+

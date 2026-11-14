@@ -53,11 +53,14 @@ from chess_robot_hardware.dobot_adapter import (
     DualDobotPerceptionMapper,
     DualDobotWorkspaceConfig,
     MockDobotSerial,
+    ReadOnlySerialGuard,
+    SingleDobotCommissioningController,
     compute_checksum,
     decode_packet,
     discover_dobot_ports,
     encode_packet,
     resolve_dual_dobot_ports_from_records,
+    verify_dobot_port_serial,
 )
 from chess_robot_hardware.geometry import BoardCalibration
 from chess_robot_hardware.planning import PieceSpec, Planner
@@ -142,10 +145,82 @@ def test_dobot_alarm_bitmask_decoding():
     raw = bytearray(16)
     raw[0] = 0x01  # code 0x00
     raw[4] = 0x01  # code 0x20 (Plan/interpolation IK alarm)
+    raw[9] = 0x02  # code 0x49 = 73 (Parallelogram negative limit alarm)
     alarmed = DobotAlarmState.from_bytes(bytes(raw))
     assert alarmed.has_alarm
     assert 0x20 in alarmed.active_indices
+    assert 0x49 in alarmed.active_indices
     assert any("inverse kinematics" in d for d in alarmed.descriptions)
+    assert "Parallelogram negative limit alarm" in alarmed.descriptions
+
+
+def test_com5_controller_readonly_diagnostics_on_retracted_alarmed_arm():
+    ctrl = SingleDobotCommissioningController(connected_port="COM5")
+    assert ctrl.limits.command_timeout_s >= 10.0
+    sim = MockDobotSerial(
+        ctrl.limits,
+        initial_xyz_mm=(165.0, 0.0, 40.0),
+        initial_r_deg=0.0,
+        device_sn="DT1426010297",
+        device_version=(4, 0, 5),
+    )
+    # Match live COM5 retracted + parallelogram negative limit (0x49) state
+    sim.pose_mm_deg = [100.0023, 0.0, -11.5302, 0.0, 0.0, 7.7017, 81.3099, 0.0]
+    sim.alarm_bytes[9] = 0x02
+    guarded = ReadOnlySerialGuard(sim)
+
+    diag = ctrl.inspect_power_and_controller_status_readonly(guarded, clock=sim.clock)
+    assert diag["status"] == "READ_ONLY_CONTROLLER_DIAGNOSTICS_CAPTURED"
+    assert diag["eeprom_device_sn"] == "DT1426010297"
+    assert diag["firmware_version"] == "4.0.5"
+    assert diag["arm_ready"] is False
+    assert diag["active_alarm_indices"] == [0x49]
+    assert diag["active_alarm_descriptions"] == ["Parallelogram negative limit alarm"]
+    assert diag["pose_mm_deg"]["x_mm"] == pytest.approx(100.0023, abs=1e-3)
+    assert diag["pose_mm_deg"]["z_mm"] == pytest.approx(-11.5302, abs=1e-3)
+    assert len(diag["readiness_blockers"]) >= 3
+    assert diag["write_commands_sent"] == 0
+    assert diag["motion_commands_sent"] == 0
+    assert guarded.read_queries_sent == 10
+    assert guarded.blocked_writes == 0
+
+
+def test_com5_clear_alarms_blocks_on_limit_and_clears_when_safe():
+    ctrl = SingleDobotCommissioningController(connected_port="COM5")
+    sim_retracted = MockDobotSerial(
+        ctrl.limits, initial_xyz_mm=(165.0, 0.0, 40.0), initial_r_deg=0.0
+    )
+    sim_retracted.pose_mm_deg = [100.0023, 0.0, -11.5302, 0.0, 0.0, 7.7017, 81.3099, 0.0]
+    sim_retracted.alarm_bytes[9] = 0x02
+
+    with pytest.raises(SafetyFault, match="ALARM CLEAR BLOCKED"):
+        ctrl.clear_alarms_after_reposition(
+            sim_retracted, confirm_repositioned=True, clock=sim_retracted.clock
+        )
+
+    sim_safe = MockDobotSerial(
+        ctrl.limits, initial_xyz_mm=(165.0, 0.0, 40.0), initial_r_deg=0.0
+    )
+    sim_safe.alarm_bytes[9] = 0x02  # Latched alarm after manual free-space reposition
+    res = ctrl.clear_alarms_after_reposition(
+        sim_safe, confirm_repositioned=True, clock=sim_safe.clock
+    )
+    assert res["status"] == "ALARMS_CLEARED_ARM_READY"
+    assert res["active_alarms_before"] == [0x49]
+    assert res["active_alarms_after"] == []
+    assert res["arm_ready"] is True
+    assert res["motion_commands_sent"] == 0
+
+
+def test_verify_dobot_port_serial_rejects_mismatch():
+    records = [
+        {"device": "COM5", "serial_number": "598C001199"},
+        {"device": "COM6", "serial_number": "58E9040942"},
+    ]
+    rec = verify_dobot_port_serial("COM5", expected_serial="598C001199", port_records=records)
+    assert rec["serial_number"] == "598C001199"
+    with pytest.raises(SafetyFault, match="SERIAL MISMATCH"):
+        verify_dobot_port_serial("COM6", expected_serial="598C001199", port_records=records)
 
 
 @pytest.mark.parametrize(
@@ -203,12 +278,18 @@ def test_discover_dobot_ports_filters_usb_bridges(tmp_path, monkeypatch):
 
     # Port 0: Silicon Labs CP210x Dobot bridge (10c4:ea60)
     (dev / "ttyUSB0").write_text("")
-    (by_id / "usb-Silicon_Labs_CP2102_USB_to_UART_Bridge-if00").symlink_to(
-        "../../ttyUSB0"
-    )
+    usb0_link = by_id / "usb-Silicon_Labs_CP2102_USB_to_UART_Bridge-if00"
+    try:
+        usb0_link.symlink_to("../../ttyUSB0")
+    except OSError:
+        usb0_link.write_text("../../ttyUSB0", encoding="utf-8")
     # Port 1: Unrelated serial device
     (dev / "ttyACM0").write_text("")
-    (by_id / "usb-Generic_Mouse_Adapter-if00").symlink_to("../../ttyACM0")
+    acm0_link = by_id / "usb-Generic_Mouse_Adapter-if00"
+    try:
+        acm0_link.symlink_to("../../ttyACM0")
+    except OSError:
+        acm0_link.write_text("../../ttyACM0", encoding="utf-8")
 
     ports = discover_dobot_ports(dev_root=dev, sys_tty_root=sys_tty)
     assert len(ports) == 1
@@ -434,7 +515,12 @@ def test_cli_dobot_dry_run(tmp_path):
         ],
         capture_output=True,
         text=True,
-        env={"PATH": "/usr/bin"},
+        cwd=str(ROOT),
+        env={
+            **os.environ,
+            "PATH": "/usr/bin",
+            "PYTHONPATH": str(ROOT),
+        },
         timeout=25,
     )
     assert res.returncode == 0, res.stderr
@@ -810,7 +896,12 @@ def test_cli_verify_camera_headless_and_screenshot(tmp_path):
         ],
         capture_output=True,
         text=True,
-        env={"PATH": "/usr/bin"},
+        cwd=str(ROOT),
+        env={
+            **os.environ,
+            "PATH": "/usr/bin",
+            "PYTHONPATH": str(ROOT),
+        },
         timeout=25,
     )
     assert res.returncode == 0, res.stderr

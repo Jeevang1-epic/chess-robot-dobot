@@ -14,10 +14,13 @@
 # Python-generated files
 __pycache__/
 *.py[cod]
+*.egg-info/
 .egg-info/
 .pytest_cache/
+.pytest_tmp/
 
 # Local environment directories
 /.agents/
 /.codex/
 /.aws/
+/.vscode/

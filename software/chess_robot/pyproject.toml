@@ -7,7 +7,7 @@ name = "chess-robot-hardware"
 version = "0.1.0"
 description = "Offline chess manipulation and explicit SO-101 transport contracts"
 requires-python = ">=3.12"
-dependencies = ["chess==1.11.2", "chess-robot-core==0.1.0", "numpy==2.2.6", "scipy==1.15.3"]
+dependencies = ["chess>=1.11.2", "chess-robot-core>=0.1.0", "numpy>=2.2.0", "scipy>=1.15.0"]
 
 [project.optional-dependencies]
 test = ["pytest==8.4.2"]

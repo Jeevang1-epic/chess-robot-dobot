@@ -1,0 +1,509 @@
+{
+  "status": "CALIBRATED",
+  "calibration_complete": true,
+  "camera_id": "hikrobot_mv_ce050_30uc_00DA8639425",
+  "resolution_wh": [
+    2592,
+    1944
+  ],
+  "camera_matrix_K": [
+    [
+      5692.548363995461,
+      0.0,
+      1270.4772959877032
+    ],
+    [
+      0.0,
+      5727.803855187759,
+      1036.9001585564913
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "distortion_coeffs": [
+    0.037103927920045174,
+    -3.557443314304415,
+    -0.0034285298318313382,
+    -0.010690013191158275,
+    38.09243624099289
+  ],
+  "reprojection_error_px": 0.888493,
+  "observation_count": 29,
+  "provenance": "measured_calibrated",
+  "per_view_reprojection_errors_px": [
+    0.38663,
+    0.435743,
+    0.431874,
+    0.4376,
+    0.449215,
+    0.515036,
+    0.471941,
+    1.900022,
+    2.864194,
+    0.578859,
+    0.588025,
+    0.573146,
+    1.78649,
+    0.454693,
+    0.471162,
+    0.863619,
+    0.448285,
+    0.406297,
+    0.484409,
+    0.871186,
+    0.49838,
+    0.353152,
+    0.469205,
+    0.470264,
+    0.580517,
+    0.334918,
+    0.365626,
+    0.756479,
+    0.983726
+  ],
+  "per_view_extrinsics": [
+    {
+      "view_index": 0,
+      "rvec_rad": [
+        -0.0403,
+        -0.303237,
+        0.285631
+      ],
+      "tvec": [
+        -182.40585,
+        -194.140898,
+        1278.699105
+      ],
+      "reprojection_error_px": 0.38663,
+      "source_image": "calib_000_frame_0000.png"
+    },
+    {
+      "view_index": 1,
+      "rvec_rad": [
+        -0.03766,
+        -0.306015,
+        0.248561
+      ],
+      "tvec": [
+        -183.412728,
+        -188.293696,
+        1277.132433
+      ],
+      "reprojection_error_px": 0.435743,
+      "source_image": "calib_001_frame_0008.png"
+    },
+    {
+      "view_index": 2,
+      "rvec_rad": [
+        -0.03414,
+        -0.301448,
+        0.23215
+      ],
+      "tvec": [
+        -183.687996,
+        -185.328038,
+        1278.614495
+      ],
+      "reprojection_error_px": 0.431874,
+      "source_image": "calib_002_frame_0009.png"
+    },
+    {
+      "view_index": 3,
+      "rvec_rad": [
+        -0.032856,
+        -0.301306,
+        0.220965
+      ],
+      "tvec": [
+        -182.663727,
+        -185.084514,
+        1279.046493
+      ],
+      "reprojection_error_px": 0.4376,
+      "source_image": "calib_003_frame_0010.png"
+    },
+    {
+      "view_index": 4,
+      "rvec_rad": [
+        -0.02264,
+        -0.298677,
+        0.145583
+      ],
+      "tvec": [
+        -168.255557,
+        -185.221152,
+        1284.392528
+      ],
+      "reprojection_error_px": 0.449215,
+      "source_image": "calib_004_frame_0011.png"
+    },
+    {
+      "view_index": 5,
+      "rvec_rad": [
+        -0.038057,
+        -0.297343,
+        0.183579
+      ],
+      "tvec": [
+        -148.670092,
+        -178.951517,
+        1291.523704
+      ],
+      "reprojection_error_px": 0.515036,
+      "source_image": "calib_005_frame_0014.png"
+    },
+    {
+      "view_index": 6,
+      "rvec_rad": [
+        -0.028881,
+        -0.297386,
+        0.179193
+      ],
+      "tvec": [
+        -145.088824,
+        -177.76447,
+        1291.543706
+      ],
+      "reprojection_error_px": 0.471941,
+      "source_image": "calib_006_frame_0015.png"
+    },
+    {
+      "view_index": 7,
+      "rvec_rad": [
+        -0.013891,
+        -0.29697,
+        0.128516
+      ],
+      "tvec": [
+        -152.42567,
+        -183.384164,
+        1291.338629
+      ],
+      "reprojection_error_px": 1.900022,
+      "source_image": "calib_007_frame_0018.png"
+    },
+    {
+      "view_index": 8,
+      "rvec_rad": [
+        -0.027068,
+        0.020451,
+        0.280884
+      ],
+      "tvec": [
+        -124.10168,
+        -199.404202,
+        1210.76846
+      ],
+      "reprojection_error_px": 2.864194,
+      "source_image": "calib_010_frame_0021.png"
+    },
+    {
+      "view_index": 9,
+      "rvec_rad": [
+        -0.022345,
+        -0.29851,
+        0.121532
+      ],
+      "tvec": [
+        -168.420907,
+        -162.611477,
+        1284.538706
+      ],
+      "reprojection_error_px": 0.578859,
+      "source_image": "calib_027_frame_0039.png"
+    },
+    {
+      "view_index": 10,
+      "rvec_rad": [
+        -0.032033,
+        -0.306046,
+        0.12072
+      ],
+      "tvec": [
+        -165.001075,
+        -159.938245,
+        1283.026113
+      ],
+      "reprojection_error_px": 0.588025,
+      "source_image": "calib_028_frame_0041.png"
+    },
+    {
+      "view_index": 11,
+      "rvec_rad": [
+        -0.015074,
+        -0.295161,
+        0.058508
+      ],
+      "tvec": [
+        -138.105491,
+        -137.555688,
+        1294.299674
+      ],
+      "reprojection_error_px": 0.573146,
+      "source_image": "calib_029_frame_0042.png"
+    },
+    {
+      "view_index": 12,
+      "rvec_rad": [
+        0.072874,
+        0.176987,
+        -0.172514
+      ],
+      "tvec": [
+        -75.39539,
+        -110.691663,
+        1289.106433
+      ],
+      "reprojection_error_px": 1.78649,
+      "source_image": "calib_032_frame_0049.png"
+    },
+    {
+      "view_index": 13,
+      "rvec_rad": [
+        0.024913,
+        -0.291887,
+        -0.225139
+      ],
+      "tvec": [
+        -222.351525,
+        -42.010776,
+        1268.448679
+      ],
+      "reprojection_error_px": 0.454693,
+      "source_image": "calib_034_frame_0071.png"
+    },
+    {
+      "view_index": 14,
+      "rvec_rad": [
+        -0.203569,
+        -0.240712,
+        1.33376
+      ],
+      "tvec": [
+        -27.195498,
+        -88.827753,
+        1327.748081
+      ],
+      "reprojection_error_px": 0.471162,
+      "source_image": "calib_035_frame_0072.png"
+    },
+    {
+      "view_index": 15,
+      "rvec_rad": [
+        -0.002684,
+        -0.289074,
+        -0.219255
+      ],
+      "tvec": [
+        -211.056625,
+        -42.221285,
+        1276.89983
+      ],
+      "reprojection_error_px": 0.863619,
+      "source_image": "calib_036_frame_0073.png"
+    },
+    {
+      "view_index": 16,
+      "rvec_rad": [
+        -0.208707,
+        -0.236465,
+        1.366506
+      ],
+      "tvec": [
+        -1.2691,
+        -96.301967,
+        1336.117237
+      ],
+      "reprojection_error_px": 0.448285,
+      "source_image": "calib_037_frame_0074.png"
+    },
+    {
+      "view_index": 17,
+      "rvec_rad": [
+        0.00819,
+        -0.294693,
+        -0.138125
+      ],
+      "tvec": [
+        -188.717789,
+        -64.279004,
+        1278.480981
+      ],
+      "reprojection_error_px": 0.406297,
+      "source_image": "calib_038_frame_0075.png"
+    },
+    {
+      "view_index": 18,
+      "rvec_rad": [
+        -0.020719,
+        -0.29794,
+        0.06657
+      ],
+      "tvec": [
+        -160.163788,
+        -51.494945,
+        1285.919071
+      ],
+      "reprojection_error_px": 0.484409,
+      "source_image": "calib_039_frame_0076.png"
+    },
+    {
+      "view_index": 19,
+      "rvec_rad": [
+        0.007343,
+        -0.30448,
+        0.07218
+      ],
+      "tvec": [
+        -160.041363,
+        -49.776959,
+        1280.6148
+      ],
+      "reprojection_error_px": 0.871186,
+      "source_image": "calib_040_frame_0080.png"
+    },
+    {
+      "view_index": 20,
+      "rvec_rad": [
+        -0.00486,
+        -0.297267,
+        -0.008004
+      ],
+      "tvec": [
+        -177.354224,
+        -66.412437,
+        1290.449187
+      ],
+      "reprojection_error_px": 0.49838,
+      "source_image": "calib_041_frame_0081.png"
+    },
+    {
+      "view_index": 21,
+      "rvec_rad": [
+        -0.178056,
+        -0.150595,
+        1.484757
+      ],
+      "tvec": [
+        3.74089,
+        -101.815816,
+        1309.352711
+      ],
+      "reprojection_error_px": 0.353152,
+      "source_image": "calib_042_frame_0082.png"
+    },
+    {
+      "view_index": 22,
+      "rvec_rad": [
+        -0.176851,
+        -0.125713,
+        1.494092
+      ],
+      "tvec": [
+        9.261056,
+        -98.340074,
+        1305.096526
+      ],
+      "reprojection_error_px": 0.469205,
+      "source_image": "calib_043_frame_0083.png"
+    },
+    {
+      "view_index": 23,
+      "rvec_rad": [
+        -0.16898,
+        -0.116228,
+        1.507749
+      ],
+      "tvec": [
+        10.989699,
+        -93.13222,
+        1299.506736
+      ],
+      "reprojection_error_px": 0.470264,
+      "source_image": "calib_044_frame_0085.png"
+    },
+    {
+      "view_index": 24,
+      "rvec_rad": [
+        -0.06011,
+        -0.247125,
+        0.148574
+      ],
+      "tvec": [
+        -238.778686,
+        -110.314706,
+        1260.102209
+      ],
+      "reprojection_error_px": 0.580517,
+      "source_image": "calib_045_frame_0090.png"
+    },
+    {
+      "view_index": 25,
+      "rvec_rad": [
+        -0.041197,
+        -0.228947,
+        0.147292
+      ],
+      "tvec": [
+        -227.674104,
+        -91.174343,
+        1257.727469
+      ],
+      "reprojection_error_px": 0.334918,
+      "source_image": "calib_046_frame_0091.png"
+    },
+    {
+      "view_index": 26,
+      "rvec_rad": [
+        -0.042274,
+        -0.225853,
+        0.156053
+      ],
+      "tvec": [
+        -227.382989,
+        -87.931283,
+        1255.289894
+      ],
+      "reprojection_error_px": 0.365626,
+      "source_image": "calib_047_frame_0092.png"
+    },
+    {
+      "view_index": 27,
+      "rvec_rad": [
+        -0.033969,
+        -0.229653,
+        0.120032
+      ],
+      "tvec": [
+        -232.735087,
+        -90.828212,
+        1263.092149
+      ],
+      "reprojection_error_px": 0.756479,
+      "source_image": "calib_048_frame_0093.png"
+    },
+    {
+      "view_index": 28,
+      "rvec_rad": [
+        -0.064744,
+        -0.196117,
+        0.093799
+      ],
+      "tvec": [
+        -222.044141,
+        -104.637323,
+        1250.10572
+      ],
+      "reprojection_error_px": 0.983726,
+      "source_image": "calib_049_frame_0094.png"
+    }
+  ],
+  "chessboard_pattern_wh": [
+    7,
+    7
+  ],
+  "square_size_mm": 34.875
+}
