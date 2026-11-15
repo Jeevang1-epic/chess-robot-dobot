@@ -618,6 +618,34 @@ def _opencv_detect_apriltag_36h11(gray_u8: np.ndarray):
         except Exception:
             pass
 
+    # Thin-line clutter recovery passes: pencil marks / tape edges touching a tag's quiet zone
+    # break the black-border contour. A grey closing (5x5, then 7x7) removes dark lines thinner
+    # than the kernel while keeping the >= 8 px tag cells. Recovery only (IDs not already found);
+    # corners are re-refined on the ORIGINAL image so the closing never biases pose geometry.
+    if hasattr(cv2, "morphologyEx"):
+        for k_close in (5, 7):
+            try:
+                closed_u8 = cv2.morphologyEx(
+                    gray_u8, cv2.MORPH_CLOSE, np.ones((k_close, k_close), np.uint8)
+                )
+                c_cl, ids_cl, _ = _opencv_detect_apriltag_36h11_single_pass(closed_u8)
+                if ids_cl is None:
+                    continue
+                keep_c, keep_i = [], []
+                crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.01)
+                for c, mid in zip(c_cl, ids_cl.flatten()):
+                    if int(mid) in seen_ids:
+                        continue
+                    pts = np.asarray(c, dtype=np.float32).reshape(-1, 1, 2).copy()
+                    if hasattr(cv2, "cornerSubPix"):
+                        cv2.cornerSubPix(gray_u8, pts, (3, 3), (-1, -1), crit)
+                    keep_c.append(pts.reshape(1, 4, 2))
+                    keep_i.append(int(mid))
+                if keep_i:
+                    _MergePassResults(tuple(keep_c), np.array(keep_i, dtype=np.int32).reshape(-1, 1))
+            except Exception:
+                pass
+
     if not merged_ids:
         return (), None, rejected
     return tuple(merged_corners), np.array(merged_ids, dtype=np.int32).reshape(-1, 1), rejected
@@ -7104,13 +7132,28 @@ class AprilTag32PieceRegistry:
         default_tag_height_mm: float = 0.0,
         exclude_tag_ids: frozenset[int] | set[int] | tuple[int, ...] = (),
     ) -> "AprilTag32PieceRegistry":
-        """Create standard 32-piece registry using tag IDs 32..63 (White 32..47 on ranks 1..2, Black 48..63 on ranks 7..8)."""
+        """Create the standard 32-piece registry on the reserved piece-tag block 100..131.
+
+        White 100..115 (ranks 1..2), Black 116..131 (ranks 7..8). The block is disjoint from
+        printed-board tags 0..31 and external anchors 40..43 (see `piece_identity.py`). A
+        requested exclusion that overlaps the block is a hard SafetyFault: silently dropping
+        pieces (the former 32..63 default lost a2..d2 under anchors 40..43) is not allowed.
+        Note: this fixed square->ID layout is a convenience for synthetic tests; live play
+        binds identities from the observed start position (`discover_piece_identities`).
+        """
         excl = {int(x) for x in exclude_tag_ids}
+        first_id = 100
+        overlap = sorted(excl & set(range(first_id, first_id + 32)))
+        if overlap:
+            raise SafetyFault(
+                f"Marker role conflict: excluded/reserved tag IDs {overlap} overlap the default "
+                f"32-piece tag block {first_id}..{first_id + 31}"
+            )
         back_rank_white = ["R", "N", "B", "Q", "K", "B", "N", "R"]
         back_rank_black = ["r", "n", "b", "q", "k", "b", "n", "r"]
         specs: dict[int, AprilTag32PieceSpec] = {}
-        tid = 32
-        # White rank 1 (a1..h1): 32..39
+        tid = first_id
+        # White rank 1 (a1..h1): 100..107
         for f_idx, f in enumerate("abcdefgh"):
             specs[tid] = AprilTag32PieceSpec(
                 tag_id=tid,
@@ -7119,7 +7162,7 @@ class AprilTag32PieceRegistry:
                 tag_height_mm=default_tag_height_mm,
             )
             tid += 1
-        # White rank 2 (a2..h2): 40..47
+        # White rank 2 (a2..h2): 108..115
         for f in "abcdefgh":
             specs[tid] = AprilTag32PieceSpec(
                 tag_id=tid,
@@ -7128,7 +7171,7 @@ class AprilTag32PieceRegistry:
                 tag_height_mm=default_tag_height_mm,
             )
             tid += 1
-        # Black rank 7 (a7..h7): 48..55
+        # Black rank 7 (a7..h7): 116..123
         for f in "abcdefgh":
             specs[tid] = AprilTag32PieceSpec(
                 tag_id=tid,
@@ -7137,7 +7180,7 @@ class AprilTag32PieceRegistry:
                 tag_height_mm=default_tag_height_mm,
             )
             tid += 1
-        # Black rank 8 (a8..h8): 56..63
+        # Black rank 8 (a8..h8): 124..131
         for f_idx, f in enumerate("abcdefgh"):
             specs[tid] = AprilTag32PieceSpec(
                 tag_id=tid,
@@ -7146,8 +7189,6 @@ class AprilTag32PieceRegistry:
                 tag_height_mm=default_tag_height_mm,
             )
             tid += 1
-        if excl:
-            specs = {k: v for k, v in specs.items() if k not in excl}
         return cls(pieces_by_tag_id=specs)
 
     @classmethod
@@ -7596,6 +7637,93 @@ class AprilTagBoardAndPieceTracker:
         err = np.linalg.norm(reproj_uv - corners_uv, axis=1)
         return float(math.sqrt(float(np.mean(err ** 2))))
 
+    def _localize_board_for_frame(
+        self,
+        work_img: np.ndarray,
+        all_markers,
+        *,
+        timestamp_s: float,
+        f_idx: int,
+        reject_unregistered_tags: bool = True,
+    ) -> tuple["AprilTag32BoardObservation", bool, str]:
+        """Localize the board for one frame (printed tags, external anchors, or cached reference).
+
+        Returns `(board_obs, using_cached_board, board_localization_source)`.
+        """
+        is_plain_mode = self._resolved_board_mode == "plain_external_anchors"
+        using_cached_board = False
+        if is_plain_mode:
+            assert self.external_anchor_registration is not None
+            board_localization_source = "external_anchors"
+            try:
+                board_obs = localize_board_from_external_anchors(
+                    work_img,
+                    self.external_anchor_registration,
+                    intrinsics=self.intrinsics,
+                    undistortion_applied=(self.undistort_processor is not None),
+                    timestamp_s=timestamp_s,
+                    frame_index=f_idx,
+                    pre_detected_markers=all_markers,
+                    board_layout=self.layout,
+                )
+                self._last_board_obs = board_obs
+            except SafetyFault:
+                if self._last_board_obs is None:
+                    raise
+                board_obs = self._last_board_obs
+                using_cached_board = True
+                board_localization_source = "cached_board_reference"
+        else:
+            board_localization_source = "board_tags_32"
+            detected_board_count_in_markers = sum(
+                1 for m in all_markers if int(m.marker_id) in APRILTAG_32_BOARD_TAG_IDS
+            )
+            try:
+                board_obs = localize_apriltag_32_chessboard(
+                    work_img,
+                    self.layout,
+                    intrinsics=self.intrinsics,
+                    undistort_processor=None,  # already undistorted if processor present
+                    timestamp_s=timestamp_s,
+                    frame_index=f_idx,
+                    min_detected_board_tags=self.min_board_tags_during_play,
+                    require_both_rank_bands=self.require_both_rank_bands,
+                    reject_unregistered_non_board_tags=reject_unregistered_tags,
+                    pre_detected_markers=(
+                        all_markers if detected_board_count_in_markers == 32 else None
+                    ),
+                )
+                self._last_board_obs = board_obs
+            except SafetyFault:
+                board_obs = None
+                if (
+                    self.use_anchor_fallback
+                    and self.external_anchor_registration is not None
+                ):
+                    try:
+                        board_obs = localize_board_from_external_anchors(
+                            work_img,
+                            self.external_anchor_registration,
+                            intrinsics=self.intrinsics,
+                            undistortion_applied=(self.undistort_processor is not None),
+                            timestamp_s=timestamp_s,
+                            frame_index=f_idx,
+                            pre_detected_markers=all_markers,
+                            board_layout=self.layout,
+                        )
+                        self._last_board_obs = board_obs
+                        board_localization_source = "external_anchors"
+                    except SafetyFault:
+                        board_obs = None
+                if board_obs is None:
+                    if self._last_board_obs is None:
+                        raise
+                    board_obs = self._last_board_obs
+                    using_cached_board = True
+                    board_localization_source = "cached_board_reference"
+
+        return board_obs, using_cached_board, board_localization_source
+
     def process_frame(
         self,
         image: np.ndarray,
@@ -7728,76 +7856,13 @@ class AprilTagBoardAndPieceTracker:
                     self.piece_registry = AprilTag32PieceRegistry(pieces_by_tag_id=updated_pieces)
                 self._auto_detected_piece_tag_id = mid
 
-        using_cached_board = False
-        if is_plain_mode:
-            assert self.external_anchor_registration is not None
-            board_localization_source = "external_anchors"
-            try:
-                board_obs = localize_board_from_external_anchors(
-                    work_img,
-                    self.external_anchor_registration,
-                    intrinsics=self.intrinsics,
-                    undistortion_applied=(self.undistort_processor is not None),
-                    timestamp_s=timestamp_s,
-                    frame_index=f_idx,
-                    pre_detected_markers=all_markers,
-                    board_layout=self.layout,
-                )
-                self._last_board_obs = board_obs
-            except SafetyFault:
-                if self._last_board_obs is None:
-                    raise
-                board_obs = self._last_board_obs
-                using_cached_board = True
-                board_localization_source = "cached_board_reference"
-        else:
-            board_localization_source = "board_tags_32"
-            detected_board_count_in_markers = sum(
-                1 for m in all_markers if int(m.marker_id) in APRILTAG_32_BOARD_TAG_IDS
-            )
-            try:
-                board_obs = localize_apriltag_32_chessboard(
-                    work_img,
-                    self.layout,
-                    intrinsics=self.intrinsics,
-                    undistort_processor=None,  # already undistorted if processor present
-                    timestamp_s=timestamp_s,
-                    frame_index=f_idx,
-                    min_detected_board_tags=self.min_board_tags_during_play,
-                    require_both_rank_bands=self.require_both_rank_bands,
-                    reject_unregistered_non_board_tags=reject_unregistered_tags,
-                    pre_detected_markers=(
-                        all_markers if detected_board_count_in_markers == 32 else None
-                    ),
-                )
-                self._last_board_obs = board_obs
-            except SafetyFault:
-                board_obs = None
-                if (
-                    self.use_anchor_fallback
-                    and self.external_anchor_registration is not None
-                ):
-                    try:
-                        board_obs = localize_board_from_external_anchors(
-                            work_img,
-                            self.external_anchor_registration,
-                            intrinsics=self.intrinsics,
-                            undistortion_applied=(self.undistort_processor is not None),
-                            timestamp_s=timestamp_s,
-                            frame_index=f_idx,
-                            pre_detected_markers=all_markers,
-                            board_layout=self.layout,
-                        )
-                        self._last_board_obs = board_obs
-                        board_localization_source = "external_anchors"
-                    except SafetyFault:
-                        board_obs = None
-                if board_obs is None:
-                    if self._last_board_obs is None:
-                        raise
-                    board_obs = self._last_board_obs
-                    using_cached_board = True
-                    board_localization_source = "cached_board_reference"
+        board_obs, using_cached_board, board_localization_source = self._localize_board_for_frame(
+            work_img,
+            all_markers,
+            timestamp_s=timestamp_s,
+            f_idx=f_idx,
+            reject_unregistered_tags=reject_unregistered_tags,
+        )
 
         ext_anchor_obs: tuple[ExternalAnchorMeasurement, ...] = ()
         if self.external_anchor_tag_ids:
@@ -9809,6 +9874,303 @@ def register_plain_chessboard_external_anchors(
         measured_anchor_coords_mm=measured_anchor_coords_mm,
         output_json_path=output_json_path,
     )
+
+
+MIDDLE_RANK_INNER_CORNER_PATTERN = (7, 3)
+
+
+def detect_middle_rank_inner_corners(gray_u8: np.ndarray) -> np.ndarray | None:
+    """Detect the 7x3 inner-corner grid of chess ranks 3..6 (rank borders 3|4, 4|5, 5|6).
+
+    This is the only fully visible 8x4 checker block when all 32 pieces stand on ranks
+    1, 2, 7 and 8. Returns (21, 2) image points in OpenCV row-major order, or None.
+    """
+    if cv2 is None:
+        return None
+    g = np.asarray(gray_u8)
+    if g.ndim == 3:
+        g = cv2.cvtColor(g, cv2.COLOR_BGR2GRAY)
+    g = g.astype(np.uint8)
+    if hasattr(cv2, "findChessboardCornersSB"):
+        flags = getattr(cv2, "CALIB_CB_EXHAUSTIVE", 0) | getattr(cv2, "CALIB_CB_ACCURACY", 0)
+        ok, c = cv2.findChessboardCornersSB(g, MIDDLE_RANK_INNER_CORNER_PATTERN, flags)
+        if ok and c is not None and len(c) == 21:
+            return np.asarray(c, dtype=float).reshape(21, 2)
+    ok, c = cv2.findChessboardCorners(
+        g,
+        MIDDLE_RANK_INNER_CORNER_PATTERN,
+        cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE,
+    )
+    if ok and c is not None and len(c) == 21:
+        crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.01)
+        c = cv2.cornerSubPix(g, c.astype(np.float32), (5, 5), (-1, -1), crit)
+        return np.asarray(c, dtype=float).reshape(21, 2)
+    return None
+
+
+def _middle_rank_object_points_m(sq_m: float, file_sign: float, rank_sign: float) -> np.ndarray:
+    """Board-frame (x a->h, y rank1->rank8, z up) points for the 7x3 grid in OpenCV order."""
+    pts = []
+    for j in range(3):
+        for i in range(7):
+            pts.append([file_sign * (i - 3) * sq_m, rank_sign * (j - 1) * sq_m, 0.0])
+    return np.asarray(pts, dtype=float)
+
+
+def register_external_anchors_from_middle_ranks(
+    frames: list[tuple[np.ndarray, float, int]] | tuple[tuple[np.ndarray, float, int], ...],
+    *,
+    board_width_mm: float,
+    anchor_layout: ExternalAnchorLayout,
+    intrinsics: CameraIntrinsics,
+    undistort_processor: CameraUndistortionProcessor | None = None,
+    orientation_tag_ranks: dict[int, int],
+    min_orientation_tags: int = 8,
+    min_orientation_agreement: float = 0.9,
+    min_square_contrast: float = 30.0,
+    thickness_mm: float = 10.0,
+    require_anchors_outside_board: bool = True,
+    max_tag_size_error_mm: float = 4.0,
+    max_cross_validation_error_mm: float = 4.0,
+    max_reprojection_error_px: float = 10.0,
+    output_json_path: Path | str | None = None,
+) -> tuple[ExternalAnchorRegistration, dict]:
+    """Register external anchors relative to the board WITHOUT clearing the pieces.
+
+    Uses the 21 inner corners of the visible ranks 3..6. The 0/180-degree ambiguity of that
+    grid is resolved from where tags with a declared start rank (`orientation_tag_ranks`,
+    e.g. the printed piece-tag manifest) actually stand; mirrored (left-handed) poses are
+    rejected by requiring the camera above the board (+z). The light/dark parity of the 32
+    middle squares (a1 dark) is checked, which also catches a one-square grid shift.
+    Returns `(registration, diagnostics)`.
+    """
+    if not frames:
+        raise SafetyFault("Cannot register external anchors with zero frames")
+    if intrinsics is None:
+        raise SafetyFault("Middle-rank anchor registration requires calibrated intrinsics")
+    bw_mm = float(board_width_mm)
+    if not math.isfinite(bw_mm) or bw_mm <= 0.0:
+        raise SafetyFault(f"board_width_mm must be finite and positive, got {board_width_mm!r}")
+    sq_mm = bw_mm / 8.0
+    sq_m = sq_mm / 1000.0
+    undist = undistort_processor or CameraUndistortionProcessor(intrinsics)
+    layout_with_anchors = AprilTag32ChessboardLayout(
+        board_width_mm=bw_mm,
+        square_size_mm=sq_mm,
+        tag_size_mm=min(float(anchor_layout.tag_size_mm), sq_mm),
+        thickness_mm=float(thickness_mm),
+        external_anchor_tag_ids=frozenset(anchor_layout.anchor_tag_ids),
+    )
+    k_mat = np.asarray(intrinsics.camera_matrix_K, dtype=np.float64)
+    zero_d = np.zeros(5, dtype=np.float64)
+
+    per_anchor_samples: dict[int, list[ExternalAnchorMeasurement]] = {
+        aid: [] for aid in anchor_layout.anchor_tag_ids
+    }
+    last_meas_map: dict[int, ExternalAnchorMeasurement] = {}
+    board_pose_rmses: list[float] = []
+    last_obj = last_img = last_cam_t_board = None
+    frame_diag: list[dict] = []
+    a1_uv_per_frame: list[tuple[float, float]] = []
+
+    for img, ts_s, f_idx in frames:
+        work = undist.undistort_frame(np.asarray(img))
+        gray = work if work.ndim == 2 else cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
+        corners = detect_middle_rank_inner_corners(gray)
+        if corners is None:
+            frame_diag.append({"frame_index": int(f_idx), "status": "middle_rank_grid_not_found"})
+            continue
+        markers = detect_apriltag_36h11_markers(work)
+        centers = {int(m.marker_id): m.center_uv for m in markers}
+
+        # Hypotheses: 4 sign combos; keep right-handed (camera above board) ones, then vote.
+        hyps = []
+        for fs, rs in ((1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)):
+            obj = _middle_rank_object_points_m(sq_m, fs, rs)
+            rvec, tvec, cam_t_board_h, rmse = _safe_pnp(obj, corners, intrinsics, max_reprojection_error_px)
+            if cam_t_board_h is None:
+                continue
+            t = np.asarray(cam_t_board_h, dtype=float)
+            cam_z = float((-t[:3, :3].T @ t[:3, 3])[2])
+            if cam_z <= 0.0:
+                continue  # mirrored / camera below board
+            h_i2b = estimate_homography(corners, obj[:, :2])
+            agree = total = 0
+            for tid, rank in orientation_tag_ranks.items():
+                if int(tid) not in centers:
+                    continue
+                y_m = project_points_2d(h_i2b, np.asarray([centers[int(tid)]], dtype=float))[0][1]
+                rank_f = y_m / sq_m + 4.5  # 1-based fractional rank at board level
+                total += 1
+                # +-1 rank tolerates tag-height parallax (< ~0.4 square) but rejects a flipped
+                # board and a grid shifted by whole ranks (same colour parity at 2-rank shifts).
+                agree += int(abs(rank_f - int(rank)) <= 1.0)
+            hyps.append((agree, total, fs, rs, obj, rvec, tvec, cam_t_board_h, rmse, h_i2b))
+        if not hyps:
+            frame_diag.append({"frame_index": int(f_idx), "status": "no_right_handed_pose"})
+            continue
+        hyps.sort(key=lambda h: (-h[0], h[2] < 0))
+        agree, total, fs, rs, obj, rvec, tvec, cam_t_board_h, rmse, h_i2b = hyps[0]
+        if total < int(min_orientation_tags):
+            # Too little evidence in this frame (hand, warm-up frame): skip it, never guess.
+            frame_diag.append({
+                "frame_index": int(f_idx),
+                "status": "orientation_evidence_insufficient",
+                "reference_tags_visible": int(total),
+            })
+            continue
+        if agree / float(total) < float(min_orientation_agreement):
+            raise SafetyFault(
+                f"Orientation unresolved: {agree}/{total} reference tags agree with the best "
+                "a1 hypothesis; the physical start position contradicts the declared manifest"
+            )
+        # Square-colour parity on ranks 3..6 (a1 dark => (file+rank) even is dark).
+        dark_vals, light_vals = [], []
+        h_b2i = estimate_homography(obj[:, :2], corners)
+        for f in range(8):
+            for r in range(2, 6):
+                cx, cy = (f - 3.5) * sq_m, (r - 3.5) * sq_m
+                u, v = project_points_2d(h_b2i, np.asarray([[cx, cy]], dtype=float))[0]
+                u2, v2 = project_points_2d(h_b2i, np.asarray([[cx + sq_m, cy]], dtype=float))[0]
+                half = max(2, int(0.2 * math.hypot(u2 - u, v2 - v)))
+                ui, vi = int(round(u)), int(round(v))
+                patch = gray[max(0, vi - half): vi + half + 1, max(0, ui - half): ui + half + 1]
+                if patch.size == 0:
+                    continue
+                (dark_vals if (f + r) % 2 == 0 else light_vals).append(float(np.median(patch)))
+        contrast = (float(np.mean(light_vals)) - float(np.mean(dark_vals))) if dark_vals and light_vals else 0.0
+        if contrast < float(min_square_contrast):
+            raise SafetyFault(
+                f"Square colour parity check failed (light-dark = {contrast:.1f} < {min_square_contrast}); "
+                "grid may be shifted by one square or the board printing is non-standard (a1 must be dark)"
+            )
+
+        cam_t_board = cam_t_board_h
+        loc = BoardLocalization(
+            marker_centers_uv={"plain_center": tuple(float(x) for x in corners.mean(axis=0))},  # type: ignore[arg-type]
+            h_board_to_image=h_b2i,
+            h_image_to_board=h_i2b,
+            max_reprojection_error_m=0.003,
+        )
+        all_64 = {
+            f"{fl}{rk}": square_to_image_uv(loc, layout_with_anchors.board_geometry, f"{fl}{rk}")
+            for fl in "abcdefgh"
+            for rk in "12345678"
+        }
+        obs = AprilTag32BoardObservation(
+            timestamp_s=float(ts_s),
+            frame_index=int(f_idx),
+            marker_family="tag36h11",
+            stage="plain_chessboard_middle_ranks_21_corners",
+            expected_board_tag_ids=APRILTAG_32_BOARD_TAG_IDS,
+            detected_board_tag_ids=(),
+            missing_board_tag_ids=APRILTAG_32_BOARD_TAG_IDS,
+            non_board_piece_or_other_tag_ids=(),
+            square_by_tag_id={},
+            tag_id_by_square={},
+            tag_centers_uv={},
+            tag_orientations_deg={},
+            circular_mean_orientation_deg=0.0,
+            max_orientation_deviation_deg=0.0,
+            orientation_verified=True,
+            localization=loc,
+            reprojection_rmse_px=float(rmse),
+            max_reprojection_error_px=float(rmse),
+            per_tag_reprojection_error_px={},
+            per_tag_reprojection_error_mm={},
+            all_64_squares_uv=all_64,
+            undistortion_applied=True,
+            pose_rvec_rad=rvec,
+            pose_tvec_m=tvec,
+            camera_T_board=cam_t_board,
+            pose_reprojection_rmse_px=rmse,
+            detected_markers=(),
+            detected_external_anchor_tag_ids=tuple(sorted(anchor_layout.anchor_tag_ids)),
+        )
+        meas_list = detect_and_measure_external_anchors(
+            work,
+            obs,
+            anchor_layout,
+            intrinsics=intrinsics,
+            pre_detected_markers=markers,
+            require_all_anchors=False,
+            max_tag_size_error_mm=max_tag_size_error_mm,
+        )
+        for meas in meas_list:
+            per_anchor_samples[meas.tag_id].append(meas)
+            last_meas_map[meas.tag_id] = meas
+        board_pose_rmses.append(float(rmse))
+        a1_uv = project_points_2d(h_b2i, np.asarray([[-3.5 * sq_m, -3.5 * sq_m]], dtype=float))[0]
+        a1_uv_per_frame.append((float(a1_uv[0]), float(a1_uv[1])))
+        last_obj, last_img, last_cam_t_board = obj, corners, cam_t_board
+        frame_diag.append({
+            "frame_index": int(f_idx),
+            "status": "ok",
+            "pose_rmse_px": round(float(rmse), 4),
+            "orientation_votes": f"{agree}/{total}",
+            "square_contrast": round(contrast, 1),
+            "anchors_measured": sorted(m.tag_id for m in meas_list),
+        })
+
+    if last_obj is None:
+        raise SafetyFault(
+            "No frame gave a middle-rank 7x3 checker grid with sufficient orientation evidence; "
+            f"cannot register anchors ({[d['status'] for d in frame_diag]})"
+        )
+    n_ok = len(a1_uv_per_frame)
+    if n_ok < min(3, len(frames)):
+        raise SafetyFault(f"Only {n_ok} usable registration frame(s); need >= {min(3, len(frames))}")
+    a1_arr = np.asarray(a1_uv_per_frame, dtype=float)
+    a1_spread_px = float(np.max(np.linalg.norm(a1_arr - a1_arr.mean(axis=0), axis=1)))
+    if a1_spread_px > 10.0:
+        raise SafetyFault(
+            f"Frames disagree on where a1 is (spread {a1_spread_px:.1f} px); board moved or orientation flipped"
+        )
+    missing = [aid for aid, s in per_anchor_samples.items() if not s]
+    if missing:
+        raise SafetyFault(
+            f"External anchor(s) {missing} were never measured in {len(frames)} frames; "
+            "every registered anchor needs at least one measurement"
+        )
+    reg = _finalize_external_anchor_registration(
+        per_anchor_samples=per_anchor_samples,
+        last_meas_map=last_meas_map,
+        last_ref_obj_3d=last_obj,
+        last_ref_img_2d=last_img,
+        ref_label="plain-chessboard-middle-ranks-21-corners",
+        last_undistortion_applied=True,
+        board_pose_rmses=board_pose_rmses,
+        last_camera_T_board=last_cam_t_board,
+        layout_with_anchors=layout_with_anchors,
+        anchor_layout=anchor_layout,
+        eff_intrinsics=intrinsics,
+        frame_count=len(frames),
+        provenance="measured_plain_board_middle_ranks_pieces_in_place",
+        max_cross_validation_error_mm=max_cross_validation_error_mm,
+        max_reprojection_error_px=max_reprojection_error_px,
+        require_anchors_outside_board=require_anchors_outside_board,
+        output_json_path=output_json_path,
+    )
+    diagnostics = {
+        "frames": frame_diag,
+        "frames_used": sum(1 for d in frame_diag if d["status"] == "ok"),
+        "a1_corner_image_spread_px": round(a1_spread_px, 3),
+        "anchor_sample_counts": {int(k): len(v) for k, v in per_anchor_samples.items()},
+        "orientation_source": "declared start ranks of visible piece tags",
+    }
+    return reg, diagnostics
+
+
+def _safe_pnp(obj, img, intrinsics, max_reprojection_error_px):
+    """`_solve_board_pose_pnp` on undistorted points; returns Nones instead of raising."""
+    try:
+        rvec, tvec, cam_t_board, rmse = _solve_board_pose_pnp(
+            obj, img, intrinsics, undistortion_applied=True,
+            max_reprojection_error_px=max(float(max_reprojection_error_px), 10.0),
+        )
+    except SafetyFault:
+        return None, None, None, None
+    return rvec, tvec, cam_t_board, rmse
 
 
 def localize_board_from_external_anchors(

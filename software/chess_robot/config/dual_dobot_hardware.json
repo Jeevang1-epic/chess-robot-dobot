@@ -1,0 +1,20 @@
+{
+  "_comment": "Measured dual-Dobot commissioning state. Only verified items are filled; null = not yet measured. Read by dual-dobot-readiness / run-chess.ps1.",
+  "physical_side_identification": {
+    "status": "VERIFIED",
+    "date": "2026-11-15",
+    "method": "Operator check in Windows PowerShell (discover-dobots) and DobotStudio",
+    "black": {"arm_side": "left", "port": "COM5", "usb_serial": "598C001199", "pieces": "red + yellow"},
+    "white": {"arm_side": "right", "port": "COM6", "usb_serial": "58E9040942", "pieces": "green + blue"}
+  },
+  "base_left_T_board": null,
+  "base_right_T_board": null,
+  "left_tcp_offset": null,
+  "right_tcp_offset": null,
+  "left_safe_park_xyz_mm": null,
+  "right_safe_park_xyz_mm": null,
+  "capture_slots": null,
+  "piece_dimensions_mm": null,
+  "suction_bench_test": null,
+  "commissioning_checklist": null
+}

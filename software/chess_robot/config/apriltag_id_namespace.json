@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "marker_family": "tag36h11",
+  "description": "Single-role allocation of tag36h11 IDs. Marker IDs never encode piece type; piece identity is bound from the camera-observed starting placement.",
+  "ranges": [
+    {
+      "role": "printed_board_square",
+      "first_id": 0,
+      "last_id": 31
+    },
+    {
+      "role": "external_board_anchor",
+      "first_id": 40,
+      "last_id": 43
+    },
+    {
+      "role": "reserved_future_anchor",
+      "first_id": 44,
+      "last_id": 63
+    },
+    {
+      "role": "robot_witness_calibration",
+      "first_id": 90,
+      "last_id": 99
+    },
+    {
+      "role": "movable_piece",
+      "first_id": 100,
+      "last_id": 131
+    },
+    {
+      "role": "spare_promotion_piece",
+      "first_id": 132,
+      "last_id": 139
+    },
+    {
+      "role": "legacy_sample_print",
+      "first_id": 173,
+      "last_id": 180
+    },
+    {
+      "role": "legacy_sample_print",
+      "first_id": 196,
+      "last_id": 200
+    }
+  ]
+}

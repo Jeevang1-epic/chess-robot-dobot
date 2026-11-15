@@ -4,10 +4,12 @@ Completely separate from FR3 and SO-101/LeRobot. Real hardware movement is
 disabled by default; no serial port is opened on import or config construction.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 import struct
 import time
+from typing import Any
 import numpy as np
 
 from .geometry import vector
@@ -61,6 +63,80 @@ DOBOT_USB_VID_PIDS = frozenset(
 # Confirmed physical dual-Dobot Magician USB identities captured on 2026-11-10
 LEFT_DOBOT_USB_SERIAL = "598C001199"
 RIGHT_DOBOT_USB_SERIAL = "58E9040942"
+
+# Canonical arm-side identity bindings. The USB serial (CH9102 bridge on the controller board)
+# is the primary identity; the EEPROM device SN read via GetDeviceSN (ID 0) is a second,
+# independent factor. `None` means "not yet recorded from live read-only diagnostics".
+DOBOT_ARM_USB_SERIALS: dict[str, str] = {
+    "left": LEFT_DOBOT_USB_SERIAL,
+    "right": RIGHT_DOBOT_USB_SERIAL,
+}
+DOBOT_ARM_EEPROM_DEVICE_SN: dict[str, str | None] = {
+    "left": "DT1426010297",  # read-only COM5 diagnostics, 2026-11-13/14
+    # Observed by read-only COM6 diagnostics (USB SER 58E9040942), 2026-11-14 19:30,
+    # .runtime/dobot_right_ro_20261114_193013/result.json
+    "right": "DT1426010182",
+}
+
+
+def resolve_dobot_arm_identity(arm_side: str, usb_serial: str | None = None) -> dict:
+    """Return the canonical identity for `arm_side`, failing closed on any left/right confusion.
+
+    Raises SafetyFault if `arm_side` is not 'left'/'right', or if `usb_serial` is given and
+    does not equal the canonical USB serial for that side (e.g. the left arm's serial passed
+    with arm_side='right').
+    """
+    side = str(arm_side)
+    if side not in DOBOT_ARM_USB_SERIALS:
+        raise SafetyFault(f"Invalid Dobot arm_side {arm_side!r}: expected 'left' or 'right'")
+    canonical = DOBOT_ARM_USB_SERIALS[side]
+    if usb_serial is not None and str(usb_serial) != canonical:
+        owner = next(
+            (s for s, ser in DOBOT_ARM_USB_SERIALS.items() if ser == str(usb_serial)),
+            None,
+        )
+        detail = (
+            f"serial {usb_serial!r} belongs to the {owner.upper()} arm"
+            if owner is not None
+            else f"serial {usb_serial!r} is not a registered Dobot identity"
+        )
+        raise SafetyFault(
+            f"DOBOT ARM IDENTITY MISMATCH: arm_side={side!r} requires USB serial {canonical!r}; {detail}"
+        )
+    other = "right" if side == "left" else "left"
+    return {
+        "arm_side": side,
+        "usb_serial_number": canonical,
+        "eeprom_device_sn": DOBOT_ARM_EEPROM_DEVICE_SN.get(side),
+        "other_arm_side": other,
+        "other_usb_serial_number": DOBOT_ARM_USB_SERIALS[other],
+    }
+
+
+def cross_check_eeprom_device_sn(arm_side: str, observed_device_sn: str | None) -> dict:
+    """Compare the EEPROM device SN read over USB against the recorded value for `arm_side`."""
+    expected = DOBOT_ARM_EEPROM_DEVICE_SN.get(str(arm_side))
+    obs = (observed_device_sn or "").strip() or None
+    if expected is None:
+        status = "UNRECORDED_EXPECTED_SN"
+    elif obs == expected:
+        status = "MATCH"
+    else:
+        status = "MISMATCH"
+    other_hits = [
+        s
+        for s, sn in DOBOT_ARM_EEPROM_DEVICE_SN.items()
+        if s != str(arm_side) and sn is not None and sn == obs
+    ]
+    if other_hits:
+        status = "MISMATCH"
+    return {
+        "arm_side": str(arm_side),
+        "expected_eeprom_device_sn": expected,
+        "observed_eeprom_device_sn": obs,
+        "status": status,
+        "observed_sn_belongs_to_other_arm": bool(other_hits),
+    }
 
 READ_ONLY_DOBOT_CMD_IDS = frozenset(
     {
@@ -580,7 +656,9 @@ class MockDobotSerial:
         elif cmd_id == CMD_GET_QUEUED_CMD_CURRENT_INDEX:
             resp_params = struct.pack("<Q", self.executed_index)
         elif cmd_id == CMD_GET_DEVICE_SN:
-            resp_params = b"DT1426010297\x00"
+            # EEPROM-style SN ("DT...") when configured; legacy fixtures pass USB serials here.
+            sn = self.device_sn if self.device_sn.startswith("DT") else "DT1426010297"
+            resp_params = sn.encode("ascii") + b"\x00"
         elif cmd_id == CMD_GET_DEVICE_NAME:
             resp_params = b"\x00"
         elif cmd_id == CMD_GET_DEVICE_VERSION:
@@ -810,6 +888,17 @@ class DobotUSBTransport:
             raise SafetyFault("Nonfinite Dobot pose/joint readback")
         x_mm, y_mm, z_mm, r_deg, j1, j2, j3, j4 = vals
         return DobotPose(x_mm, y_mm, z_mm, r_deg, j1, j2, j3, j4, start, end)
+
+    def read_end_effector_bias_mm(self) -> list[float]:
+        """Read firmware EEPROM end-effector Cartesian bias [x, y, z] in mm."""
+        _, _, ee_raw = self._transact(
+            CMD_GET_END_EFFECTOR_PARAMS, rw=False, is_queued=False
+        )
+        return (
+            [round(v, 4) for v in struct.unpack("<3f", ee_raw)]
+            if len(ee_raw) == 12
+            else []
+        )
 
     def get_pose(self) -> DobotPose:
         self.get_alarms()
@@ -2150,23 +2239,38 @@ class DualDobotPlanner:
             src_region = self.ownership.region_for_location(actual_transfer.source)
 
             if actual_transfer.destination.startswith("capture_"):
-                preferred_arm = "left" if src_region == "left_exclusive" else (
-                    "right" if src_region == "right_exclusive" else "left"
-                )
-                slot_pool = (
-                    sorted(self.ownership.left_capture_slots)
-                    if preferred_arm == "left"
-                    else sorted(self.ownership.right_capture_slots)
-                )
-                arm_planner = self._planner_for_arm(preferred_arm)
-                chosen_slot = next(
-                    (
-                        s
-                        for s in slot_pool
-                        if s in arm_planner.capture_slots and s not in simulated_world
-                    ),
-                    actual_transfer.destination,
-                )
+                def _free_slots(arm):
+                    pool = (
+                        self.ownership.left_capture_slots
+                        if arm == "left"
+                        else self.ownership.right_capture_slots
+                    )
+                    planner = self._planner_for_arm(arm)
+                    return sorted(
+                        (s for s in pool if s in planner.capture_slots and s not in simulated_world),
+                        key=lambda name: (len(name), name),
+                    )
+
+                if src_region == "left_exclusive":
+                    candidate_arms = ["left"]
+                elif src_region == "right_exclusive":
+                    candidate_arms = ["right"]
+                else:  # shared zone: either arm may remove it; balance slot usage
+                    candidate_arms = sorted(
+                        ("left", "right"), key=lambda a: -len(_free_slots(a))
+                    )
+                chosen_slot = None
+                for arm in candidate_arms:
+                    free = _free_slots(arm)
+                    if free:
+                        chosen_slot = free[0]
+                        break
+                if chosen_slot is None:
+                    # A captured piece never crosses into the other arm's exclusive zone.
+                    raise SafetyFault(
+                        f"No free capture slot reachable for captured piece at {actual_transfer.source} "
+                        f"(arms tried: {candidate_arms}); empty the capture area and resume"
+                    )
                 actual_transfer = Transfer(
                     actual_transfer.source, chosen_slot, actual_transfer.piece
                 )
@@ -2523,11 +2627,16 @@ class SingleDobotCommissioningController:
                 "END-EFFECTOR DISABLED: physical J4 currently has no functional gripper/suction assembly; "
                 "has_functional_end_effector must remain False"
             )
+        identity = resolve_dobot_arm_identity(connected_arm_side, connected_serial)
+        resolve_dobot_arm_identity(identity["other_arm_side"], disconnected_serial)
+        # COM port numbers are not identity (Windows may reassign them); the USB serial is
+        # verified against the live port record before any serial open.
         self.connected_port = str(connected_port)
         self.connected_serial = str(connected_serial)
-        self.connected_arm_side = str(connected_arm_side)
+        self.connected_arm_side = identity["arm_side"]
         self.disconnected_port = str(disconnected_port)
         self.disconnected_serial = str(disconnected_serial)
+        self.disconnected_arm_side = identity["other_arm_side"]
         self.has_functional_end_effector = False
         self.limits = limits or DobotLimits(
             tool_offset_r_mm=59.7,
@@ -2617,7 +2726,7 @@ class SingleDobotCommissioningController:
                 "telemetry": ro_check,
             },
             "disconnected_arm": {
-                "arm_side": "right",
+                "arm_side": self.disconnected_arm_side,
                 "historical_port": self.disconnected_port,
                 "expected_serial_number": self.disconnected_serial,
                 "connection_state": "DISCONNECTED",
@@ -2635,9 +2744,27 @@ class SingleDobotCommissioningController:
         alarms: DobotAlarmState,
         *,
         min_safe_z_mm: float = 5.0,
+        controller_tool_bias_mm: list[float] | tuple[float, ...] | None = None,
     ) -> tuple[bool, list[str], dict]:
-        """Evaluate alarms, workspace/joint bounds, FK consistency, and board Z clearance without raising."""
+        """Evaluate alarms, workspace/joint bounds, FK consistency, and board Z clearance without raising.
+
+        `controller_tool_bias_mm` is the EEPROM end-effector bias reported by the firmware
+        (GetEndEffectorParams). The firmware's Cartesian pose already includes that bias, so the
+        FK consistency check uses it; a bias that differs from the configured tool offset is a
+        separate readiness blocker (tool configuration unverified), never a silent FK mismatch.
+        """
         blockers: list[str] = []
+        bias_delta_r = 0.0
+        bias_delta_z = 0.0
+        if controller_tool_bias_mm is not None and len(controller_tool_bias_mm) >= 3:
+            bias_delta_r = float(controller_tool_bias_mm[0]) - float(self.limits.tool_offset_r_mm)
+            bias_delta_z = float(controller_tool_bias_mm[2]) - float(self.limits.tool_offset_z_mm)
+            if abs(bias_delta_r) > 0.5 or abs(bias_delta_z) > 0.5:
+                blockers.append(
+                    f"Controller EEPROM end-effector bias {list(controller_tool_bias_mm)} mm differs from "
+                    f"configured tool offset r={self.limits.tool_offset_r_mm} z={self.limits.tool_offset_z_mm} mm; "
+                    "tool configuration unverified"
+                )
         if alarms.has_alarm:
             blockers.append(
                 f"Active Dobot alarm(s) {list(alarms.active_indices)}: {list(alarms.descriptions)}"
@@ -2658,6 +2785,13 @@ class SingleDobotCommissioningController:
         fk_x, fk_y, fk_z, fk_r = self.kinematics.fk_mm(
             pose.j1_deg, pose.j2_deg, pose.j3_deg, pose.j4_deg
         )
+        configured_x_mm, configured_y_mm, configured_z_mm = fk_x, fk_y, fk_z
+        configured_radial_mm = math.hypot(configured_x_mm, configured_y_mm)
+        if bias_delta_r or bias_delta_z:
+            j1 = math.radians(pose.j1_deg)
+            fk_x += bias_delta_r * math.cos(j1)
+            fk_y += bias_delta_r * math.sin(j1)
+            fk_z += bias_delta_z
         fk_radial_err = math.hypot(fk_x - pose.x_mm, fk_y - pose.y_mm)
         fk_z_err = abs(fk_z - pose.z_mm)
         if fk_radial_err > 2.0 or fk_z_err > 2.0:
@@ -2675,6 +2809,21 @@ class SingleDobotCommissioningController:
             "fk_r_deg": round(fk_r, 4),
             "radial_discrepancy_mm": round(fk_radial_err, 4),
             "z_discrepancy_mm": round(fk_z_err, 4),
+            "tool_bias_used_r_mm": round(float(self.limits.tool_offset_r_mm) + bias_delta_r, 4),
+            "tool_bias_used_z_mm": round(float(self.limits.tool_offset_z_mm) + bias_delta_z, 4),
+            "configured_tool_pose_mm": {
+                "tool_offset_r_mm": float(self.limits.tool_offset_r_mm),
+                "tool_offset_z_mm": float(self.limits.tool_offset_z_mm),
+                "x_mm": round(configured_x_mm, 4),
+                "y_mm": round(configured_y_mm, 4),
+                "z_mm": round(configured_z_mm, 4),
+                "radial_mm": round(configured_radial_mm, 4),
+                "within_radial_workspace": bool(
+                    self.limits.radial_reach_mm[0]
+                    <= configured_radial_mm
+                    <= self.limits.radial_reach_mm[1]
+                ),
+            },
         }
         return (len(blockers) == 0), blockers, fk_consistency
 
@@ -2720,14 +2869,7 @@ class SingleDobotCommissioningController:
                 list(struct.unpack("<3I", uid_raw)) if len(uid_raw) == 12 else []
             )
 
-            _, _, ee_raw = transport._transact(
-                CMD_GET_END_EFFECTOR_PARAMS, rw=False, is_queued=False
-            )
-            ee_bias_mm = (
-                [round(v, 4) for v in struct.unpack("<3f", ee_raw)]
-                if len(ee_raw) == 12
-                else []
-            )
+            ee_bias_mm = transport.read_end_effector_bias_mm()
 
             _, _, hht_en_raw = transport._transact(
                 CMD_GET_HHT_TRIG_OUTPUT_ENABLED, rw=False, is_queued=False
@@ -2743,11 +2885,28 @@ class SingleDobotCommissioningController:
             pose = transport.read_pose_raw()
             queue_idx = transport.get_queued_cmd_index()
             arm_ready, readiness_blockers, fk_consistency = self.evaluate_pose_readiness(
-                pose, alarms, min_safe_z_mm=min_safe_z_mm
+                pose,
+                alarms,
+                min_safe_z_mm=min_safe_z_mm,
+                controller_tool_bias_mm=ee_bias_mm if len(ee_bias_mm) == 3 else None,
             )
+            identity_check = cross_check_eeprom_device_sn(self.connected_arm_side, device_sn)
+            if identity_check["status"] == "MISMATCH":
+                arm_ready = False
+                readiness_blockers = list(readiness_blockers) + [
+                    f"DOBOT ARM IDENTITY MISMATCH: EEPROM device SN {identity_check['observed_eeprom_device_sn']!r} "
+                    f"!= recorded {identity_check['expected_eeprom_device_sn']!r} for {self.connected_arm_side} arm"
+                ]
+            elif identity_check["status"] == "UNRECORDED_EXPECTED_SN":
+                arm_ready = False
+                readiness_blockers = list(readiness_blockers) + [
+                    f"EEPROM device SN for {self.connected_arm_side} arm is not yet recorded; "
+                    "record the observed value before this arm can be marked ready"
+                ]
 
             return {
                 "status": "READ_ONLY_CONTROLLER_DIAGNOSTICS_CAPTURED",
+                "identity_cross_check": identity_check,
                 "physical_movement_status": "PHYSICAL_MOVEMENT_UNVERIFIED",
                 "arm_side": self.connected_arm_side,
                 "port": self.connected_port,
@@ -2822,10 +2981,15 @@ class SingleDobotCommissioningController:
             clock=clock,
         )
         try:
+            ee_bias_mm = transport.read_end_effector_bias_mm()
+            bias_arg = ee_bias_mm if len(ee_bias_mm) == 3 else None
             alarms_before = transport.read_alarms_raw()
             pose_before = transport.read_pose_raw()
             _, blockers_before, fk_before = self.evaluate_pose_readiness(
-                pose_before, alarms_before, min_safe_z_mm=min_safe_z_mm
+                pose_before,
+                alarms_before,
+                min_safe_z_mm=min_safe_z_mm,
+                controller_tool_bias_mm=bias_arg,
             )
             geometry_blockers = [
                 b for b in blockers_before if not b.startswith("Active Dobot alarm")
@@ -2843,7 +3007,10 @@ class SingleDobotCommissioningController:
             alarms_after = transport.read_alarms_raw()
             pose_after = transport.read_pose_raw()
             arm_ready_after, blockers_after, _ = self.evaluate_pose_readiness(
-                pose_after, alarms_after, min_safe_z_mm=min_safe_z_mm
+                pose_after,
+                alarms_after,
+                min_safe_z_mm=min_safe_z_mm,
+                controller_tool_bias_mm=bias_arg,
             )
             return {
                 "status": (
@@ -3404,6 +3571,543 @@ def register_measured_board_to_dobot_calibration(
             y_text = json.dumps(record, indent=2, allow_nan=False) + "\n"
         p_yaml.write_text(y_text, encoding="utf-8")
         record["saved_yaml_path"] = str(p_yaml)
+
+    return record
+
+
+def _normalize_dobot_pose(pose_mm_deg: DobotPose | dict[str, Any]) -> DobotPose:
+    if isinstance(pose_mm_deg, DobotPose):
+        return pose_mm_deg
+    if not isinstance(pose_mm_deg, dict):
+        raise ValueError(f"Expected DobotPose or dict, got {type(pose_mm_deg).__name__}")
+    return DobotPose(
+        x_mm=float(pose_mm_deg["x_mm"]),
+        y_mm=float(pose_mm_deg["y_mm"]),
+        z_mm=float(pose_mm_deg["z_mm"]),
+        r_deg=float(pose_mm_deg.get("r_deg", 0.0)),
+        j1_deg=float(pose_mm_deg["j1_deg"]),
+        j2_deg=float(pose_mm_deg["j2_deg"]),
+        j3_deg=float(pose_mm_deg["j3_deg"]),
+        j4_deg=float(pose_mm_deg.get("j4_deg", 0.0)),
+        read_started=float(pose_mm_deg.get("read_started", 0.0)),
+        read_completed=float(pose_mm_deg.get("read_completed", 0.0)),
+    )
+
+
+def _wrap_angle_deg(angle_deg: float) -> float:
+    return ((float(angle_deg) + 180.0) % 360.0) - 180.0
+
+
+def _fk_with_tool_mm(
+    kin: DobotKinematics,
+    j1_deg: float,
+    j2_deg: float,
+    j3_deg: float,
+    j4_deg: float,
+    *,
+    tool_r_mm: float,
+    tool_z_mm: float,
+) -> tuple[float, float, float, float]:
+    """Compute Dobot FK reusing `kin.fk_mm` joint validation and adjusting for arbitrary tool bias."""
+    x_k, y_k, z_k, r_k = kin.fk_mm(j1_deg, j2_deg, j3_deg, j4_deg)
+    delta_r = float(tool_r_mm) - float(kin.limits.tool_offset_r_mm)
+    delta_z = float(tool_z_mm) - float(kin.limits.tool_offset_z_mm)
+    j1_rad = math.radians(j1_deg)
+    return (
+        x_k + delta_r * math.cos(j1_rad),
+        y_k + delta_r * math.sin(j1_rad),
+        z_k + delta_z,
+        r_k,
+    )
+
+
+def _wrist_offset_to_base_point_mm(
+    flange_xyz_mm: Sequence[float],
+    j1_deg: float,
+    wrist_offset_xyz_mm: Sequence[float],
+) -> np.ndarray:
+    """Convert wrist-local (radial, lateral, z) offset from bare flange into base XYZ (mm)."""
+    dx_w, dy_w, dz_w = [float(v) for v in wrist_offset_xyz_mm]
+    j1_rad = math.radians(j1_deg)
+    c1, s1 = math.cos(j1_rad), math.sin(j1_rad)
+    return np.array(
+        [
+            float(flange_xyz_mm[0]) + dx_w * c1 - dy_w * s1,
+            float(flange_xyz_mm[1]) + dx_w * s1 + dy_w * c1,
+            float(flange_xyz_mm[2]) + dz_w,
+        ],
+        dtype=np.float64,
+    )
+
+
+def _evaluate_board_square_reachability(
+    t_base_board: np.ndarray,
+    *,
+    tool_offset_r_mm: float,
+    tool_offset_z_mm: float,
+    square_size_mm: float = 34.875,
+    board_thickness_mm: float = 10.0,
+    hover_z_board_mm: float = 45.0,
+) -> dict[str, Any]:
+    """Check analytical 4-DOF IK reachability of all 64 squares under `t_base_board`."""
+    from chess_robot_core import BoardGeometry, square_position
+
+    r_max_phys = DOBOT_REAR_ARM_MM + DOBOT_FOREARM_MM + abs(float(tool_offset_r_mm))
+    reach_hi = min(315.0, r_max_phys - 1e-6)
+    limits = DobotLimits(
+        radial_reach_mm=(min(115.0, max(80.0, reach_hi - 50.0)), reach_hi),
+        z_bounds_mm=(-150.0, 180.0),
+        min_safe_z_mm=-150.0,
+        tool_offset_r_mm=float(tool_offset_r_mm),
+        tool_offset_z_mm=float(tool_offset_z_mm),
+    )
+    kin = DobotKinematics(limits)
+    geom = BoardGeometry(square_size_mm / 1000.0, board_thickness_mm / 1000.0)
+    reachable: list[str] = []
+    unreachable: dict[str, str] = {}
+    z_hover_m = float(hover_z_board_mm) / 1000.0
+    for rank in "12345678":
+        for file_ch in "abcdefgh":
+            sq = f"{file_ch}{rank}"
+            bx, by, _ = square_position(sq, geom)
+            p_base_mm = (
+                t_base_board[:3, :3] @ np.array([bx, by, z_hover_m], dtype=np.float64)
+                + t_base_board[:3, 3]
+            ) * 1000.0
+            try:
+                kin.ik_mm(float(p_base_mm[0]), float(p_base_mm[1]), float(p_base_mm[2]), 0.0)
+                reachable.append(sq)
+            except SafetyFault as exc:
+                unreachable[sq] = str(exc)
+    covered_ranks = sorted({sq[1] for sq in reachable if len(sq) == 2 and all(f"{f}{sq[1]}" in reachable for f in "abcdefgh")})
+    return {
+        "hover_z_board_mm": float(hover_z_board_mm),
+        "reachable_square_count": len(reachable),
+        "total_squares": 64,
+        "fully_covered_ranks": covered_ranks,
+        "reachable_squares": reachable,
+        "unreachable_count": len(unreachable),
+    }
+
+
+def estimate_static_arm_calibration_from_tags(
+    *,
+    arm_side: str,
+    pose_mm_deg: DobotPose | dict[str, Any],
+    tool_tag_observation: dict[str, Any],
+    tool_offset_r_mm: float = 59.7,
+    tool_offset_z_mm: float = 0.0,
+    controller_tool_bias_r_mm: float = 0.0,
+    controller_tool_bias_z_mm: float = 0.0,
+    tag_offset_wrist_xyz_mm: Sequence[float] = (59.7, 0.0, 15.0),
+    tag_yaw_offset_deg: float = 0.0,
+    base_tag_observation: dict[str, Any] | None = None,
+    tag_offset_base_xyz_mm: Sequence[float] = (65.0, 0.0, 130.0),
+    base_tag_yaw_offset_deg: float = 0.0,
+    kinematics: DobotKinematics | None = None,
+) -> dict[str, Any]:
+    """Estimate 4-DOF table-aligned `base_<arm>_T_board` with ZERO robot motion.
+
+    Combines a stationary camera-visible wrist/suction AprilTag pose (`mean_board_xyz_mm`,
+    `mean_board_yaw_deg`), read-only controller telemetry (`GetPose`), and known FK.
+    If an optional `base_tag_observation` is also visible, cross-checks the J1 encoder
+    zero offset and the 3D base-to-wrist baseline to distinguish `0.0 mm` vs `59.7 mm`
+    physical tool extension without moving either motor.
+
+    Always marked ESTIMATED / physical_motion_locked=True until multi-pose calibration.
+    """
+    if arm_side not in ("left", "right"):
+        raise ValueError(f"arm_side must be 'left' or 'right', got {arm_side!r}")
+    kin = kinematics or DobotKinematics(DobotLimits())
+    pose = _normalize_dobot_pose(pose_mm_deg)
+
+    p_tool_tag_board_mm = np.asarray(tool_tag_observation["mean_board_xyz_mm"], dtype=np.float64)
+    if p_tool_tag_board_mm.shape != (3,) or not np.isfinite(p_tool_tag_board_mm).all():
+        raise ValueError("tool_tag_observation['mean_board_xyz_mm'] must contain 3 finite values")
+    yaw_tool_tag_board_deg = float(tool_tag_observation["mean_board_yaw_deg"])
+    if not math.isfinite(yaw_tool_tag_board_deg):
+        raise ValueError("tool_tag_observation['mean_board_yaw_deg'] must be finite")
+
+    # Bare flange position in base frame and controller-bias FK consistency check
+    flange_base = _fk_with_tool_mm(
+        kin, pose.j1_deg, pose.j2_deg, pose.j3_deg, pose.j4_deg, tool_r_mm=0.0, tool_z_mm=0.0
+    )
+    ctrl_fk = _fk_with_tool_mm(
+        kin,
+        pose.j1_deg,
+        pose.j2_deg,
+        pose.j3_deg,
+        pose.j4_deg,
+        tool_r_mm=float(controller_tool_bias_r_mm),
+        tool_z_mm=float(controller_tool_bias_z_mm),
+    )
+    fk_res_mm = math.sqrt(
+        (ctrl_fk[0] - pose.x_mm) ** 2
+        + (ctrl_fk[1] - pose.y_mm) ** 2
+        + (ctrl_fk[2] - pose.z_mm) ** 2
+    )
+    if fk_res_mm > 2.0:
+        raise ValueError(
+            f"Read-only pose FK discrepancy {fk_res_mm:.3f} mm exceeds 2.0 mm against controller bias r={controller_tool_bias_r_mm} mm"
+        )
+
+    p_tool_tag_base_mm = _wrist_offset_to_base_point_mm(
+        flange_base[:3], pose.j1_deg, tag_offset_wrist_xyz_mm
+    )
+    base_yaw_board_deg = _wrap_angle_deg(
+        yaw_tool_tag_board_deg - pose.j1_deg - float(tag_yaw_offset_deg)
+    )
+    psi_rad = math.radians(base_yaw_board_deg)
+    r_board_base = np.array(
+        [
+            [math.cos(psi_rad), -math.sin(psi_rad), 0.0],
+            [math.sin(psi_rad), math.cos(psi_rad), 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    base_origin_board_mm = p_tool_tag_board_mm - r_board_base @ p_tool_tag_base_mm
+
+    r_base_board = r_board_base.T
+    t_base_board = np.eye(4, dtype=np.float64)
+    t_base_board[:3, :3] = r_base_board
+    t_base_board[:3, 3] = -(r_base_board @ (base_origin_board_mm / 1000.0))
+
+    tcp_base_mm = np.asarray(
+        _fk_with_tool_mm(
+            kin,
+            pose.j1_deg,
+            pose.j2_deg,
+            pose.j3_deg,
+            pose.j4_deg,
+            tool_r_mm=float(tool_offset_r_mm),
+            tool_z_mm=float(tool_offset_z_mm),
+        )[:3],
+        dtype=np.float64,
+    )
+    tcp_board_mm = base_origin_board_mm + r_board_base @ tcp_base_mm
+
+    std_xyz = [
+        float(v)
+        for v in tool_tag_observation.get("std_board_xyz_mm", [0.25, 0.25, 0.5])
+    ]
+    std_yaw_deg = float(tool_tag_observation.get("std_board_yaw_deg", 0.5))
+    reach_ref_mm = 250.0
+    xy_tag_sigma_mm = math.hypot(std_xyz[0], std_xyz[1])
+    yaw_prop_sigma_mm = reach_ref_mm * math.radians(max(std_yaw_deg, 0.35))
+    combined_pos_unc_mm = math.hypot(xy_tag_sigma_mm, yaw_prop_sigma_mm)
+
+    j1_verification: dict[str, Any] = {
+        "checked": False,
+        "status": "NOT_CHECKED_WITHOUT_BASE_TAG",
+    }
+    tool_offset_verification: dict[str, Any] = {
+        "checked": False,
+        "status": "NOT_CHECKED_WITHOUT_BASE_TAG",
+    }
+    base_tag_cross_check: dict[str, Any] | None = None
+
+    if base_tag_observation is not None:
+        p_base_tag_board_mm = np.asarray(
+            base_tag_observation["mean_board_xyz_mm"], dtype=np.float64
+        )
+        yaw_base_tag_board_deg = float(base_tag_observation["mean_board_yaw_deg"])
+        base_yaw_from_base_tag_deg = _wrap_angle_deg(
+            yaw_base_tag_board_deg - float(base_tag_yaw_offset_deg)
+        )
+        psi_b_rad = math.radians(base_yaw_from_base_tag_deg)
+        r_bb_from_base = np.array(
+            [
+                [math.cos(psi_b_rad), -math.sin(psi_b_rad), 0.0],
+                [math.sin(psi_b_rad), math.cos(psi_b_rad), 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        p_base_tag_local_mm = np.asarray(tag_offset_base_xyz_mm, dtype=np.float64)
+        base_origin_from_base_tag_mm = p_base_tag_board_mm - r_bb_from_base @ p_base_tag_local_mm
+
+        j1_visual_deg = _wrap_angle_deg(
+            yaw_tool_tag_board_deg - float(tag_yaw_offset_deg) - base_yaw_from_base_tag_deg
+        )
+        j1_discrepancy_deg = _wrap_angle_deg(j1_visual_deg - pose.j1_deg)
+        j1_homing_warning = abs(j1_discrepancy_deg) > 1.5
+        j1_verification = {
+            "checked": True,
+            "j1_encoder_deg": round(pose.j1_deg, 4),
+            "j1_visual_deg": round(j1_visual_deg, 4),
+            "j1_encoder_discrepancy_deg": round(j1_discrepancy_deg, 4),
+            "j1_homing_warning": bool(j1_homing_warning),
+            "status": (
+                "UNHOMED_J1_OFFSET_SUSPECTED" if j1_homing_warning else "J1_ENCODER_CONSISTENT"
+            ),
+        }
+
+        obs_baseline_mm = float(np.linalg.norm(p_tool_tag_board_mm - p_base_tag_board_mm))
+        exp_phys_baseline_mm = float(np.linalg.norm(p_tool_tag_base_mm - p_base_tag_local_mm))
+        dx_w, dy_w, dz_w = [float(v) for v in tag_offset_wrist_xyz_mm]
+        dx_w_zero = dx_w - float(tool_offset_r_mm) + float(controller_tool_bias_r_mm)
+        p_tool_zero_base_mm = _wrist_offset_to_base_point_mm(
+            flange_base[:3], pose.j1_deg, (dx_w_zero, dy_w, dz_w)
+        )
+        exp_zero_baseline_mm = float(np.linalg.norm(p_tool_zero_base_mm - p_base_tag_local_mm))
+        err_phys_mm = abs(obs_baseline_mm - exp_phys_baseline_mm)
+        err_zero_mm = abs(obs_baseline_mm - exp_zero_baseline_mm)
+        consistent_model = (
+            "physical_tool_offset"
+            if err_phys_mm <= err_zero_mm
+            else "controller_zero_bias"
+        )
+        tool_offset_verification = {
+            "checked": True,
+            "observed_tag_baseline_mm": round(obs_baseline_mm, 3),
+            "expected_baseline_physical_mm": round(exp_phys_baseline_mm, 3),
+            "expected_baseline_zero_bias_mm": round(exp_zero_baseline_mm, 3),
+            "baseline_error_physical_mm": round(err_phys_mm, 3),
+            "baseline_error_zero_bias_mm": round(err_zero_mm, 3),
+            "consistent_tool_model": consistent_model,
+        }
+        base_tag_cross_check = {
+            "base_yaw_from_base_tag_deg": round(base_yaw_from_base_tag_deg, 4),
+            "base_origin_from_base_tag_mm": [
+                round(float(v), 3) for v in base_origin_from_base_tag_mm
+            ],
+            "origin_discrepancy_norm_mm": round(
+                float(np.linalg.norm(base_origin_board_mm - base_origin_from_base_tag_mm)), 3
+            ),
+        }
+
+    return {
+        "status": "ESTIMATED",
+        "provenance": "estimated_static_tag_unverified",
+        "calibration_complete": False,
+        "physical_motion_locked": True,
+        "arm_side": arm_side,
+        "fk_residual_vs_controller_mm": round(fk_res_mm, 4),
+        "base_origin_board_mm": [round(float(v), 3) for v in base_origin_board_mm],
+        "base_yaw_board_deg": round(base_yaw_board_deg, 4),
+        f"base_{arm_side}_T_board": t_base_board.tolist(),
+        "tcp_board_mm": [round(float(v), 3) for v in tcp_board_mm],
+        "j1_verification": j1_verification,
+        "tool_offset_verification": tool_offset_verification,
+        "base_tag_cross_check": base_tag_cross_check,
+        "uncertainty": {
+            "reference_reach_mm": reach_ref_mm,
+            "tag_xyz_std_mm": [round(v, 3) for v in std_xyz],
+            "tag_yaw_std_deg": round(std_yaw_deg, 4),
+            "yaw_uncertainty_deg": round(max(std_yaw_deg, 0.35), 4),
+            "position_uncertainty_mm": round(combined_pos_unc_mm, 3),
+            "assumes_board_plane_parallel": True,
+        },
+        "hardware_commands": 0,
+    }
+
+
+def calibrate_arm_from_witness_correspondences(
+    *,
+    arm_side: str,
+    correspondences: Sequence[dict[str, Any]],
+    tool_offset_r_mm: float,
+    tool_offset_z_mm: float,
+    witness_offset_wrist_xyz_mm: Sequence[float],
+    caliper_verified: bool,
+    controller_tool_bias_r_mm: float = 0.0,
+    controller_tool_bias_z_mm: float = 0.0,
+    max_error_m: float = 0.002,
+    min_fit_poses: int = 4,
+    min_holdout_poses: int = 2,
+    min_spatial_spread_mm: float = 40.0,
+    min_second_singular_value_mm: float = 8.0,
+    max_fk_residual_mm: float = 2.0,
+    min_witness_frames: int = 10,
+    max_witness_std_mm: float = 0.5,
+    provenance: str = "measured_calibrated",
+    require_measured_hardware: bool = True,
+    camera_T_board=None,
+    output_json_path=None,
+    kinematics: DobotKinematics | None = None,
+) -> dict[str, Any]:
+    """Calibrate `base_<arm>_T_board` from >= 6 supervised multi-pose camera witness pairs.
+
+    Requires `caliper_verified=True` for physical tool and witness bracket offsets,
+    active-alarm-free telemetry, FK consistency <= `max_fk_residual_mm`, >= 10 stable
+    camera frames per pose (`std <= 0.5 mm`), non-collinear spatial spread across >= 4
+    fit poses, and >= 2 independent held-out poses within `max_error_m`.
+    """
+    import json
+    from pathlib import Path
+
+    if arm_side not in ("left", "right"):
+        raise ValueError(f"arm_side must be 'left' or 'right', got {arm_side!r}")
+    if not caliper_verified:
+        raise ValueError(
+            "Cannot register measured calibration: caliper_verified=True is required after "
+            "independently measuring tool_offset_r_mm, tool_offset_z_mm, and witness_offset_wrist_xyz_mm."
+        )
+    if len(witness_offset_wrist_xyz_mm) != 3 or not all(
+        math.isfinite(float(v)) for v in witness_offset_wrist_xyz_mm
+    ):
+        raise ValueError("witness_offset_wrist_xyz_mm must contain 3 finite numbers")
+    if len(correspondences) < int(min_fit_poses) + int(min_holdout_poses):
+        raise ValueError(
+            f"At least {min_fit_poses + min_holdout_poses} correspondence poses required "
+            f"({min_fit_poses} fit + {min_holdout_poses} holdout), got {len(correspondences)}."
+        )
+
+    kin = kinematics or DobotKinematics(DobotLimits())
+    fit_indices: list[int] = []
+    holdout_indices: list[int] = []
+    all_board_mm: list[np.ndarray] = []
+    all_robot_mm: list[np.ndarray] = []
+    pose_diags: list[dict[str, Any]] = []
+
+    has_explicit_split = any("split" in c for c in correspondences)
+    for idx, item in enumerate(correspondences):
+        alarms = list(item.get("active_alarm_indices", []))
+        if alarms:
+            raise ValueError(f"Correspondence[{idx}] has active Dobot alarms: {alarms}")
+        wtag = item.get("witness_tag")
+        if not isinstance(wtag, dict):
+            raise ValueError(f"Correspondence[{idx}] missing witness_tag dictionary")
+        if int(wtag.get("valid_frames", 0)) < int(min_witness_frames):
+            raise ValueError(
+                f"Correspondence[{idx}] valid_frames={wtag.get('valid_frames', 0)} < {min_witness_frames}"
+            )
+        std_xyz = [float(v) for v in wtag.get("std_board_xyz_mm", [0.0, 0.0, 0.0])]
+        max_std = float(wtag.get("max_std_xyz_mm", max(std_xyz) if std_xyz else 0.0))
+        if max_std > float(max_witness_std_mm):
+            raise ValueError(
+                f"Correspondence[{idx}] witness std {max_std:.3f} mm exceeds {max_witness_std_mm:.3f} mm"
+            )
+        b_pt_mm = np.asarray(wtag["mean_board_xyz_mm"], dtype=np.float64)
+        if b_pt_mm.shape != (3,) or not np.isfinite(b_pt_mm).all():
+            raise ValueError(f"Correspondence[{idx}] invalid mean_board_xyz_mm")
+
+        pose = _normalize_dobot_pose(item["pose_mm_deg"])
+        ctrl_fk = _fk_with_tool_mm(
+            kin,
+            pose.j1_deg,
+            pose.j2_deg,
+            pose.j3_deg,
+            pose.j4_deg,
+            tool_r_mm=float(controller_tool_bias_r_mm),
+            tool_z_mm=float(controller_tool_bias_z_mm),
+        )
+        fk_res_mm = math.sqrt(
+            (ctrl_fk[0] - pose.x_mm) ** 2
+            + (ctrl_fk[1] - pose.y_mm) ** 2
+            + (ctrl_fk[2] - pose.z_mm) ** 2
+        )
+        if fk_res_mm > float(max_fk_residual_mm):
+            raise ValueError(
+                f"Correspondence[{idx}] FK discrepancy {fk_res_mm:.3f} mm exceeds {max_fk_residual_mm:.2f} mm"
+            )
+        flange_base = _fk_with_tool_mm(
+            kin,
+            pose.j1_deg,
+            pose.j2_deg,
+            pose.j3_deg,
+            pose.j4_deg,
+            tool_r_mm=0.0,
+            tool_z_mm=0.0,
+        )
+        r_pt_mm = _wrist_offset_to_base_point_mm(
+            flange_base[:3], pose.j1_deg, witness_offset_wrist_xyz_mm
+        )
+        all_board_mm.append(b_pt_mm)
+        all_robot_mm.append(r_pt_mm)
+        pose_diags.append(
+            {
+                "pose_index": idx,
+                "fk_residual_vs_controller_mm": round(fk_res_mm, 4),
+                "witness_base_xyz_mm": [round(float(v), 3) for v in r_pt_mm],
+                "witness_board_xyz_mm": [round(float(v), 3) for v in b_pt_mm],
+                "valid_frames": int(wtag.get("valid_frames", 0)),
+                "max_std_xyz_mm": round(max_std, 4),
+            }
+        )
+        if has_explicit_split:
+            split = str(item.get("split", "fit")).lower()
+            if split == "holdout":
+                holdout_indices.append(idx)
+            else:
+                fit_indices.append(idx)
+        else:
+            if idx < len(correspondences) - int(min_holdout_poses):
+                fit_indices.append(idx)
+            else:
+                holdout_indices.append(idx)
+
+    if len(fit_indices) < int(min_fit_poses) or len(holdout_indices) < int(min_holdout_poses):
+        raise ValueError(
+            f"Split yielded {len(fit_indices)} fit and {len(holdout_indices)} holdout poses; "
+            f"require >= {min_fit_poses} fit and >= {min_holdout_poses} holdout."
+        )
+
+    fit_board_mm = np.asarray([all_board_mm[i] for i in fit_indices], dtype=np.float64)
+    fit_centered = fit_board_mm - fit_board_mm.mean(axis=0)
+    diffs = fit_board_mm[:, None, :] - fit_board_mm[None, :, :]
+    max_spread_mm = float(np.sqrt(np.sum(diffs ** 2, axis=2)).max())
+    _, svals, _ = np.linalg.svd(fit_centered, full_matrices=False)
+    if max_spread_mm < float(min_spatial_spread_mm):
+        raise ValueError(
+            f"Fit poses spatial spread {max_spread_mm:.2f} mm is below required {min_spatial_spread_mm:.1f} mm"
+        )
+    if len(svals) < 2 or float(svals[1]) < float(min_second_singular_value_mm):
+        raise ValueError(
+            f"Fit poses are nearly collinear (second singular value {float(svals[1]) if len(svals) > 1 else 0.0:.2f} mm "
+            f"< {min_second_singular_value_mm:.1f} mm)"
+        )
+
+    fit_board_m = fit_board_mm / 1000.0
+    fit_robot_m = np.asarray([all_robot_mm[i] for i in fit_indices], dtype=np.float64) / 1000.0
+    holdout_board_m = (
+        np.asarray([all_board_mm[i] for i in holdout_indices], dtype=np.float64) / 1000.0
+    )
+    holdout_robot_m = (
+        np.asarray([all_robot_mm[i] for i in holdout_indices], dtype=np.float64) / 1000.0
+    )
+
+    record = register_measured_board_to_dobot_calibration(
+        fit_board_m,
+        fit_robot_m,
+        heldout_board_3d_m=holdout_board_m,
+        heldout_base_3d_m=holdout_robot_m,
+        arm_side=arm_side,
+        max_error_m=max_error_m,
+        provenance=provenance,
+        require_measured_hardware=require_measured_hardware,
+        camera_T_board=camera_T_board,
+    )
+    t_base_board = np.asarray(record[f"base_{arm_side}_T_board"], dtype=np.float64)
+    record["tool_geometry"] = {
+        "caliper_verified": True,
+        "tool_offset_r_mm": float(tool_offset_r_mm),
+        "tool_offset_z_mm": float(tool_offset_z_mm),
+        "controller_tool_bias_r_mm": float(controller_tool_bias_r_mm),
+        "controller_tool_bias_z_mm": float(controller_tool_bias_z_mm),
+        "witness_offset_wrist_xyz_mm": [float(v) for v in witness_offset_wrist_xyz_mm],
+    }
+    record["spatial_conditioning"] = {
+        "max_pairwise_spread_mm": round(max_spread_mm, 3),
+        "singular_values_mm": [round(float(v), 3) for v in svals],
+        "fit_indices": fit_indices,
+        "holdout_indices": holdout_indices,
+    }
+    record["per_pose_diagnostics"] = pose_diags
+    record["workspace_validation"] = _evaluate_board_square_reachability(
+        t_base_board,
+        tool_offset_r_mm=float(tool_offset_r_mm),
+        tool_offset_z_mm=float(tool_offset_z_mm),
+    )
+
+    if output_json_path is not None:
+        p_json = Path(output_json_path)
+        p_json.parent.mkdir(parents=True, exist_ok=True)
+        p_json.write_text(
+            json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
+        record["saved_json_path"] = str(p_json)
 
     return record
 
@@ -4011,8 +4715,8 @@ def plan_supervised_dobot_move_dry_run(
     checklist_ready = False
     checklist_missing: list[str] = []
     if commissioning_checklist is not None:
-        checklist_ready = bool(commissioning_checklist.all_passed)
-        checklist_missing = list(commissioning_checklist.missing_gates)
+        checklist_ready = bool(commissioning_checklist.all_gates_passed)
+        checklist_missing = list(commissioning_checklist.unpassed_gates)
     else:
         checklist_missing = ["commissioning_checklist_not_provided"]
 

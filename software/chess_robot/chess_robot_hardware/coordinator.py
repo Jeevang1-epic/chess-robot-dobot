@@ -7,6 +7,7 @@ or fault.
 """
 
 from dataclasses import asdict
+import math
 from pathlib import Path
 import chess
 
@@ -281,10 +282,14 @@ class DualDobotAutonomousCoordinator:
         log: EpisodeLog | None = None,
         max_observation_age_s: float = 0.5,
         minimum_confidence: float = 0.99,
+        move_selector=None,
     ):
         self.board = board.copy(stack=True)
         self.observer = observer
         self.dual_planner = dual_planner
+        # Optional callable board -> (uci, meta); used by dual_game.DualStockfishPlayers so each
+        # colour has its own engine configuration. Falls back to single Stockfish below.
+        self.move_selector = move_selector
         self.left_driver = left_driver
         self.right_driver = right_driver
         from .dobot_adapter import SharedWorkspaceMutex
@@ -391,6 +396,8 @@ class DualDobotAutonomousCoordinator:
             if uci_override is not None:
                 uci = uci_override
                 engine_meta = {"source": "supervised_override"}
+            elif self.move_selector is not None:
+                uci, engine_meta = self.move_selector(self.board.copy(stack=True))
             else:
                 import os
                 import shutil
@@ -614,6 +621,80 @@ class DualDobotAutonomousCoordinator:
             raise
 
 
+def rank_split_ownership(*, black_arm_side: str = "left", capture_slots=None):
+    """Rank-based ownership for arms placed behind rank 8 (Black arm) and rank 1 (White arm).
+
+    Ranks 1-3 belong to the White arm, ranks 6-8 to the Black arm, ranks 4-5 are the shared
+    mutex zone used for relays (no single Dobot reaches all 64 squares with the suction tool)."""
+    from .dobot_adapter import DualDobotWorkspaceOwnership
+
+    if black_arm_side not in ("left", "right"):
+        raise ValueError("black_arm_side must be 'left' or 'right'")
+    white_arm_side = "right" if black_arm_side == "left" else "left"
+    zones = {
+        black_arm_side: frozenset(f"{f}{r}" for f in "abcdefgh" for r in "678"),
+        white_arm_side: frozenset(f"{f}{r}" for f in "abcdefgh" for r in "123"),
+    }
+    slots = dict(capture_slots or {})
+    return DualDobotWorkspaceOwnership(
+        left_exclusive_squares=zones["left"],
+        right_exclusive_squares=zones["right"],
+        shared_mutex_squares=frozenset(f"{f}{r}" for f in "abcdefgh" for r in "45"),
+        left_capture_slots=frozenset(k for k in slots if k.startswith("capture_left_")),
+        right_capture_slots=frozenset(k for k in slots if k.startswith("capture_right_")),
+    )
+
+
+def _rank_split_lab_profile(registry) -> dict:
+    """Synthetic (assumed, NOT measured) geometry resembling the lab: see build_synthetic_... docs."""
+    import numpy as np
+    from .camera_pipeline import AprilTagBoardLayout
+    from .dobot_adapter import DobotLimits, ToolCenterPointOffset
+    from .geometry import BoardCalibration
+    from .planning import PieceSpec
+
+    sq = 0.034875
+    thick = 0.010
+    d_center = 0.2645  # base -> board centre (125 mm to the near edge + half board)
+    z0 = -0.055  # board underside in the robot frame (assumed)
+    # White (right) arm behind rank 1: base x = board y + D, base y = -board x.
+    t_right = np.array([[0.0, 1.0, 0.0, d_center], [-1.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, z0], [0.0, 0.0, 0.0, 1.0]])
+    # Black (left) arm behind rank 8: base x = -board y + D, base y = board x.
+    t_left = np.array([[0.0, -1.0, 0.0, d_center], [1.0, 0.0, 0.0, 0.0],
+                       [0.0, 0.0, 1.0, z0], [0.0, 0.0, 0.0, 1.0]])
+    left_cal = BoardCalibration(sq, thick, t_left, "synthetic_test_fixture")
+    right_cal = BoardCalibration(sq, thick, t_right, "synthetic_test_fixture")
+    cube = PieceSpec(0.025, 0.011, 0.020, 30.0)  # ~22 mm cube, tag on top (camera estimate 24-25 mm)
+    pieces = {k: cube for k in "pnbrqk"}
+    slots = {}
+    i = 0
+    for bx in (0.170, 0.195, -0.170, -0.195):
+        for k in range(4):
+            i += 1
+            by = -0.120 + 0.025 * k  # beside ranks 1-3, i.e. in the White arm's reach
+            slots[f"capture_right_{i}"] = (bx, by, thick)  # board frame (z = board top)
+            slots[f"capture_left_{i}"] = (bx, -by, thick)
+    # max_step 500 mm: synthetic only; real moves need via-point segmentation (default limit 150 mm)
+    limits = DobotLimits(min_safe_z_mm=-40.0, max_step_xyz_mm=500.0, tool_offset_r_mm=59.7, tool_offset_z_mm=0.0)
+    tcp = ToolCenterPointOffset(end_effector_type="gripper", radial_offset_mm=59.7, z_offset_mm=0.0,
+                                wrist_r_offset_deg=0.0, provenance="synthetic_test_fixture")
+    layout = AprilTagBoardLayout(corner_tag_ids=registry.board_corner_ids, square_size_m=sq,
+                                 thickness_m=thick, margin_m=0.025)
+    def _in_base(t, board_xyz):  # Planner capture slots are expressed in that arm's BASE frame
+        return tuple(float(v) for v in (t[:3, :3] @ np.asarray(board_xyz) + t[:3, 3]))
+
+    return {
+        "layout": layout, "left_cal": left_cal, "right_cal": right_cal, "pieces": pieces,
+        "clearance_m": 0.035, "capture_slots": slots, "limits": limits, "tcp": tcp,
+        "left_capture_slots_base": {k: _in_base(t_left, v) for k, v in slots.items()},
+        "right_capture_slots_base": {k: _in_base(t_right, v) for k, v in slots.items()},
+        "t_left": t_left, "t_right": t_right,
+        "left_park_mm": (40.0, 175.0, 60.0), "right_park_mm": (40.0, -175.0, 60.0),
+        "ownership": rank_split_ownership(black_arm_side="left", capture_slots=slots),
+    }
+
+
 def build_synthetic_dual_dobot_demo_system(
     *,
     fen: str = chess.STARTING_FEN,
@@ -632,8 +713,19 @@ def build_synthetic_dual_dobot_demo_system(
     corrupt_post_move_Revert_source: bool = False,
     unpark_right_arm: bool = False,
     log: EpisodeLog | None = None,
+    capture_slots_per_arm: int | None = None,
+    move_selector=None,
+    layout_profile: str = "legacy",
 ):
-    """Build a complete synthetic dual-Dobot + 36-AprilTag autonomous demonstration system."""
+    """Build a complete synthetic dual-Dobot + 36-AprilTag autonomous demonstration system.
+
+    `capture_slots_per_arm`: replace the 6 legacy synthetic capture slots with a grid of N slots per
+    arm (``capture_left_<i>`` / ``capture_right_<i>``) so a complete game can be dry-run.
+    `move_selector`: forwarded to `DualDobotAutonomousCoordinator` (per-colour engines).
+    `layout_profile`: ``"legacy"`` (original 20 mm fixture) or ``"rank_split_lab"``: a SYNTHETIC
+    stand-in for the lab layout (34.875 mm squares, White/right arm behind rank 1, Black/left arm
+    behind rank 8, ranks 4-5 shared, 16 off-board capture slots per arm). Its numbers are design
+    assumptions for dry-run only, never measured calibration."""
     import numpy as np
     from chess_robot_core import BoardGeometry
     from .camera_pipeline import (
@@ -730,6 +822,21 @@ def build_synthetic_dual_dobot_demo_system(
         "capture_right_2": (0.21, 0.11, -0.015),
         "capture_2": (0.21, 0.11, -0.015),
     }
+    if capture_slots_per_arm is not None:
+        n_slots = int(capture_slots_per_arm)
+        if not 1 <= n_slots <= 16:
+            raise ValueError("capture_slots_per_arm must be in 1..16")
+        capture_slots = {}
+        for i in range(n_slots):
+            col, row = divmod(i, 4)
+            x = 0.150 + 0.020 * row
+            capture_slots[f"capture_left_{i + 1}"] = (x, -0.050 - 0.020 * col, -0.015)
+            capture_slots[f"capture_right_{i + 1}"] = (x, 0.210 + 0.020 * col, -0.015)
+        if ownership_override is None:
+            ownership_override = DualDobotWorkspaceOwnership(
+                left_capture_slots=frozenset(k for k in capture_slots if k.startswith("capture_left_")),
+                right_capture_slots=frozenset(k for k in capture_slots if k.startswith("capture_right_")),
+            )
     left_planner = Planner(left_cal, pieces_spec, 0.055, capture_slots)
     right_planner = Planner(right_cal, pieces_spec, 0.055, capture_slots)
 
@@ -748,6 +855,19 @@ def build_synthetic_dual_dobot_demo_system(
     )
     left_park_mm = (120.0, -155.0, 65.0)
     right_park_mm = (120.0, 155.0, 65.0)
+
+    if layout_profile == "rank_split_lab":
+        lab = _rank_split_lab_profile(registry)
+        layout = lab["layout"]
+        left_planner = Planner(lab["left_cal"], lab["pieces"], lab["clearance_m"], lab["left_capture_slots_base"])
+        right_planner = Planner(lab["right_cal"], lab["pieces"], lab["clearance_m"], lab["right_capture_slots_base"])
+        limits, tcp = lab["limits"], lab["tcp"]
+        t_left, t_right = lab["t_left"], lab["t_right"]
+        left_park_mm, right_park_mm = lab["left_park_mm"], lab["right_park_mm"]
+        if ownership_override is None:
+            ownership_override = lab["ownership"]
+    elif layout_profile != "legacy":
+        raise ValueError(f"Unknown layout_profile {layout_profile!r}")
 
     ws_cfg = workspace_override or DualDobotWorkspaceConfig(
         left_port="COM5",
@@ -851,6 +971,7 @@ def build_synthetic_dual_dobot_demo_system(
         square_to_tag_id=sq_to_tag,
         stockfish_path=stockfish_path,
         log=log,
+        move_selector=move_selector,
     )
     return {
         "coordinator": coordinator,
@@ -1286,3 +1407,591 @@ def run_simulated_apriltag_32_chess_workflow(
     }
 
 
+class CameraChessGameSession:
+    """Camera-only human-operated game: the human moves every piece, Stockfish proposes replies.
+
+    Robot commands are not reachable from this class (no driver, no transport).
+
+    Authority: `workflow.board` (python-chess) is advanced ONLY by
+    `AprilTag32ChessEngineWorkflow.reconcile_observed_move`, and only on frames that pass
+    `piece_identity.evaluate_settle_state`. When it is the engine's turn, the observed move
+    must equal the proposed UCI; otherwise the reconciliation is rolled back and the operator
+    is asked to restore the board. Promotions fail closed (no tagged replacement procedure yet).
+    """
+
+    def __init__(
+        self,
+        tracker: "AprilTagBoardAndPieceTracker",
+        *,
+        stockfish_path: str | Path | None = None,
+        human_color: str = "white",
+        engine_think_time_s: float = 0.2,
+        removed_after_unseen_frames: int = 15,
+        allow_mock_engine: bool = False,
+        starting_fen: str = chess.STARTING_FEN,
+        engine_skill_level: int | None = None,
+        engine_multipv: int = 3,
+        require_start_confirmation: bool = False,
+    ) -> None:
+        from .piece_identity import validate_piece_registry_namespace
+
+        if engine_skill_level is not None and not 0 <= int(engine_skill_level) <= 20:
+            raise SafetyFault("engine_skill_level must be within Stockfish's 0..20 range")
+
+        if human_color not in ("white", "black", "both"):
+            raise SafetyFault("human_color must be 'white', 'black' or 'both'")
+        validate_piece_registry_namespace(tracker.piece_registry)
+        self.tracker = tracker
+        self._starting_fen = starting_fen
+        self.workflow = AprilTag32ChessEngineWorkflow(
+            tracker,
+            board=chess.Board(starting_fen),
+            stockfish_path=stockfish_path,
+            allow_mock_engine_fallback=allow_mock_engine,
+        )
+        self.archived_games: list[dict] = []
+        self.resumed_from: str | None = None
+        self.human_color = human_color
+        self.engine_think_time_s = float(engine_think_time_s)
+        self.removed_after_unseen_frames = int(removed_after_unseen_frames)
+        self.allow_mock_engine = bool(allow_mock_engine)
+        self.stockfish_path = stockfish_path
+        self.engine_id: dict | None = None
+        self.pending_engine_uci: str | None = None
+        self.removed_tag_ids: set[int] = set()
+        self.moves: list[dict] = []
+        self.events: list[dict] = []
+        self.last_status: dict = {}
+        self.game_over: dict | None = None
+        self.engine_skill_level = None if engine_skill_level is None else int(engine_skill_level)
+        self.engine_multipv = max(1, int(engine_multipv))
+        # Board state is registered only after the operator has reviewed the overlay.
+        self.operator_start_confirmed = not bool(require_start_confirmation)
+        self.analysis: dict | None = None
+        self._engine = None
+        self._settled_xy_mm: dict[int, tuple[float, float]] = {}
+
+    @property
+    def engine_config(self) -> dict:
+        return {
+            "think_time_s": self.engine_think_time_s,
+            "skill_level": self.engine_skill_level,
+            "multipv": self.engine_multipv,
+            "threads": 1,
+            "hash_mb": 32,
+            "engine_id": self.engine_id,
+            "executable": None if self.stockfish_path is None else str(self.stockfish_path),
+            "role": "move suggestions only; no robot command path",
+        }
+
+    def _stockfish_executable(self):
+        import os
+        import shutil
+
+        return (
+            self.stockfish_path
+            or os.environ.get("STOCKFISH_EXECUTABLE")
+            or shutil.which("stockfish")
+        )
+
+    def _open_engine(self):
+        """One persistent UCI process per session (closed by `close()`)."""
+        import chess.engine
+
+        if self._engine is None:
+            sf_path = self._stockfish_executable()
+            if sf_path is None:
+                return None
+            eng = chess.engine.SimpleEngine.popen_uci(
+                str(Path(sf_path).expanduser().resolve(strict=True)), timeout=10.0
+            )
+            opts = {"Threads": 1, "Hash": 32}
+            if self.engine_skill_level is not None and "Skill Level" in eng.options:
+                opts["Skill Level"] = self.engine_skill_level
+            eng.configure(opts)
+            self.engine_id = dict(eng.id)
+            self._engine = eng
+        return self._engine
+
+    def close(self) -> None:
+        if self._engine is not None:
+            try:
+                self._engine.quit()
+            except Exception:
+                pass
+            self._engine = None
+
+    def _analyse(self) -> dict | None:
+        """Stockfish evaluation of the verified position (best + alternative legal moves)."""
+        import chess.engine
+
+        board = self.workflow.board
+        if board.is_game_over():
+            return None
+        eng = self._open_engine()
+        if eng is None:
+            return None
+        infos = eng.analyse(
+            board,
+            chess.engine.Limit(time=self.engine_think_time_s),
+            multipv=self.engine_multipv,
+        )
+        if isinstance(infos, dict):
+            infos = [infos]
+        lines = []
+        for info in infos:
+            pv = info.get("pv") or []
+            if not pv or pv[0] not in board.legal_moves:
+                continue
+            score = info.get("score")
+            white = score.white() if score is not None else None
+            lines.append(
+                {
+                    "uci": pv[0].uci(),
+                    "san": board.san(pv[0]),
+                    "score_cp_white": None if white is None or white.is_mate() else white.score(),
+                    "mate_in_white": None if white is None or not white.is_mate() else white.mate(),
+                    "depth": info.get("depth"),
+                }
+            )
+        return {
+            "fen": board.fen(),
+            "side_to_move": "white" if board.turn == chess.WHITE else "black",
+            "lines": lines,
+            "think_time_s": self.engine_think_time_s,
+        }
+
+    # -- engine -------------------------------------------------------------
+    def _engine_side_to_move(self) -> bool:
+        if self.human_color == "both":
+            return False
+        side = "white" if self.workflow.board.turn == chess.WHITE else "black"
+        return side != self.human_color
+
+    def _engine_move(self) -> str:
+        import chess.engine
+
+        board = self.workflow.board
+        eng = self._open_engine()
+        if eng is not None:
+            result = eng.play(board, chess.engine.Limit(time=self.engine_think_time_s))
+            if result.move is None or result.move not in board.legal_moves:
+                raise SafetyFault("Stockfish produced no legal move for the verified position")
+            return result.move.uci()
+        if not self.allow_mock_engine:
+            raise SafetyFault(
+                "Stockfish executable required (pass --stockfish or set STOCKFISH_EXECUTABLE)"
+            )
+        preferred = ("e7e5", "g8f6", "b8c6", "d7d5", "e2e4", "d2d4", "g1f3")
+        legal = sorted(m.uci() for m in board.legal_moves)
+        self.engine_id = {"name": "mock_deterministic_uci_fallback", "mode": "simulator"}
+        return next((p for p in preferred if p in legal), legal[0])
+
+    def _check_game_over(self) -> bool:
+        board = self.workflow.board
+        if board.is_game_over():
+            outcome = board.outcome()
+            self.game_over = {
+                "result": board.result(),
+                "termination": outcome.termination.name if outcome else None,
+            }
+            return True
+        return False
+
+    def _maybe_propose(self) -> dict | None:
+        board = self.workflow.board
+        if self._check_game_over():
+            self.analysis = None
+            return None
+        try:
+            self.analysis = self._analyse()
+        except Exception as exc:  # advisory only; the legal-move gate does not depend on it
+            self.analysis = {"error": str(exc)[:200]}
+        if not self._engine_side_to_move():
+            self.pending_engine_uci = None
+            return None
+        uci = self._engine_move()
+        move = chess.Move.from_uci(uci)
+        ev = {
+            "event": "engine_move_proposed",
+            "uci": uci,
+            "san": board.san(move),
+            "fen": board.fen(),
+            "engine": self.engine_id,
+            "is_promotion": move.promotion is not None,
+        }
+        if move.promotion is not None:
+            ev["operator_note"] = (
+                "PROMOTION: no tagged replacement-piece procedure yet; the session stops here"
+            )
+        self.pending_engine_uci = uci
+        self.events.append(ev)
+        return ev
+
+    # -- per frame ----------------------------------------------------------
+    def _snapshot(self) -> tuple:
+        wf = self.workflow
+        return (
+            wf.board.copy(stack=True),
+            dict(wf.square_to_piece_tag_id),
+            dict(wf.occupied_capture_slots),
+        )
+
+    def _restore(self, snap: tuple) -> None:
+        wf = self.workflow
+        wf.board = snap[0]
+        wf.square_to_piece_tag_id = snap[1]
+        wf.occupied_capture_slots = snap[2]
+
+    def _status(self, status: str, **extra) -> dict:
+        board = self.workflow.board
+        out = {
+            "status": status,
+            "fen": board.fen(),
+            "turn": "white" if board.turn == chess.WHITE else "black",
+            "ply_count": len(self.moves),
+            "pending_engine_uci": self.pending_engine_uci,
+            "game_over": self.game_over,
+            "is_check": board.is_check(),
+            "can_claim_draw": bool(self.workflow.registered and board.can_claim_draw()),
+            "legal_move_count": board.legal_moves.count(),
+            "operator_start_confirmed": self.operator_start_confirmed,
+            "last_move": self.moves[-1] if self.moves else None,
+            "hardware_commands": 0,
+            **extra,
+        }
+        self.last_status = out
+        return out
+
+    def start_position_diff(self, report: "AprilTag32BoardAndPieceFrameReport") -> dict:
+        """Settled observed occupancy vs the expected start FEN (no state change)."""
+        expected = occupancy(self.workflow.board)
+        observed = dict(report.stable_square_pieces)
+        return {
+            "expected_count": len(expected),
+            "observed_count": len(observed),
+            "missing_or_mismatched": {
+                sq: sym for sq, sym in sorted(expected.items()) if observed.get(sq) != sym
+            },
+            "unexpected": {
+                sq: sym for sq, sym in sorted(observed.items()) if expected.get(sq) != sym
+            },
+        }
+
+    def _remember_settled_positions(self, report) -> None:
+        for tid, tr in report.piece_tracks.items():
+            if tr.status == "STABLE" and tr.stable_square is not None:
+                self._settled_xy_mm[int(tid)] = (
+                    float(tr.last_board_xy_mm[0]),
+                    float(tr.last_board_xy_mm[1]),
+                )
+
+    def _camera_displacement(self, tag_id, from_sq: str, to_sq: str, report) -> dict:
+        layout = getattr(self.tracker, "layout", None)
+        sq_mm = getattr(layout, "square_size_mm", None)
+        df = abs("abcdefgh".index(to_sq[0]) - "abcdefgh".index(from_sq[0]))
+        dr = abs(int(to_sq[1]) - int(from_sq[1]))
+        out = {
+            "tag_id": None if tag_id is None else int(tag_id),
+            "from_square": from_sq,
+            "to_square": to_sq,
+            "nominal_displacement_mm": (
+                None if sq_mm is None else round(math.hypot(df, dr) * float(sq_mm), 2)
+            ),
+            "camera_displacement_mm": None,
+        }
+        tr = report.piece_tracks.get(int(tag_id)) if tag_id is not None else None
+        before = self._settled_xy_mm.get(int(tag_id)) if tag_id is not None else None
+        if tr is not None and before is not None:
+            after = (float(tr.last_board_xy_mm[0]), float(tr.last_board_xy_mm[1]))
+            d = math.hypot(after[0] - before[0], after[1] - before[1])
+            out.update(
+                {
+                    "before_board_xy_mm": [round(before[0], 2), round(before[1], 2)],
+                    "after_board_xy_mm": [round(after[0], 2), round(after[1], 2)],
+                    "camera_displacement_mm": round(d, 2),
+                    "camera_minus_nominal_mm": (
+                        None
+                        if out["nominal_displacement_mm"] is None
+                        else round(d - out["nominal_displacement_mm"], 2)
+                    ),
+                }
+            )
+        return out
+
+    def process_report(self, report: "AprilTag32BoardAndPieceFrameReport") -> dict:
+        from .piece_identity import evaluate_settle_state
+
+        if self.game_over is not None:
+            return self._status("GAME_OVER")
+        settle = evaluate_settle_state(
+            report,
+            self.tracker.piece_registry,
+            removed_after_unseen_frames=self.removed_after_unseen_frames,
+            known_removed_tag_ids=self.removed_tag_ids,
+        )
+        if not settle["settled"]:
+            return self._status("HOLD", hold_reasons=settle["hold_reasons"])
+
+        wf = self.workflow
+        if not wf.registered and not self.operator_start_confirmed:
+            diff = self.start_position_diff(report)
+            ok = not diff["missing_or_mismatched"] and not diff["unexpected"]
+            return self._status(
+                "START_POSITION_OK_AWAITING_OPERATOR_CONFIRMATION"
+                if ok
+                else "START_POSITION_MISMATCH",
+                start_check=diff,
+            )
+        if not wf.registered:
+            try:
+                reg = wf.register_initial_board_state(report)
+            except SafetyFault as exc:
+                return self._status("START_POSITION_MISMATCH", detail=str(exc))
+            self.events.append(
+                {"event": "start_registered", "frame_index": report.frame_index, **reg}
+            )
+            self._remember_settled_positions(report)
+            prop = self._maybe_propose()
+            return self._status("START_POSITION_REGISTERED", proposal=prop)
+
+        if self.pending_engine_uci is not None and (
+            chess.Move.from_uci(self.pending_engine_uci).promotion is not None
+        ):
+            return self._status("PROMOTION_NOT_SUPPORTED_STOPPED")
+
+        snap = self._snapshot()
+        before_board = wf.board.copy(stack=True)
+        try:
+            res = wf.reconcile_observed_move(report)
+        except SafetyFault as exc:
+            self._restore(snap)
+            plan = self.restore_plan(report)
+            return self._status(
+                "MOVE_IN_PROGRESS_COMPLETE_IT"
+                if plan.get("partial_move_uci")
+                else "UNRECONCILED_BOARD_RESTORE_POSITION",
+                detail=str(exc),
+                restore_plan=plan,
+            )
+        if res.get("reconciled_move_uci") is None:
+            self._remember_settled_positions(report)
+            return self._status("WAITING_FOR_MOVE")
+
+        uci = res["reconciled_move_uci"]
+        if self.pending_engine_uci is not None and uci != self.pending_engine_uci:
+            self._restore(snap)
+            return self._status(
+                "ENGINE_MOVE_MISMATCH_RESTORE_POSITION",
+                observed_uci=uci,
+                expected_uci=self.pending_engine_uci,
+                restore_plan=self.restore_plan(report),
+            )
+        move = chess.Move.from_uci(uci)
+        mover_tag = snap[1].get(chess.square_name(move.from_square))
+        disp = self._camera_displacement(
+            mover_tag, chess.square_name(move.from_square), chess.square_name(move.to_square), report
+        )
+        rook_disp = None
+        if before_board.is_castling(move):
+            rank = "1" if before_board.turn == chess.WHITE else "8"
+            kingside = chess.square_file(move.to_square) > chess.square_file(move.from_square)
+            r_from, r_to = (f"h{rank}", f"f{rank}") if kingside else (f"a{rank}", f"d{rank}")
+            rook_disp = self._camera_displacement(snap[1].get(r_from), r_from, r_to, report)
+        entry = {
+            "ply": len(self.moves) + 1,
+            "uci": uci,
+            "san": before_board.san(move),
+            "mover": "engine" if self.pending_engine_uci is not None else "human",
+            "moved_color": res.get("moved_color"),
+            "before_fen": res.get("before_fen"),
+            "after_fen": res.get("fen"),
+            "is_capture": bool(res.get("is_capture")),
+            "is_castling": before_board.is_castling(move),
+            "is_en_passant": before_board.is_en_passant(move),
+            "captured_piece_tag_id": res.get("captured_piece_tag_id"),
+            "captured_piece_symbol": res.get("captured_piece_symbol"),
+            "frame_index": report.frame_index,
+            "timestamp_s": report.timestamp_s,
+            "gives_check": wf.board.is_check(),
+            "camera_measurement": disp,
+            "rook_camera_measurement": rook_disp,
+        }
+        if res.get("captured_piece_tag_id") is not None:
+            self.removed_tag_ids.add(int(res["captured_piece_tag_id"]))
+        self.moves.append(entry)
+        self.events.append({"event": "move_reconciled", **entry})
+        self.pending_engine_uci = None
+        self._remember_settled_positions(report)
+        prop = self._maybe_propose()
+        return self._status("MOVE_RECONCILED", move=entry, proposal=prop)
+
+    # -- restore guidance, new game, resume ---------------------------------
+    def restore_plan(self, report) -> dict:
+        """Exact per-piece instructions to get from the observed board back to the last verified one.
+
+        Compares tag IDs (not just symbols): expected `square -> tag` from the verified state
+        versus the settled observation `square -> tag`. Never changes the game state.
+        """
+        expected = {sq: int(t) for sq, t in self.workflow.square_to_piece_tag_id.items()}
+        observed = {sq: int(t) for sq, t in report.stable_square_occupancy.items()}
+        reg = self.tracker.piece_registry.pieces_by_tag_id
+        obs_sq_by_tag = {t: sq for sq, t in observed.items()}
+        exp_sq_by_tag = {t: sq for sq, t in expected.items()}
+
+        def _name(t):
+            spec = reg.get(int(t))
+            if spec is None:
+                return f"tag {t}"
+            col = "White" if spec.piece_symbol.isupper() else "Black"
+            kind = {"p": "pawn", "n": "knight", "b": "bishop", "r": "rook", "q": "queen", "k": "king"}[
+                spec.piece_symbol.lower()
+            ]
+            return f"{col} {kind} #{int(t)}"
+
+        partial = self._partial_move(expected, observed)
+        if partial is not None:
+            mv, after = partial
+            obs_now = {t: sq for sq, t in observed.items()}
+            steps = []
+            for sq, t in sorted(after.items()):
+                if obs_now.get(t) != sq:
+                    src = obs_now.get(t)
+                    steps.append({"action": "complete", "tag_id": t, "piece": _name(t), "from_square": src,
+                                  "to_square": sq, "text": f"move {_name(t)} from {src} to {sq}"})
+            for sq, t in sorted(observed.items()):
+                if t not in after.values():
+                    steps.append({"action": "remove", "tag_id": t, "piece": _name(t), "from_square": sq,
+                                  "text": f"remove captured {_name(t)} from {sq} (out of camera view)"})
+            board = self.workflow.board
+            return {
+                "verified_fen": board.fen(),
+                "partial_move_uci": mv.uci(),
+                "partial_move_san": board.san(mv),
+                "steps": steps,
+                "wrong_squares": [],
+                "target_squares": sorted({s["to_square"] for s in steps if s.get("to_square")}),
+            }
+
+        steps = []
+        for t, sq in sorted(exp_sq_by_tag.items(), key=lambda kv: kv[1]):
+            o = obs_sq_by_tag.get(t)
+            if o == sq:
+                continue
+            if o is None:
+                steps.append({"action": "place", "tag_id": t, "piece": _name(t), "to_square": sq,
+                              "text": f"put {_name(t)} back on {sq}"})
+            else:
+                steps.append({"action": "move", "tag_id": t, "piece": _name(t), "from_square": o,
+                              "to_square": sq, "text": f"move {_name(t)} from {o} back to {sq}"})
+        for t, o in sorted(obs_sq_by_tag.items(), key=lambda kv: kv[1]):
+            if t not in exp_sq_by_tag:
+                steps.append({"action": "remove", "tag_id": t, "piece": _name(t), "from_square": o,
+                              "text": f"remove {_name(t)} from {o} (it is not on the board in the verified game)"})
+        return {
+            "verified_fen": self.workflow.board.fen(),
+            "steps": steps,
+            "wrong_squares": sorted({s.get("from_square") for s in steps if s.get("from_square")}),
+            "target_squares": sorted({s.get("to_square") for s in steps if s.get("to_square")}),
+        }
+
+    def _partial_move(self, expected: dict[str, int], observed: dict[str, int]):
+        """Detect an observation that is a strict, consistent subset of ONE legal multi-piece move
+        (castling, en passant): the operator is mid-move. Returns (move, after_square_to_tag) or None.
+        Advisory only: state still changes only through `reconcile_observed_move`."""
+        board = self.workflow.board
+        changed_obs = {sq for sq in set(expected) | set(observed) if expected.get(sq) != observed.get(sq)}
+        if not changed_obs:
+            return None
+        hits = []
+        for mv in board.legal_moves:
+            if not (board.is_castling(mv) or board.is_en_passant(mv)):
+                continue
+            after = dict(expected)
+            f, t = chess.square_name(mv.from_square), chess.square_name(mv.to_square)
+            tag = after.pop(f)
+            if board.is_en_passant(mv):
+                after.pop(chess.square_name(chess.square(chess.square_file(mv.to_square),
+                                                         chess.square_rank(mv.from_square))), None)
+            after[t] = tag
+            if board.is_castling(mv):
+                rank = "1" if board.turn == chess.WHITE else "8"
+                kingside = chess.square_file(mv.to_square) > chess.square_file(mv.from_square)
+                r_from, r_to = (f"h{rank}", f"f{rank}") if kingside else (f"a{rank}", f"d{rank}")
+                after[r_to] = after.pop(r_from)
+            changed_m = {sq for sq in set(expected) | set(after) if expected.get(sq) != after.get(sq)}
+            if changed_obs < changed_m and all(observed.get(sq) == after.get(sq) for sq in changed_obs):
+                hits.append((mv, after))
+        return hits[0] if len(hits) == 1 else None
+
+    def start_new_game(self, *, reason: str) -> dict:
+        """Archive the current game (moves, PGN, FEN) and start again from the standard position.
+
+        Verified history is never discarded: it moves to `archived_games`. The new game needs
+        the full start position on camera and a fresh operator confirmation.
+        """
+        record = {
+            "game_index": len(self.archived_games) + 1,
+            "reason": str(reason),
+            "moves": list(self.moves),
+            "pgn": self.pgn(),
+            "final_fen": self.workflow.board.fen(),
+            "game_over": self.game_over,
+            "resumed_from": self.resumed_from,
+        }
+        self.archived_games.append(record)
+        self.workflow = AprilTag32ChessEngineWorkflow(
+            self.tracker,
+            board=chess.Board(self._starting_fen),
+            stockfish_path=self.stockfish_path,
+            allow_mock_engine_fallback=self.allow_mock_engine,
+        )
+        self.moves = []
+        self.removed_tag_ids = set()
+        self.pending_engine_uci = None
+        self.game_over = None
+        self.analysis = None
+        self.resumed_from = None
+        self._settled_xy_mm = {}
+        self.operator_start_confirmed = False
+        self.events.append({"event": "game_archived_new_game_started", "game_index": record["game_index"],
+                            "reason": record["reason"], "archived_ply_count": len(record["moves"])})
+        return record
+
+    def preload_history(self, moves: list[dict], *, source: str) -> None:
+        """Resume a saved game: replay its verified UCI moves (legality re-checked by python-chess).
+
+        The camera must then observe exactly the resulting position and the operator must confirm
+        before play continues (same gate as a fresh start).
+        """
+        if self.workflow.registered or self.moves:
+            raise SafetyFault("History can only be preloaded before the board is registered")
+        board = chess.Board(self._starting_fen)
+        for m in moves:
+            mv = chess.Move.from_uci(m["uci"])
+            if mv not in board.legal_moves:
+                raise SafetyFault(f"Saved move {m['uci']} is illegal in {board.fen()}; refusing to resume")
+            board.push(mv)
+            if m.get("captured_piece_tag_id") is not None:
+                self.removed_tag_ids.add(int(m["captured_piece_tag_id"]))
+        self.workflow.board = board
+        self.moves = [dict(m) for m in moves]
+        self.resumed_from = str(source)
+        self.operator_start_confirmed = False
+        self.events.append({"event": "history_preloaded", "source": str(source), "ply_count": len(moves),
+                            "fen": board.fen()})
+
+    def pgn(self) -> str:
+        import chess.pgn
+
+        game = chess.pgn.Game()
+        game.headers["Event"] = "Camera-observed human-operated game (no robot motion)"
+        game.headers["White"] = "Human" if self.human_color in ("white", "both") else "Stockfish"
+        game.headers["Black"] = "Human" if self.human_color in ("black", "both") else "Stockfish"
+        node = game
+        for m in self.moves:
+            node = node.add_variation(chess.Move.from_uci(m["uci"]))
+        game.headers["Result"] = self.game_over["result"] if self.game_over else "*"
+        if self.engine_id:
+            game.headers["Annotator"] = str(self.engine_id.get("name", "engine"))
+        return str(game)

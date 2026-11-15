@@ -173,7 +173,8 @@ def test_phase2_piece_registry_prevents_board_tag_id_conflict():
     assert len(APRILTAG_36H11_PATTERNS) >= 64
     reg = AprilTag32PieceRegistry.default_32_pieces()
     assert len(reg.pieces_by_tag_id) == 32
-    assert set(reg.tag_ids) == set(range(32, 64))
+    assert set(reg.tag_ids) == set(range(100, 132))
+    assert set(reg.tag_ids).isdisjoint({40, 41, 42, 43})
     assert set(reg.tag_ids).isdisjoint(APRILTAG_32_BOARD_TAG_IDS)
 
     with pytest.raises(SafetyFault, match="conflicts with stationary board square tag IDs"):
@@ -528,7 +529,7 @@ def test_cli_tracking_simulation_and_dry_run_planning_commands(tmp_path, monkeyp
 
     layout = AprilTag32ChessboardLayout(square_size_mm=34.875, tag_size_mm=22.0)
     img = render_synthetic_apriltag_32_chessboard(
-        layout, piece_tags_by_square={"e2": 44, "e7": 52}
+        layout, piece_tags_by_square={"e2": 112, "e7": 120}  # default piece block 100..131
     )
     img_path = tmp_path / "board_and_pieces.png"
     save_png_image(img_path, img)

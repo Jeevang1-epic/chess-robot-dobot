@@ -1,0 +1,211 @@
+<#
+.SYNOPSIS
+  One-command launcher for the Chess Robot (Hikrobot camera + two Dobot Magician arms + Stockfish).
+
+.DESCRIPTION
+  Modes (safe by default; nothing in this script can move a robot):
+    doctor           Check Python packages, Stockfish, camera calibration files, passive Dobot USB
+                     discovery (no port opened) and list every missing hardware calibration item.
+    calibrate        Camera-only board registration with all 32 pieces on their start squares.
+    camera-only      Human vs Stockfish game observed by the camera. No robot command.
+    dry-run          Full autonomous two-Stockfish game through the dual-Dobot pipeline on SIMULATED
+                     arms and a synthetic camera. No serial port opened.
+    supervised-test  READ-ONLY pose read + plan of one guarded 5 mm step for one arm. Never executes;
+                     execution needs the separately approved CLI command printed in the plan.
+    autonomous-game  Physical two-arm game. Fails closed and prints the missing items until every
+                     calibration / commissioning gate is passed and the physical executor is enabled.
+
+  Every run writes a new timestamped evidence folder under .runtime\ (never overwritten).
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 doctor
+  powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 dry-run -MaxPlies 80
+  powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 camera-only
+  powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 supervised-test -Arm right
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)]
+    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game")]
+    [string]$Mode = "doctor",
+    [string]$Python = "",
+    [string]$Stockfish = "",
+    [string]$Registration = "",          # folder from 'calibrate' (default: newest .runtime\anchor_reg_pieces_*)
+    [string]$Intrinsics = "",            # default: docs\hardware\evidence\2026-11-12\camera_intrinsics.json
+    [string]$Manifest = "",              # default: software\chess_robot\config\piece_tag_print_manifest_20261114.json
+    [string]$HardwareConfig = "",        # measured dual-Dobot hardware JSON (see README)
+    [ValidateSet("white", "black", "both")]
+    [string]$HumanColor = "white",
+    [int]$SkillLevel = 10,
+    [double]$ThinkTimeS = 0.5,
+    [int]$WhiteSkill = 10,
+    [int]$BlackSkill = 10,
+    [double]$WhiteThinkS = 0.2,
+    [double]$BlackThinkS = 0.2,
+    [int]$MaxPlies = 200,
+    [switch]$MockEngines,
+    [ValidateSet("left", "right")]
+    [string]$Arm = "left",
+    [double]$ExposureUs = 13000,
+    [double]$BoardWidthMm = 279.0,
+    [string]$DemoCopyDir = "",
+    [switch]$Headless
+)
+
+$ErrorActionPreference = "Stop"
+$Repo = $PSScriptRoot
+$Pkg = Join-Path $Repo "software\chess_robot"
+$Runtime = Join-Path $Repo ".runtime"
+New-Item -ItemType Directory -Force -Path $Runtime | Out-Null
+$Stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+$Out = Join-Path $Runtime ("run_chess_{0}_{1}" -f $Mode, $Stamp)
+
+function Resolve-Python {
+    if ($Python) { return $Python }
+    foreach ($c in @("C:\Python314\python.exe")) { if (Test-Path $c) { return $c } }
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $cmd = Get-Command py -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    throw "Python 3.11+ not found. Install it or pass -Python <path to python.exe>."
+}
+
+function Resolve-Stockfish {
+    if ($Stockfish) { return $Stockfish }
+    if ($env:STOCKFISH_EXECUTABLE -and (Test-Path $env:STOCKFISH_EXECUTABLE)) { return $env:STOCKFISH_EXECUTABLE }
+    $cmd = Get-Command stockfish -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $pk = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages"
+    if (Test-Path $pk) {
+        $hit = Get-ChildItem $pk -Recurse -Filter "stockfish-windows-x86-64*.exe" -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty FullName
+        if ($hit) { return $hit }
+    }
+    return ""
+}
+
+function Resolve-Registration {
+    if ($Registration) { return $Registration }
+    $r = Get-ChildItem $Runtime -Directory -Filter "anchor_reg_pieces_*" -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path (Join-Path $_.FullName "board_external_anchors.json") } |
+        Sort-Object Name -Descending | Select-Object -First 1
+    if ($r) { return $r.FullName }
+    return ""
+}
+
+$Py = Resolve-Python
+$Sf = Resolve-Stockfish
+if (-not $Intrinsics) { $Intrinsics = Join-Path $Repo "docs\hardware\evidence\2026-11-12\camera_intrinsics.json" }
+if (-not $Manifest) { $Manifest = Join-Path $Pkg "config\piece_tag_print_manifest_20261114.json" }
+if (-not $HardwareConfig) {
+    $hc = Join-Path $Pkg "config\dual_dobot_hardware.json"
+    if (Test-Path $hc) { $HardwareConfig = $hc }
+}
+if ($Sf) { $env:STOCKFISH_EXECUTABLE = $Sf }
+# Keep the camera process alive if launched from inside Claude Code (memory-pressure reaper).
+$env:CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = "1"
+
+function Invoke-Cli([string[]]$CliArgs) {
+    Push-Location $Pkg
+    try {
+        & $Py -m chess_robot_hardware.cli @CliArgs | Out-Host
+        $code = $LASTEXITCODE
+    } finally { Pop-Location }
+    return $code
+}
+
+Write-Host "=== Chess Robot :: $Mode ===" -ForegroundColor Cyan
+Write-Host "Python    : $Py"
+Write-Host "Stockfish : $(if ($Sf) { $Sf } else { '(not found)' })"
+Write-Host "Evidence  : $Out"
+$code = 0
+
+switch ($Mode) {
+    "doctor" {
+        New-Item -ItemType Directory -Force -Path $Out | Out-Null
+        $ok = $true
+        Write-Host "`n[1] Python packages"
+        Push-Location $Pkg
+        try {
+            & $Py -c "import sys, numpy, chess, cv2; print('python', sys.version.split()[0], '| numpy', numpy.__version__, '| python-chess', chess.__version__, '| opencv', cv2.__version__)"
+            if ($LASTEXITCODE -ne 0) { $ok = $false; Write-Host "  MISSING: pip install -e software\chess_robot (see README)" -ForegroundColor Red }
+            & $Py -c "import serial; print('pyserial', serial.__version__)"
+            if ($LASTEXITCODE -ne 0) { Write-Host "  pyserial missing (only needed for Dobot diagnostics)" -ForegroundColor Yellow }
+        } finally { Pop-Location }
+        Write-Host "`n[2] Stockfish"
+        if ($Sf) { Invoke-Cli @("verify-stockfish", "--stockfish", $Sf, "--output", (Join-Path $Out "stockfish")) | Out-Null }
+        else { $ok = $false; Write-Host "  NOT FOUND: winget install Stockfish.Stockfish, or pass -Stockfish <exe>" -ForegroundColor Red }
+        Write-Host "`n[3] Camera calibration files"
+        $reg = Resolve-Registration
+        foreach ($f in @($Intrinsics, $Manifest)) {
+            if (Test-Path $f) { Write-Host "  OK  $f" } else { $ok = $false; Write-Host "  MISSING $f" -ForegroundColor Red }
+        }
+        if ($reg) { Write-Host "  OK  board registration $reg" }
+        else { Write-Host "  No board registration yet: run '.\run-chess.ps1 calibrate'" -ForegroundColor Yellow }
+        $mvs = @("C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64\MvCameraControl.dll",
+                 "C:\Program Files (x86)\Common Files\MVS\Runtime\Win32_i86\MvCameraControl.dll") | Where-Object { Test-Path $_ }
+        if ($mvs) { Write-Host "  OK  Hikrobot MVS runtime" } else { Write-Host "  Hikrobot MVS runtime not found (needed for the live camera)" -ForegroundColor Yellow }
+        Write-Host "`n[4] Dobot USB discovery (passive: no serial port is opened)"
+        Invoke-Cli @("discover-dobots", "--output", (Join-Path $Out "dobots")) | Out-Null
+        Write-Host "`n[5] Dual-Dobot hardware readiness (what is still missing before a physical game)"
+        $rargs = @("dual-dobot-readiness", "--output", (Join-Path $Out "readiness"))
+        if ($HardwareConfig) { $rargs += @("--hardware-config", $HardwareConfig) }
+        Invoke-Cli $rargs | Out-Null
+        if ($ok) { Write-Host "`nDOCTOR: software prerequisites OK (physical readiness: see [5])" -ForegroundColor Green }
+        else { Write-Host "`nDOCTOR: fix the red items above" -ForegroundColor Red; $code = 1 }
+    }
+    "calibrate" {
+        $code = Invoke-Cli @("register-anchors-with-pieces", "--mvs-camera", "--exposure-us", "$ExposureUs",
+            "--intrinsics", $Intrinsics, "--board-width-mm", "$BoardWidthMm",
+            "--orientation-manifest", $Manifest, "--frames", "12",
+            "--output", (Join-Path $Runtime ("anchor_reg_pieces_" + $Stamp)))
+        Write-Host "Registration folder: $(Join-Path $Runtime ('anchor_reg_pieces_' + $Stamp))"
+    }
+    "camera-only" {
+        $reg = Resolve-Registration
+        if (-not $reg) { throw "No board registration found. Run '.\run-chess.ps1 calibrate' first." }
+        if (-not $Sf) { throw "Stockfish not found (pass -Stockfish)." }
+        Write-Host "Registration: $reg"
+        Write-Host "Keys: SPACE confirm start | D claim draw | N then Y new game | Q quit and save"
+        Write-Host "Close the Hikrobot MVS viewer first (one acquisition process only)."
+        $a = @("play-camera-chess", "--mvs-camera", "--exposure-us", "$ExposureUs",
+            "--intrinsics", $Intrinsics,
+            "--external-anchors", (Join-Path $reg "board_external_anchors.json"),
+            "--heights-from-registration", (Join-Path $reg "result.json"),
+            "--manifest", $Manifest, "--stockfish", $Sf, "--human-color", $HumanColor,
+            "--skill-level", "$SkillLevel", "--think-time-s", "$ThinkTimeS", "--multipv", "3",
+            "--output", $Out)
+        if ($DemoCopyDir) { $a += @("--demo-copy-dir", $DemoCopyDir) }
+        if ($Headless) { $a += "--headless" }
+        $code = Invoke-Cli $a
+    }
+    "dry-run" {
+        $a = @("dual-dobot-game", "--mode", "dry-run", "--output", $Out, "--max-plies", "$MaxPlies",
+            "--white-skill-level", "$WhiteSkill", "--black-skill-level", "$BlackSkill",
+            "--white-think-time-s", "$WhiteThinkS", "--black-think-time-s", "$BlackThinkS")
+        if ($MockEngines -or -not $Sf) {
+            if (-not $Sf) { Write-Host "Stockfish not found: using seeded mock players" -ForegroundColor Yellow }
+            $a += "--mock-engines"
+        } else { $a += @("--stockfish", $Sf) }
+        $code = Invoke-Cli $a
+        Write-Host "Report: $(Join-Path $Out 'REPORT.md')"
+    }
+    "supervised-test" {
+        Write-Host "READ-ONLY: reads the $Arm arm pose and writes a guarded-step PLAN. No motion command is sent." -ForegroundColor Yellow
+        $code = Invoke-Cli @("supervised-arm-step", "--arm-side", $Arm, "--dz", "5.0", "--output", $Out)
+        Write-Host "Executing a plan is a separate, supervisor-approved CLI call (see README 'Physical gates')."
+    }
+    "autonomous-game" {
+        $a = @("dual-dobot-game", "--mode", "hardware", "--output", $Out, "--max-plies", "$MaxPlies")
+        if ($HardwareConfig) { $a += @("--hardware-config", $HardwareConfig) }
+        if ($Sf) { $a += @("--stockfish", $Sf) }
+        $code = Invoke-Cli $a
+        if ($code -ne 0) {
+            Write-Host "`nPhysical game refused (fail closed). Missing items:" -ForegroundColor Red
+            $r = @("dual-dobot-readiness")
+            if ($HardwareConfig) { $r += @("--hardware-config", $HardwareConfig) }
+            Invoke-Cli $r | Out-Null
+        }
+    }
+}
+exit $code

@@ -62,12 +62,15 @@ from .dobot_adapter import (
     DobotUSBTransport,
     DualDobotPerceptionMapper,
     DualDobotWorkspaceConfig,
+    DOBOT_ARM_USB_SERIALS,
     LEFT_DOBOT_USB_SERIAL,
     MockDobotSerial,
     ReadOnlySerialGuard,
     SingleDobotCommissioningController,
+    calibrate_arm_from_witness_correspondences,
     check_dobot_readonly_connection,
     discover_dual_dobot_arms,
+    estimate_static_arm_calibration_from_tags,
     load_board_to_dobot_calibration_file,
     open_dobot_serial_no_reset,
     plan_supervised_dobot_move_dry_run,
@@ -116,12 +119,15 @@ def _compute_guarded_step_plan_sha256(plan: dict) -> str:
 def _open_com5_serial_for_cli(args, ctrl: SingleDobotCommissioningController, *, readonly: bool):
     """Open either MockDobotSerial or serial-verified live COM5 stream without DTR/RTS reset."""
     if getattr(args, "mock", False):
+        from .dobot_adapter import DOBOT_ARM_EEPROM_DEVICE_SN
+
+        side = ctrl.connected_arm_side
         sim = MockDobotSerial(
             ctrl.limits,
-            initial_xyz_mm=(160.0, 0.0, 40.0),
+            initial_xyz_mm=(200.0, 0.0, 40.0),  # IK-valid simulated pose (J2 within bounds)
             initial_r_deg=0.0,
-            device_sn="598C001199",
-            device_name="LeftDobot",
+            device_sn=DOBOT_ARM_EEPROM_DEVICE_SN.get(side) or "UNRECORDED",
+            device_name="LeftDobot" if side == "left" else "RightDobot",
         )
         stream = ReadOnlySerialGuard(sim) if readonly else sim
         return stream, sim.clock, {"device": args.port, "serial_number": args.expected_serial, "mock": True}
@@ -2457,6 +2463,217 @@ def load_fixture(path):
     return planner, Limits(**data["limits"])
 
 
+
+def _load_height_table(args):
+    from .piece_identity import PieceHeightTable
+
+    if getattr(args, "heights_json", None) is not None:
+        return PieceHeightTable.from_dict(json.loads(args.heights_json.read_text(encoding="utf-8")))
+    if not getattr(args, "tag_height_mm", None):
+        raise SafetyFault(
+            "Measured piece tag heights are required (--tag-height-mm P=.. N=.. or --heights-json)"
+        )
+    table = {}
+    for item in args.tag_height_mm:
+        k, _, v = str(item).partition("=")
+        table[k.strip()] = float(v)
+    return PieceHeightTable(
+        table,
+        ruler_verified=bool(args.heights_ruler_verified),
+        source="cli_operator_caliper" if args.heights_ruler_verified else "cli_provisional",
+    )
+
+
+def _piece_cam_config(args) -> CameraInputConfig:
+    if args.image is not None:
+        src_type, in_path = "image", args.image
+    elif args.video is not None:
+        src_type, in_path = "video", args.video
+    elif args.mvs_camera:
+        src_type, in_path = "mvs", None
+    else:
+        raise SafetyFault("Select --mvs-camera, --image or --video")
+    return CameraInputConfig(
+        source_type=src_type,
+        input_path=in_path,
+        output_dir=args.output,
+        exposure_time_us=args.exposure_us,
+        gain_db=args.gain_db,
+        mvs_serial_number=args.mvs_serial,
+    )
+
+
+def _run_piece_and_game_command(args) -> None:
+    from . import live_sessions as ls
+    from . import piece_identity as pid
+
+    cmd = args.command
+    if cmd == "print-piece-tag-allocation":
+        result = pid.print_allocation_plan()
+    elif cmd == "assess-piece-tag-visibility":
+        heights = _load_height_table(args)
+        intr = CameraIntrinsics.load_file(args.intrinsics)
+        reg = json.loads(args.external_anchors.read_text(encoding="utf-8"))
+        if "camera_T_board" not in reg:
+            raise SafetyFault("External anchor registration lacks a measured camera_T_board")
+        sq_mm = float(reg["board_layout"]["square_size_mm"])
+        per_size = {}
+        args.output.mkdir(parents=True, exist_ok=True)
+        for tag_mm in args.tag_size_mm:
+            r = pid.assess_piece_tag_visibility(
+                intrinsics=intr,
+                camera_T_board=reg["camera_T_board"],
+                square_size_mm=sq_mm,
+                tag_black_border_side_mm=float(tag_mm),
+                tag_heights_mm=heights.tag_height_mm_by_type,
+                image_size_wh=tuple(intr.resolution_wh),
+                min_px_per_cell=args.min_px_per_cell,
+                neighbor_piece_radius_mm=args.neighbor_piece_radius_mm,
+            )
+            per_size[f"{tag_mm:g}"] = {
+                "worst_square_by_type": r["worst_square_by_type"],
+                "unreadable_count": len(r["unreadable_rows"]),
+                "line_of_sight_risk_count": len(r["line_of_sight_risk_rows"]),
+                "line_of_sight_risk_rows": r["line_of_sight_risk_rows"],
+            }
+            (args.output / f"visibility_rows_tag{tag_mm:g}mm.json").write_text(
+                json.dumps(r["rows"], indent=1), encoding="utf-8"
+            )
+        result = {
+            "status": "PIECE_TAG_VISIBILITY_MODEL",
+            "model_basis": "measured camera_T_board + intrinsics; piece dimensions are operator inputs",
+            "heights": heights.to_dict(),
+            "square_size_mm": sq_mm,
+            "by_tag_size_mm": per_size,
+            "caveat": "Model prediction only; confirm with a printed test set at real heights",
+            "hardware_commands": 0,
+        }
+    elif cmd == "discover-piece-identities":
+        result = ls.run_discover_piece_identities(
+            _piece_cam_config(args),
+            external_anchors_path=args.external_anchors,
+            intrinsics_path=args.intrinsics,
+            expected_placement=pid.parse_expected_placement(args.expected_placement),
+            heights=_load_height_table(args),
+            output_dir=args.output,
+            min_stable_frames=args.min_stable_frames,
+            headless=args.headless,
+            max_frames=args.max_frames,
+        )
+    elif cmd == "track-piece-set":
+        result = ls.run_track_piece_set(
+            _piece_cam_config(args),
+            external_anchors_path=args.external_anchors,
+            intrinsics_path=args.intrinsics,
+            piece_registry=pid.load_bound_piece_registry(args.piece_registry),
+            output_dir=args.output,
+            min_stable_frames=args.min_stable_frames,
+            removed_after_unseen_frames=args.removed_after_unseen_frames,
+            max_stationary_drift_mm=args.max_stationary_drift_mm,
+            headless=args.headless,
+            max_frames=args.max_frames,
+        )
+    elif cmd == "verify-stockfish":
+        result = ls.verify_stockfish(args.stockfish, output_dir=args.output)
+    elif cmd == "register-anchors-with-pieces":
+        from . import camera_game_live as cgl
+
+        args.external_anchors = None
+        result = cgl.run_register_anchors_with_pieces(
+            _piece_cam_config(args),
+            intrinsics_path=args.intrinsics,
+            board_width_mm=args.board_width_mm,
+            manifest_path=args.orientation_manifest,
+            output_dir=args.output,
+            anchor_ids=tuple(args.anchor_ids),
+            anchor_tag_size_mm=args.anchor_tag_size_mm,
+            n_frames=args.frames,
+        )
+    elif cmd == "play-camera-chess":
+        from . import camera_game_live as cgl
+
+        if args.intrinsics is None:
+            raise SafetyFault("--intrinsics is required for the camera chess game")
+        if args.heights_from_registration is not None:
+            est = json.loads(args.heights_from_registration.read_text(encoding="utf-8"))
+            h_mm = float(est["piece_tag_height_estimate"]["estimated_tag_height_mm"])
+            heights = pid.PieceHeightTable(
+                {t: h_mm for t in "PNBRQK"},
+                ruler_verified=False,
+                source=f"camera_estimated_common_cube_height:{args.heights_from_registration}",
+            )
+        else:
+            heights = _load_height_table(args)
+        result = cgl.run_camera_chess_game(
+            _piece_cam_config(args),
+            external_anchors_path=args.external_anchors,
+            intrinsics_path=args.intrinsics,
+            heights=heights,
+            manifest_path=args.manifest,
+            output_dir=args.output,
+            stockfish_path=args.stockfish,
+            human_color=args.human_color,
+            engine_think_time_s=args.think_time_s,
+            engine_skill_level=args.skill_level,
+            engine_multipv=args.multipv,
+            min_stable_frames=args.min_stable_frames,
+            binding_stable_frames=args.binding_stable_frames,
+            removed_after_unseen_frames=args.removed_after_unseen_frames,
+            headless=args.headless,
+            max_frames=args.max_frames,
+            demo_copy_dir=args.demo_copy_dir,
+            resume_run=args.resume_run,
+            video_segment_seconds=(None if args.video_segment_seconds <= 0 else args.video_segment_seconds),
+        )
+    elif cmd == "measure-witness-tag":
+        if args.intrinsics is None:
+            raise SafetyFault("--intrinsics is required for witness-tag measurement")
+        result = ls.run_measure_witness_tag(
+            _piece_cam_config(args),
+            external_anchors_path=args.external_anchors,
+            intrinsics_path=args.intrinsics,
+            witness_tag_id=args.witness_tag_id,
+            tag_size_mm=args.tag_size_mm,
+            n_frames=args.frames,
+            output_dir=args.output,
+        )
+    elif cmd == "compare-witness-measurements":
+        result = ls.compare_witness_measurements(
+            json.loads(args.before.read_text(encoding="utf-8")),
+            json.loads(args.after.read_text(encoding="utf-8")),
+            expected_delta_mm=(
+                tuple(args.expected_delta_board_mm)
+                if args.expected_delta_board_mm is not None
+                else None
+            ),
+            tolerance_mm=args.tolerance_mm,
+            min_frames=args.min_frames,
+        )
+        args.output.mkdir(parents=True, exist_ok=True)
+        if (args.output / "result.json").exists():
+            raise SafetyFault(f"Refusing to overwrite existing evidence {args.output / 'result.json'}")
+        (args.output / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    else:  # play-human-game
+        result = ls.run_human_game(
+            _piece_cam_config(args),
+            external_anchors_path=args.external_anchors,
+            intrinsics_path=args.intrinsics,
+            piece_registry=pid.load_bound_piece_registry(args.piece_registry),
+            output_dir=args.output,
+            stockfish_path=args.stockfish,
+            human_color=args.human_color,
+            engine_think_time_s=args.think_time_s,
+            min_stable_frames=args.min_stable_frames,
+            removed_after_unseen_frames=args.removed_after_unseen_frames,
+            headless=args.headless,
+            max_frames=args.max_frames,
+        )
+    args.output.mkdir(parents=True, exist_ok=True)
+    out_json = args.output / "result.json"
+    if cmd in ("print-piece-tag-allocation", "assess-piece-tag-visibility"):
+        out_json.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+    print(json.dumps(result, indent=2, default=str)[:20000])
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -2779,26 +2996,48 @@ def main():
         help="Run read-only connection check against dual MockDobotSerial streams",
     )
     ro_dobots.add_argument("--output", type=Path, required=True)
-    com5_ro = commands.add_parser("commission-com5-readonly")
+    com5_ro = commands.add_parser(
+        "commission-com5-readonly", aliases=["commission-arm-readonly"]
+    )
     com5_ro.add_argument(
         "--mock",
         action="store_true",
-        help="Run single-arm COM5 commissioning check against MockDobotSerial",
+        help="Run single-arm commissioning check against MockDobotSerial",
     )
-    com5_ro.add_argument("--port", default="COM5")
-    com5_ro.add_argument("--expected-serial", default=LEFT_DOBOT_USB_SERIAL)
+    com5_ro.add_argument(
+        "--arm-side",
+        choices=("left", "right"),
+        default="left",
+        help="Physical arm under test; --expected-serial must equal that arm's canonical USB serial",
+    )
+    com5_ro.add_argument(
+        "--port",
+        default=None,
+        help="COM port (default COM5 for left; REQUIRED for right, from discover-dobots)",
+    )
+    com5_ro.add_argument(
+        "--expected-serial",
+        default=None,
+        help="Defaults to the canonical USB serial for --arm-side",
+    )
     com5_ro.add_argument("--min-safe-z", type=float, default=5.0)
     com5_ro.add_argument("--output", type=Path, required=True)
-    com5_clear = commands.add_parser("clear-com5-alarms")
-    com5_clear.add_argument("--port", default="COM5")
-    com5_clear.add_argument("--expected-serial", default=LEFT_DOBOT_USB_SERIAL)
+    com5_clear = commands.add_parser("clear-com5-alarms", aliases=["clear-arm-alarms"])
+    com5_clear.add_argument("--arm-side", choices=("left", "right"), default="left",
+                            help="left = Black/COM5 (default), right = White/COM6")
+    com5_clear.add_argument("--port", default=None, help="Default: COM5 for left, COM6 for right")
+    com5_clear.add_argument("--expected-serial", default=None,
+                            help="Default: the canonical USB serial of --arm-side")
     com5_clear.add_argument("--min-safe-z", type=float, default=5.0)
     com5_clear.add_argument("--confirm-repositioned", action="store_true")
     com5_clear.add_argument("--mock", action="store_true")
     com5_clear.add_argument("--output", type=Path, required=True)
-    com5_step = commands.add_parser("supervised-com5-step")
-    com5_step.add_argument("--port", default="COM5")
-    com5_step.add_argument("--expected-serial", default=LEFT_DOBOT_USB_SERIAL)
+    com5_step = commands.add_parser("supervised-com5-step", aliases=["supervised-arm-step"])
+    com5_step.add_argument("--arm-side", choices=("left", "right"), default="left",
+                           help="left = Black/COM5 (default), right = White/COM6")
+    com5_step.add_argument("--port", default=None, help="Default: COM5 for left, COM6 for right")
+    com5_step.add_argument("--expected-serial", default=None,
+                           help="Default: the canonical USB serial of --arm-side")
     com5_step.add_argument("--dx", type=float, default=0.0)
     com5_step.add_argument("--dy", type=float, default=0.0)
     com5_step.add_argument("--dz", type=float, default=5.0)
@@ -2819,6 +3058,12 @@ def main():
     reg_cal.add_argument("--max-error-m", type=float, default=0.002)
     reg_cal.add_argument("--provenance", default="measured_calibrated")
     reg_cal.add_argument("--output", type=Path, required=True)
+    est_static = commands.add_parser("estimate-static-tag-calibration")
+    est_static.add_argument("--input-json", type=Path, required=True)
+    est_static.add_argument("--output", type=Path, default=None)
+    cal_witness = commands.add_parser("calibrate-arm-witness")
+    cal_witness.add_argument("--input-json", type=Path, required=True)
+    cal_witness.add_argument("--output", type=Path, default=None)
     checklist_cmd = commands.add_parser("commissioning-checklist")
     checklist_cmd.add_argument(
         "--checklist",
@@ -2858,7 +3103,163 @@ def main():
     dual_dobot.add_argument("--stockfish", type=Path, default=None)
     dual_dobot.add_argument("--turns", type=int, default=1)
     dual_dobot.add_argument("--output", type=Path, required=True)
+    # --- Piece identity, staged tracking, Stockfish, camera-only game (perception only) ---
+    def _add_cam_args(sp):
+        sp.add_argument("--mvs-camera", action="store_true")
+        sp.add_argument("--mvs-serial", default="00DA8639425")
+        sp.add_argument("--exposure-us", type=float, default=10000.0)
+        sp.add_argument("--gain-db", type=float, default=0.0)
+        sp.add_argument("--image", type=Path, default=None)
+        sp.add_argument("--video", type=Path, default=None)
+        sp.add_argument("--intrinsics", type=Path, default=None)
+        sp.add_argument("--external-anchors", type=Path, required=True)
+        sp.add_argument("--max-frames", type=int, default=0)
+        sp.add_argument("--headless", action="store_true")
+        sp.add_argument("--output", type=Path, required=True)
+
+    def _add_height_args(sp):
+        sp.add_argument("--heights-json", type=Path, default=None,
+                        help="JSON {tag_height_mm_by_type: {P: mm, ...}, ruler_verified, source}")
+        sp.add_argument("--tag-height-mm", nargs="*", default=None,
+                        help="Per-type caliper heights, e.g. P=45.0 N=52.5")
+        sp.add_argument("--heights-ruler-verified", action="store_true")
+
+    alloc = commands.add_parser("print-piece-tag-allocation")
+    alloc.add_argument("--output", type=Path, required=True)
+    vis = commands.add_parser("assess-piece-tag-visibility")
+    vis.add_argument("--intrinsics", type=Path, required=True)
+    vis.add_argument("--external-anchors", type=Path, required=True)
+    vis.add_argument("--tag-size-mm", type=float, nargs="+", required=True,
+                     help="Candidate black-border tag side length(s) in mm")
+    vis.add_argument("--min-px-per-cell", type=float, default=4.0)
+    vis.add_argument("--neighbor-piece-radius-mm", type=float, default=14.0)
+    _add_height_args(vis)
+    vis.add_argument("--output", type=Path, required=True)
+    disc_p = commands.add_parser("discover-piece-identities")
+    _add_cam_args(disc_p)
+    _add_height_args(disc_p)
+    disc_p.add_argument("--expected-placement", default=STARTING_FEN,
+                        help="FEN or placement (subsets allowed), e.g. 8/3pp3/8/8/8/8/3PP3/8")
+    disc_p.add_argument("--min-stable-frames", type=int, default=10)
+    tps = commands.add_parser("track-piece-set")
+    _add_cam_args(tps)
+    tps.add_argument("--piece-registry", type=Path, required=True)
+    tps.add_argument("--min-stable-frames", type=int, default=3)
+    tps.add_argument("--removed-after-unseen-frames", type=int, default=15)
+    tps.add_argument("--max-stationary-drift-mm", type=float, default=6.0)
+    vsf = commands.add_parser("verify-stockfish")
+    vsf.add_argument("--stockfish", type=Path, default=None)
+    vsf.add_argument("--output", type=Path, required=True)
+    phg = commands.add_parser("play-human-game")
+    _add_cam_args(phg)
+    phg.add_argument("--piece-registry", type=Path, required=True)
+    phg.add_argument("--stockfish", type=Path, default=None)
+    phg.add_argument("--human-color", choices=("white", "black", "both"), default="white")
+    phg.add_argument("--think-time-s", type=float, default=0.5)
+    phg.add_argument("--min-stable-frames", type=int, default=3)
+    phg.add_argument("--removed-after-unseen-frames", type=int, default=15)
+    mwt = commands.add_parser("measure-witness-tag")
+    _add_cam_args(mwt)
+    mwt.add_argument("--witness-tag-id", type=int, required=True)
+    mwt.add_argument("--tag-size-mm", type=float, required=True,
+                     help="Caliper-measured black-border side of the witness tag")
+    mwt.add_argument("--frames", type=int, default=30)
+    cwm = commands.add_parser("compare-witness-measurements")
+    cwm.add_argument("--before", type=Path, required=True)
+    cwm.add_argument("--after", type=Path, required=True)
+    cwm.add_argument("--expected-delta-board-mm", type=float, nargs=3, default=None)
+    cwm.add_argument("--tolerance-mm", type=float, default=1.0)
+    cwm.add_argument("--min-frames", type=int, default=10)
+    cwm.add_argument("--output", type=Path, required=True)
+    rawp = commands.add_parser("register-anchors-with-pieces")
+    rawp.add_argument("--mvs-camera", action="store_true")
+    rawp.add_argument("--mvs-serial", default="00DA8639425")
+    rawp.add_argument("--exposure-us", type=float, default=10000.0)
+    rawp.add_argument("--gain-db", type=float, default=0.0)
+    rawp.add_argument("--image", type=Path, default=None)
+    rawp.add_argument("--video", type=Path, default=None)
+    rawp.add_argument("--intrinsics", type=Path, required=True)
+    rawp.add_argument("--board-width-mm", type=float, required=True)
+    rawp.add_argument("--orientation-manifest", type=Path, required=True,
+                      help="Printed piece-tag manifest; decides the 0/180 deg board orientation")
+    rawp.add_argument("--anchor-ids", nargs="+", type=int, default=[40, 41, 42, 43])
+    rawp.add_argument("--anchor-tag-size-mm", type=float, default=24.0)
+    rawp.add_argument("--frames", type=int, default=10)
+    rawp.add_argument("--output", type=Path, required=True)
+    pcc = commands.add_parser("play-camera-chess")
+    _add_cam_args(pcc)
+    _add_height_args(pcc)
+    pcc.add_argument("--heights-from-registration", type=Path, default=None,
+                     help="register-anchors-with-pieces result.json: use its camera-estimated common tag height")
+    pcc.add_argument("--manifest", type=Path, default=None,
+                     help="Printed piece-tag manifest (independent cross-check; mismatch blocks the game)")
+    pcc.add_argument("--stockfish", type=Path, default=None)
+    pcc.add_argument("--human-color", choices=("white", "black", "both"), default="white")
+    pcc.add_argument("--think-time-s", type=float, default=0.5)
+    pcc.add_argument("--skill-level", type=int, default=None, help="Stockfish Skill Level 0..20")
+    pcc.add_argument("--multipv", type=int, default=3)
+    pcc.add_argument("--min-stable-frames", type=int, default=3)
+    pcc.add_argument("--binding-stable-frames", type=int, default=5)
+    pcc.add_argument("--removed-after-unseen-frames", type=int, default=15)
+    pcc.add_argument("--demo-copy-dir", type=Path, default=None)
+    pcc.add_argument("--resume-run", type=Path, default=None,
+                     help="Continue a saved play-camera-chess run (its piece registry + verified moves)")
+    pcc.add_argument("--video-segment-seconds", type=float, default=60.0,
+                     help="Rotate crash-safe video segments every N s of video (0 = legacy single MP4)")
+    # --- Dual-Dobot autonomous game (dry-run backend; hardware backend fails closed) ---
+    dg = commands.add_parser("dual-dobot-game", help="Two Stockfish players, two Dobot arms (dry-run by default)")
+    dg.add_argument("--mode", choices=("dry-run", "hardware"), default="dry-run")
+    dg.add_argument("--output", type=Path, required=True)
+    dg.add_argument("--stockfish", type=Path, default=None)
+    dg.add_argument("--mock-engines", action="store_true",
+                    help="Seeded random legal-move players instead of Stockfish (tests / no engine)")
+    dg.add_argument("--seed", type=int, default=0)
+    dg.add_argument("--max-plies", type=int, default=200)
+    dg.add_argument("--fen", default=STARTING_FEN)
+    dg.add_argument("--white-think-time-s", type=float, default=0.2)
+    dg.add_argument("--black-think-time-s", type=float, default=0.2)
+    dg.add_argument("--white-skill-level", type=int, default=None)
+    dg.add_argument("--black-skill-level", type=int, default=None)
+    dg.add_argument("--hardware-config", type=Path, default=None)
+    dg.add_argument("--operator-token", default=None)
+    dr = commands.add_parser("dual-dobot-readiness", help="List missing calibration/commissioning (no port opened)")
+    dr.add_argument("--hardware-config", type=Path, default=None)
+    dr.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
+    if args.command in ("estimate-static-tag-calibration", "calibrate-arm-witness"):
+        payload = json.loads(args.input_json.read_text(encoding="utf-8"))
+        if args.command == "estimate-static-tag-calibration":
+            result = estimate_static_arm_calibration_from_tags(**payload)
+        else:
+            result = calibrate_arm_from_witness_correspondences(**payload)
+        if args.output is not None:
+            if args.output.suffix.lower() == ".json":
+                args.output.parent.mkdir(parents=True, exist_ok=True)
+                args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+            else:
+                args.output.mkdir(parents=True, exist_ok=True)
+                (args.output / "result.json").write_text(
+                    json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+                )
+        print(json.dumps(result, indent=2))
+        return
+    if args.command in ("dual-dobot-game", "dual-dobot-readiness"):
+        _run_dual_game_command(args)
+        return
+    if args.command in (
+        "print-piece-tag-allocation",
+        "assess-piece-tag-visibility",
+        "discover-piece-identities",
+        "track-piece-set",
+        "verify-stockfish",
+        "play-human-game",
+        "measure-witness-tag",
+        "compare-witness-measurements",
+        "register-anchors-with-pieces",
+        "play-camera-chess",
+    ):
+        _run_piece_and_game_command(args)
+        return
     if args.command == "preflight":
         from .commissioning import run_commissioning_preflight
 
@@ -3493,10 +3894,22 @@ def main():
             "write_commands_sent": 0,
             "hardware_commands": 0,
         }
-    elif args.command == "commission-com5-readonly":
+    elif args.command in ("commission-com5-readonly", "commission-arm-readonly"):
+        if args.expected_serial is None:
+            args.expected_serial = DOBOT_ARM_USB_SERIALS[args.arm_side]
+        if args.port is None:
+            if args.arm_side != "left":
+                raise SafetyFault(
+                    "--port is required for the right arm; resolve it by USB serial with discover-dobots"
+                )
+            args.port = "COM5"
+        other_side = "right" if args.arm_side == "left" else "left"
         ctrl = SingleDobotCommissioningController(
             connected_port=args.port,
             connected_serial=args.expected_serial,
+            connected_arm_side=args.arm_side,
+            disconnected_port=("COM6" if other_side == "right" else "COM5"),
+            disconnected_serial=DOBOT_ARM_USB_SERIALS[other_side],
         )
         if args.mock:
             sim_stream = MockDobotSerial(
@@ -3536,32 +3949,68 @@ def main():
             diag["blocked_write_attempts"] = int(
                 getattr(stream, "blocked_writes", 0)
             )
+            other_enumerated = None
+            try:
+                from serial.tools import list_ports as _lp
+
+                other_enumerated = next(
+                    (
+                        p.device
+                        for p in _lp.comports()
+                        if str(p.serial_number or "").upper()
+                        == str(ctrl.disconnected_serial).upper()
+                    ),
+                    None,
+                )
+            except Exception:
+                other_enumerated = None
             diag["disconnected_arm"] = {
-                "arm_side": "right",
+                "arm_side": ctrl.disconnected_arm_side,
                 "historical_port": ctrl.disconnected_port,
                 "expected_serial_number": ctrl.disconnected_serial,
-                "connection_state": "DISCONNECTED",
+                # Passive USB enumeration only; the other arm's port is never opened in this run.
+                "connection_state": (
+                    f"USB_ENUMERATED_ON_{other_enumerated}_NOT_QUERIED_IN_THIS_RUN"
+                    if other_enumerated
+                    else "NOT_ENUMERATED"
+                ),
                 "available_for_planning": False,
             }
             if diag["arm_ready"]:
                 live_pose = _pose_from_mm_deg_dict(diag["pose_mm_deg"])
-                diag["guarded_free_space_5mm_plan"] = (
-                    ctrl.plan_guarded_free_space_step_mm(
-                        live_pose,
-                        delta_xyz_mm=(0.0, 0.0, 5.0),
-                        min_safe_z_mm=args.min_safe_z,
+                try:
+                    diag["guarded_free_space_5mm_plan"] = (
+                        ctrl.plan_guarded_free_space_step_mm(
+                            live_pose,
+                            delta_xyz_mm=(0.0, 0.0, 5.0),
+                            min_safe_z_mm=args.min_safe_z,
+                        )
                     )
-                )
+                except SafetyFault as exc:
+                    # Offline planning only; a rejected target must never discard the
+                    # read-only evidence already captured from the controller.
+                    diag["guarded_free_space_5mm_plan"] = None
+                    diag["guarded_free_space_plan_blockers"] = [
+                        f"Offline +5 mm Z plan rejected: {exc}"
+                    ]
             else:
                 diag["guarded_free_space_5mm_plan"] = None
                 diag["guarded_free_space_plan_blockers"] = list(
                     diag["readiness_blockers"]
                 )
             result = diag
-    elif args.command == "clear-com5-alarms":
+    elif args.command in ("clear-com5-alarms", "clear-arm-alarms"):
+        other_side = "right" if args.arm_side == "left" else "left"
+        if args.expected_serial is None:
+            args.expected_serial = DOBOT_ARM_USB_SERIALS[args.arm_side]
+        if args.port is None:
+            args.port = "COM5" if args.arm_side == "left" else "COM6"
         ctrl = SingleDobotCommissioningController(
             connected_port=args.port,
             connected_serial=args.expected_serial,
+            connected_arm_side=args.arm_side,
+            disconnected_port=("COM6" if other_side == "right" else "COM5"),
+            disconnected_serial=DOBOT_ARM_USB_SERIALS[other_side],
         )
         if not args.confirm_repositioned:
             raise SafetyFault(
@@ -3580,10 +4029,18 @@ def main():
         result = ctrl.clear_alarms_after_reposition(stream, **kwargs)
         result["usb_port_record"] = port_rec
         result["hardware_commands"] = 0
-    elif args.command == "supervised-com5-step":
+    elif args.command in ("supervised-com5-step", "supervised-arm-step"):
+        other_side = "right" if args.arm_side == "left" else "left"
+        if args.expected_serial is None:
+            args.expected_serial = DOBOT_ARM_USB_SERIALS[args.arm_side]
+        if args.port is None:
+            args.port = "COM5" if args.arm_side == "left" else "COM6"
         ctrl = SingleDobotCommissioningController(
             connected_port=args.port,
             connected_serial=args.expected_serial,
+            connected_arm_side=args.arm_side,
+            disconnected_port=("COM6" if other_side == "right" else "COM5"),
+            disconnected_serial=DOBOT_ARM_USB_SERIALS[other_side],
         )
         if args.execute:
             if args.approved_plan is None:
@@ -3944,6 +4401,35 @@ def main():
         json.dumps(result, indent=2, allow_nan=False) + "\n"
     )
     print(json.dumps(result, indent=2))
+
+
+def _run_dual_game_command(args) -> None:
+    from . import dual_game as dgm
+
+    if args.command == "dual-dobot-readiness":
+        result = dgm.evaluate_hardware_readiness(args.hardware_config)
+        if args.output is not None:
+            args.output.mkdir(parents=True, exist_ok=True)
+            (args.output / "readiness.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        print(json.dumps(result, indent=2))
+        return
+    if args.mode == "hardware":
+        # Fails closed before any engine or port is opened.
+        dgm.require_physical_game_authorization(args.hardware_config, operator_token=args.operator_token)
+    players = dgm.DualStockfishPlayers(
+        dgm.EngineSideConfig("white", args.white_think_time_s, args.white_skill_level),
+        dgm.EngineSideConfig("black", args.black_think_time_s, args.black_skill_level),
+        stockfish_path=args.stockfish, mock=args.mock_engines, seed=args.seed,
+        avoid_promotions=args.mock_engines,
+    )
+    result = dgm.run_dual_dobot_game(
+        output_dir=args.output, players=players, mode=args.mode, max_plies=args.max_plies,
+        start_fen=args.fen, hardware_config_path=args.hardware_config, operator_token=args.operator_token,
+    )
+    summary = {k: result[k] for k in ("status", "termination", "mode", "plies", "final_fen", "outcome",
+                                      "fault", "hardware_commands")}
+    summary["output"] = str(args.output)
+    print(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":
