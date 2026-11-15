@@ -1,0 +1,64 @@
+"""Offline tests for the guarded-motion program planner (no serial port, no hardware)."""
+
+import pytest
+
+from chess_robot_hardware.guarded_motion import plan_program
+from chess_robot_hardware.safety import SafetyFault
+
+# COM6 hover pose recorded on 2026-11-15 (controller frame, EEPROM bias 0).
+START = {"x_mm": 175.4968, "y_mm": 6.6225, "z_mm": 5.3218, "r_deg": 4.7118,
+         "j1_deg": 2.1611, "j2_deg": 33.6738, "j3_deg": 46.7247, "j4_deg": 2.5507}
+BIAS = [0.0, 0.0, 0.0]
+
+
+def _plan(steps, **kw):
+    return plan_program(START, steps, bias=BIAS, **kw)
+
+
+def test_pick_sequence_plans_and_returns_to_hover():
+    steps = ([{"type": "suction", "on": True}] + [{"type": "descend", "dz": 10.0}] * 5
+             + [{"type": "descend", "dz": 1.3218}, {"type": "wait", "s": 3.0}]
+             + [{"type": "lift", "dz": 10.0}] * 5 + [{"type": "lift", "dz": 1.3218}])
+    plan = _plan(steps, z_floor_mm=-46.0)
+    lowest = min(s["expected_xyz_mm"][2] for s in plan)
+    assert lowest == pytest.approx(-46.0, abs=0.01)
+    assert plan[-1]["expected_xyz_mm"][2] == pytest.approx(START["z_mm"], abs=0.01)
+    # xy unchanged through a vertical pick
+    assert plan[-1]["expected_xyz_mm"][0] == pytest.approx(START["x_mm"], abs=0.01)
+
+
+def test_descend_below_floor_is_rejected():
+    with pytest.raises(SafetyFault, match="floor"):
+        _plan([{"type": "descend", "dz": 10.0}], z_floor_mm=0.0)
+
+
+def test_descend_below_start_without_explicit_floor_is_rejected():
+    with pytest.raises(SafetyFault):
+        _plan([{"type": "descend", "dz": 5.0}])
+
+
+@pytest.mark.parametrize("step", [{"type": "lift", "dz": 10.5}, {"type": "lift", "dz": 0.0},
+                                  {"type": "j1", "dj1": 25.0}, {"type": "move", "dx": 70.0, "dy": 0.0},
+                                  {"type": "teleport"}])
+def test_out_of_envelope_steps_are_rejected(step):
+    with pytest.raises(SafetyFault):
+        _plan([step], min_lift_for_rotation_mm=0.0)
+
+
+def test_lateral_move_only_at_or_above_session_start_height():
+    with pytest.raises(SafetyFault, match="lateral"):
+        _plan([{"type": "descend", "dz": 10.0}, {"type": "move", "dx": 10.0, "dy": 0.0}], z_floor_mm=-20.0)
+
+
+def test_j1_rotation_keeps_radius_and_height():
+    plan = _plan([{"type": "j1", "dj1": 15.0}], min_lift_for_rotation_mm=0.0)
+    r0 = (START["x_mm"] ** 2 + START["y_mm"] ** 2) ** 0.5
+    assert plan[0]["expected_radius_mm"] == pytest.approx(r0, abs=0.01)
+    assert plan[0]["expected_xyz_mm"][2] == pytest.approx(START["z_mm"], abs=0.01)
+    assert plan[0]["expected_joints_deg"][0] == pytest.approx(START["j1_deg"] + 15.0, abs=1e-6)
+
+
+def test_lateral_move_keeps_tool_orientation():
+    plan = _plan([{"type": "move", "dx": 30.0, "dy": 0.0}])
+    j1, _, _, j4 = plan[0]["expected_joints_deg"]
+    assert j1 + j4 == pytest.approx(START["j1_deg"] + START["j4_deg"], abs=1e-3)

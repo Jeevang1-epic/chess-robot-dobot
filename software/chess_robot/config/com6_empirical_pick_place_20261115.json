@@ -1,0 +1,105 @@
+{
+  "_comment": "COM6 (right/White) EMPIRICAL pick-and-place data from the 2026-11-15 e2->e4 demo. Camera + FK/IK derived; NOT a formal multi-pose calibration.",
+  "status": "EMPIRICAL_DEMO_VERIFIED_ONE_MOVE",
+  "date": "2026-11-15",
+  "arm_side": "right",
+  "port": "COM6",
+  "usb_serial": "58E9040942",
+  "eeprom_sn": "DT1426010182",
+  "controller_frame": "flange, EEPROM end-effector bias [0,0,0]",
+  "camera_arc_fit": {
+    "j1_axis_board_xy_mm": [
+      -5.417239511954602,
+      -284.9805618107588
+    ],
+    "base_yaw_deg": 83.70640147141697,
+    "tool_radial_mm": 59.694710420631466,
+    "assumed_cup_height_at_hover_mm": 82.0,
+    "method": "J1 sweep +15/-15/-15/+15 deg at z=+5.32, suction cup located in Hikrobot frames, board registration from anchors 40/41 + 31 piece tags"
+  },
+  "cube_top_height_mm_camera": 27.72,
+  "hover_z_mm": 5.3218,
+  "pick_z_mm": -44.0,
+  "place_z_mm": -44.0,
+  "contact_z_estimate_mm": -42.5,
+  "camera_measured_flange_correction_mm": [
+    -4.74,
+    0.99
+  ],
+  "verified_pick": {
+    "square": "e2",
+    "tag": 104,
+    "flange_xy_mm": [
+      135.08144414945903,
+      1.0814151549598006
+    ],
+    "z_mm": -44.0
+  },
+  "verified_place": {
+    "square": "e4",
+    "flange_xy_mm": [
+      204.01534408825398,
+      6.1257050844008045
+    ],
+    "z_mm": -44.0
+  },
+  "speeds": {
+    "coordinate_mm_s": 10.0,
+    "joint_deg_s": 15.0,
+    "ratio_pct": 25.0
+  },
+  "evidence": [
+    ".runtime/demo_motion_20261115/exec_e2_to_e4_final/result.json",
+    ".runtime/demo_motion_20261115/cam3/demo.mp4",
+    "operator visual confirmation 2026-11-15 20:00"
+  ],
+  "superseded_by_v2_after_base_moved_back_43mm": true,
+  "v2": {
+    "status": "EMPIRICAL_DEMO_VERIFIED_ONE_MOVE",
+    "time": "2026-11-15 ~20:25",
+    "note": "Bases moved back ~43 mm by operator; recalibrated by camera J1 sweep",
+    "camera_arc_fit": {
+      "j1_axis_board_xy_mm": [
+        -4.203624229381501,
+        -327.89379083495936
+      ],
+      "base_yaw_deg": 83.19011801576877,
+      "tool_radial_mm_fit": 68.5446074065596,
+      "rms_mm": 0.25141995053776406,
+      "cup_height_model": "cup_height_above_board_mm = flange_z + 70.2"
+    },
+    "hover_z_mm": 5.3218,
+    "camera_hover_correction_mm": [
+      1.3692651880947915,
+      -0.4359688589036159
+    ],
+    "hover_alignment_error_mm": [
+      0.5952540596617091,
+      1.3079100143810507
+    ],
+    "STANDARD_PICK_Z_MM": -46.0,
+    "STANDARD_PLACE_Z_MM": -46.0,
+    "SUCTION_DWELL_S": 3.0,
+    "pick_notes": "-44 mm touched but did not seal on this placement; -46 mm with 3 s dwell lifted the pawn. Operator: this height applies to ~all pieces (equal cube height ~27.7 mm).",
+    "move": {
+      "src": "e2",
+      "dst": "e4",
+      "pick_flange_xy": [
+        176.86610581308003,
+        6.1865123886987625
+      ],
+      "place_flange_xy": [
+        243.7399494335716,
+        11.512868895440484
+      ],
+      "placed_offset_from_e4_centre_mm": [
+        0.6,
+        3.4
+      ]
+    },
+    "reach": {
+      "e4_flange_radius_mm": 242.66504343497903,
+      "max_flange_radius_at_pick_z_mm": 278
+    }
+  }
+}

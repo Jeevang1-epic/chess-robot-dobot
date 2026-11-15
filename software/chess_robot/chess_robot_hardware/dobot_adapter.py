@@ -3221,10 +3221,12 @@ class SingleDobotCommissioningController:
             radial_reach_mm=(radial - 2.0, reach_hi),
             z_bounds_mm=(-50.0, 160.0),
             min_safe_z_mm=float(start_pose.z_mm) - 0.5,
-            max_step_xyz_mm=float(self.max_guarded_step_mm),
+            # +0.05 mm: float round-off on a planned 10.000 mm step must not trip the transport cap.
+            max_step_xyz_mm=float(self.max_guarded_step_mm) + 0.05,
             max_step_r_deg=0.5,
             max_age_s=0.5,
-            command_timeout_s=10.0,
+            # Effective speed = coordinate speed x ratio (e.g. 10 mm/s x 25 % = 2.5 mm/s): allow 30 s.
+            command_timeout_s=30.0,
         )
 
     def plan_vertical_lift_step_mm(
@@ -3288,8 +3290,8 @@ class SingleDobotCommissioningController:
             "speed_profile": {
                 "velocity_xyz_mm_s": float(velocity_xyz_mm_s),
                 "accel_xyz_mm_s2": float(accel_xyz_mm_s2),
-                "velocity_ratio_pct": 10.0,
-                "accel_ratio_pct": 10.0,
+                "velocity_ratio_pct": 25.0,
+                "accel_ratio_pct": 25.0,
             },
             "waived_readiness_checks": list(self.VERTICAL_LIFT_WAIVABLE_BLOCKER_PREFIXES),
             "end_effector_actions": "DISABLED_NONE",
