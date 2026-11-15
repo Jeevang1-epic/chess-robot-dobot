@@ -3196,6 +3196,108 @@ class SingleDobotCommissioningController:
             "hardware_commands": 0,
         }
 
+    # Readiness blockers that a pure +Z lift may waive (and why):
+    #  - EEPROM tool bias != configured tool: a vertical MOVL keeps J1 and J4 fixed, so the tool tip
+    #    translates by exactly the flange delta whatever the tool offset is.
+    #  - radial reach / start Z below min_safe_z: the lift moves AWAY from the board at constant radius.
+    VERTICAL_LIFT_WAIVABLE_BLOCKER_PREFIXES = (
+        "Controller EEPROM end-effector bias",
+        "Dobot radial reach",
+        "Current Z=",
+    )
+
+    def _vertical_lift_limits(self, start_pose: DobotPose, controller_tool_bias_mm) -> DobotLimits:
+        """Controller-frame limits for ONE pure +Z lift: tool = the controller's own reported bias."""
+        bias = [float(v) for v in controller_tool_bias_mm]
+        if len(bias) != 3 or not all(math.isfinite(v) for v in bias) or abs(bias[1]) > 0.5:
+            raise SafetyFault(f"VERTICAL LIFT BLOCKED: unusable controller tool bias {controller_tool_bias_mm!r}")
+        radial = math.hypot(start_pose.x_mm, start_pose.y_mm)
+        reach_hi = DOBOT_REAR_ARM_MM + DOBOT_FOREARM_MM + abs(bias[0]) - 1.0
+        if not (2.5 < radial < reach_hi):
+            raise SafetyFault(f"VERTICAL LIFT BLOCKED: start radius {radial:.2f} mm outside linkage range")
+        return DobotLimits(
+            tool_offset_r_mm=bias[0],
+            tool_offset_z_mm=bias[2],
+            radial_reach_mm=(radial - 2.0, reach_hi),
+            z_bounds_mm=(-50.0, 160.0),
+            min_safe_z_mm=float(start_pose.z_mm) - 0.5,
+            max_step_xyz_mm=float(self.max_guarded_step_mm),
+            max_step_r_deg=0.5,
+            max_age_s=0.5,
+            command_timeout_s=10.0,
+        )
+
+    def plan_vertical_lift_step_mm(
+        self,
+        current_pose: DobotPose,
+        *,
+        controller_tool_bias_mm,
+        dz_mm: float = 5.0,
+        velocity_xyz_mm_s: float = 10.0,
+        accel_xyz_mm_s2: float = 10.0,
+    ) -> dict:
+        """Plan ONE pure upward (+Z) MOVL step in the controller's own frame. Sends nothing."""
+        dz = float(dz_mm)
+        if not (math.isfinite(dz) and 0.0 < dz <= min(10.0, self.max_guarded_step_mm)):
+            raise SafetyFault(f"VERTICAL LIFT BLOCKED: dz={dz_mm!r} must be in (0, 10] mm (upward only)")
+        if not (0.0 < float(velocity_xyz_mm_s) <= self.max_guarded_speed_mm_s):
+            raise SafetyFault("VERTICAL LIFT BLOCKED: speed outside guarded limit")
+        if not (0.0 < float(accel_xyz_mm_s2) <= self.max_guarded_speed_mm_s):
+            raise SafetyFault("VERTICAL LIFT BLOCKED: acceleration outside guarded limit")
+        limits = self._vertical_lift_limits(current_pose, controller_tool_bias_mm)
+        kin = DobotKinematics(limits)
+        # Live joints must reproduce the live Cartesian pose in the controller frame.
+        fx, fy, fz, _ = kin.fk_mm(current_pose.j1_deg, current_pose.j2_deg, current_pose.j3_deg, current_pose.j4_deg)
+        fk_err = math.sqrt((fx - current_pose.x_mm) ** 2 + (fy - current_pose.y_mm) ** 2 + (fz - current_pose.z_mm) ** 2)
+        if fk_err > 0.5:
+            raise SafetyFault(f"VERTICAL LIFT BLOCKED: controller-frame FK residual {fk_err:.3f} mm > 0.5 mm")
+        sj = kin.ik_mm(current_pose.x_mm, current_pose.y_mm, current_pose.z_mm, current_pose.r_deg)
+        if max(abs(sj[1] - current_pose.j2_deg), abs(sj[2] - current_pose.j3_deg)) > 0.3:
+            raise SafetyFault("VERTICAL LIFT BLOCKED: IK of live pose does not reproduce live J2/J3")
+        tx, ty, tz, tr = current_pose.x_mm, current_pose.y_mm, current_pose.z_mm + dz, current_pose.r_deg
+        tj = kin.ik_mm(tx, ty, tz, tr)  # validates joint bounds and J3-J2 coupling
+        if abs(tj[0] - sj[0]) > 0.05:
+            raise SafetyFault("VERTICAL LIFT BLOCKED: J1 would change")
+        # Check intermediate points along the straight line (MOVL) for joint-limit violations.
+        for k in range(1, 10):
+            kin.ik_mm(tx, ty, current_pose.z_mm + dz * k / 10.0, tr)
+
+        def _pose(x, y, z, r, j):
+            return {"x_mm": round(x, 4), "y_mm": round(y, 4), "z_mm": round(z, 4), "r_deg": round(r, 4),
+                    "j1_deg": round(j[0], 4), "j2_deg": round(j[1], 4), "j3_deg": round(j[2], 4), "j4_deg": round(j[3], 4)}
+
+        return {
+            "status": "VERTICAL_LIFT_PLANNED_AWAITING_OPERATOR_GO",
+            "vertical_lift_only": True,
+            "arm_side": self.connected_arm_side,
+            "port": self.connected_port,
+            "serial_number": self.connected_serial,
+            "ptp_mode": "PTP_MOVL_XYZ",
+            "ptp_mode_id": PTP_MOVL_XYZ,
+            "frame": "controller frame (flange + controller EEPROM bias); identical tip delta for pure Z",
+            "controller_tool_bias_mm": [round(float(v), 4) for v in controller_tool_bias_mm],
+            "start_pose_mm_deg": _pose(current_pose.x_mm, current_pose.y_mm, current_pose.z_mm, current_pose.r_deg,
+                                       (current_pose.j1_deg, current_pose.j2_deg, current_pose.j3_deg, current_pose.j4_deg)),
+            "delta_xyz_mm": [0.0, 0.0, round(dz, 4)],
+            "delta_r_deg": 0.0,
+            "step_distance_mm": round(dz, 4),
+            # Dobot r = J1 + J4; with r and J1 unchanged, J4 stays at its live value.
+            "target_pose_mm_deg": _pose(tx, ty, tz, tr, (tj[0], tj[1], tj[2], current_pose.j4_deg)),
+            "joint_delta_deg": [round(tj[i] - (current_pose.j1_deg, current_pose.j2_deg, current_pose.j3_deg)[i], 4) for i in range(3)],
+            "controller_frame_fk_residual_mm": round(fk_err, 4),
+            "speed_profile": {
+                "velocity_xyz_mm_s": float(velocity_xyz_mm_s),
+                "accel_xyz_mm_s2": float(accel_xyz_mm_s2),
+                "velocity_ratio_pct": 10.0,
+                "accel_ratio_pct": 10.0,
+            },
+            "waived_readiness_checks": list(self.VERTICAL_LIFT_WAIVABLE_BLOCKER_PREFIXES),
+            "end_effector_actions": "DISABLED_NONE",
+            "queue_handling": "SetQueuedCmdClear before queuing (drops stale queued commands)",
+            "requires_explicit_operator_go": True,
+            "hardware_commands": 0,
+        }
+
     def execute_guarded_free_space_step_mm(
         self,
         serial_stream,
@@ -3245,15 +3347,36 @@ class SingleDobotCommissioningController:
             },
             hardware_execution_authorized=True,
         )
+        vertical_lift = bool(plan.get("vertical_lift_only", False))
+        step_limits = self.limits
+        if vertical_lift:
+            d = [float(v) for v in plan.get("delta_xyz_mm", [])]
+            if len(d) != 3 or abs(d[0]) > 1e-9 or abs(d[1]) > 1e-9 or not (0.0 < d[2] <= 10.0):
+                raise SafetyFault("VERTICAL LIFT BLOCKED: plan delta is not a pure upward Z step <= 10 mm")
+            ps = plan["start_pose_mm_deg"]
+            step_limits = self._vertical_lift_limits(
+                DobotPose(float(ps["x_mm"]), float(ps["y_mm"]), float(ps["z_mm"]), float(ps["r_deg"]),
+                          float(ps["j1_deg"]), float(ps["j2_deg"]), float(ps["j3_deg"]), float(ps["j4_deg"]), 0.0, 0.0),
+                plan["controller_tool_bias_mm"],
+            )
         transport = DobotUSBTransport(
             serial_stream,
-            self.limits,
+            step_limits,
             allow_writes=True,
             mode="hardware",
             commissioning_checklist=single_step_checklist,
             clock=clock,
         )
         try:
+            if vertical_lift:
+                live_bias = transport.read_end_effector_bias_mm()
+                if len(live_bias) != 3 or max(
+                    abs(float(a) - float(b)) for a, b in zip(live_bias, plan["controller_tool_bias_mm"])
+                ) > 0.05:
+                    raise SafetyFault(
+                        f"GUARDED MOTION ABORTED BEFORE WRITE: controller tool bias {live_bias} != planned "
+                        f"{plan['controller_tool_bias_mm']}"
+                    )
             before_pose = transport.get_pose()
             planned_start = plan["start_pose_mm_deg"]
             start_drift_mm = math.sqrt(
@@ -3272,6 +3395,9 @@ class SingleDobotCommissioningController:
             acc_mm_s2 = min(float(spd.get("accel_xyz_mm_s2", 15.0)), self.max_guarded_speed_mm_s)
             ratio_pct = min(float(spd.get("velocity_ratio_pct", 15.0)), 25.0)
 
+            if vertical_lift:
+                # Drop any stale queued commands (e.g. left by another tool) so StartExec runs only ours.
+                transport._transact(CMD_SET_QUEUED_CMD_CLEAR, rw=True, is_queued=False)
             # Set conservative PTP coordinate speed/accel and common ratio (queued ctrl=0x03)
             coord_params = struct.pack("<4f", vel_mm_s, 15.0, acc_mm_s2, 15.0)
             transport._transact(
@@ -3310,6 +3436,8 @@ class SingleDobotCommissioningController:
                 + (after_pose.y_mm - float(target["y_mm"])) ** 2
                 + (after_pose.z_mm - float(target["z_mm"])) ** 2
             )
+            if alarms_after.has_alarm:
+                raise SafetyFault(f"Dobot alarm after step: {list(alarms_after.descriptions)}")
             return {
                 "status": "CONTROLLER_STEP_ACKED_PHYSICAL_MOVEMENT_UNVERIFIED",
                 "physical_movement_status": "PHYSICAL_MOVEMENT_UNVERIFIED",
@@ -3340,6 +3468,7 @@ class SingleDobotCommissioningController:
                 "controller_tracking_error_mm": round(tracking_err, 4),
                 "alarms_after_hex": alarms_after.raw_bytes.hex(),
                 "motion_commands_sent": 1,
+                "vertical_lift_only": vertical_lift,
             }
         except Exception:
             transport.stop()

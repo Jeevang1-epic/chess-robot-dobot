@@ -192,8 +192,16 @@ switch ($Mode) {
     }
     "supervised-test" {
         Write-Host "READ-ONLY: reads the $Arm arm pose and writes a guarded-step PLAN. No motion command is sent." -ForegroundColor Yellow
-        $code = Invoke-Cli @("supervised-arm-step", "--arm-side", $Arm, "--dz", "5.0", "--output", $Out)
-        Write-Host "Executing a plan is a separate, supervisor-approved CLI call (see README 'Physical gates')."
+        # Pure +Z lift in the controller frame: valid whatever the (unmeasured) tool offset is.
+        $code = Invoke-Cli @("supervised-arm-step", "--arm-side", $Arm, "--vertical-lift-only",
+                             "--dx", "0", "--dy", "0", "--dz", "5.0", "--output", $Out)
+        $plan = Join-Path $Out "step_plan.json"
+        if ($code -eq 0 -and (Test-Path $plan)) {
+            Write-Host "`nPlan: $plan" -ForegroundColor Green
+            Write-Host "Execute ONLY with operator + lab-supervisor approval, E-stop hand on the arm's 12 V supply:" -ForegroundColor Yellow
+            Write-Host "  cd software\chess_robot"
+            Write-Host "  python -m chess_robot_hardware.cli supervised-arm-step --arm-side $Arm --approved-plan `"$plan`" --execute --confirm-go GO --operator-present --workspace-clear --output `"$Out\exec`""
+        }
     }
     "autonomous-game" {
         $a = @("dual-dobot-game", "--mode", "hardware", "--output", $Out, "--max-plies", "$MaxPlies")

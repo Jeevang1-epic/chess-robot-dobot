@@ -112,6 +112,9 @@ def _compute_guarded_step_plan_sha256(plan: dict) -> str:
         "speed_profile": plan.get("speed_profile"),
         "min_safe_z_mm": plan.get("min_safe_z_mm"),
     }
+    if plan.get("vertical_lift_only"):
+        canonical["vertical_lift_only"] = True
+        canonical["controller_tool_bias_mm"] = plan.get("controller_tool_bias_mm")
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -3044,6 +3047,9 @@ def main():
     com5_step.add_argument("--speed", type=float, default=15.0)
     com5_step.add_argument("--accel", type=float, default=15.0)
     com5_step.add_argument("--min-safe-z", type=float, default=5.0)
+    com5_step.add_argument("--vertical-lift-only", action="store_true",
+                           help="Pure upward +Z MOVL in the controller frame (dx=dy=0, 0<dz<=10); "
+                                "waives only tool-bias / radial / start-Z blockers")
     com5_step.add_argument("--execute", action="store_true")
     com5_step.add_argument("--confirm-go", default="")
     com5_step.add_argument("--operator-present", action="store_true")
@@ -4094,20 +4100,38 @@ def main():
             diag = ctrl.inspect_power_and_controller_status_readonly(
                 stream, **diag_kwargs
             )
-            if not diag["arm_ready"]:
+            lift = bool(getattr(args, "vertical_lift_only", False))
+            blockers = list(diag["readiness_blockers"])
+            if lift:
+                if args.dx != 0.0 or args.dy != 0.0:
+                    raise SafetyFault("--vertical-lift-only requires --dx 0 --dy 0")
+                blockers = [b for b in blockers if not b.startswith(
+                    SingleDobotCommissioningController.VERTICAL_LIFT_WAIVABLE_BLOCKER_PREFIXES)]
+            if blockers:
                 raise SafetyFault(
-                    "ARM NOT READY FOR GUARDED STEP PLAN: "
-                    + "; ".join(diag["readiness_blockers"])
+                    "ARM NOT READY FOR GUARDED STEP PLAN: " + "; ".join(blockers)
                 )
             live_pose = _pose_from_mm_deg_dict(diag["pose_mm_deg"])
-            plan = ctrl.plan_guarded_free_space_step_mm(
-                live_pose,
-                delta_xyz_mm=(args.dx, args.dy, args.dz),
-                delta_r_deg=0.0,
-                velocity_xyz_mm_s=args.speed,
-                accel_xyz_mm_s2=args.accel,
-                min_safe_z_mm=args.min_safe_z,
-            )
+            if lift:
+                plan = ctrl.plan_vertical_lift_step_mm(
+                    live_pose,
+                    controller_tool_bias_mm=diag["end_effector_bias_xyz_mm"],
+                    dz_mm=args.dz,
+                    velocity_xyz_mm_s=min(args.speed, 10.0),
+                    accel_xyz_mm_s2=min(args.accel, 10.0),
+                )
+                plan["waived_blockers_observed"] = [b for b in diag["readiness_blockers"] if b.startswith(
+                    SingleDobotCommissioningController.VERTICAL_LIFT_WAIVABLE_BLOCKER_PREFIXES)]
+                plan["alarms_hex_at_plan"] = diag["alarms_hex"]
+            else:
+                plan = ctrl.plan_guarded_free_space_step_mm(
+                    live_pose,
+                    delta_xyz_mm=(args.dx, args.dy, args.dz),
+                    delta_r_deg=0.0,
+                    velocity_xyz_mm_s=args.speed,
+                    accel_xyz_mm_s2=args.accel,
+                    min_safe_z_mm=args.min_safe_z,
+                )
             plan["usb_port_record"] = port_rec
             plan["eeprom_device_sn"] = diag["eeprom_device_sn"]
             plan["read_queries_sent"] = int(
