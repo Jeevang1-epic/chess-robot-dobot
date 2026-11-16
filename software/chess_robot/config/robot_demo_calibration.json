@@ -71,7 +71,7 @@
       ],
       "yaw": -87.80673611494461,
       "tool": 72.24469712353337,
-      "transit_z_mm": -2.11,
+      "transit_z_mm": 6.0,
       "sweep_rms_mm": 0.16950127000559048,
       "board_fit_rms_mm": 1.3310092652357866,
       "board_fit_points": 10,
