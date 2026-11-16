@@ -26,7 +26,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game")]
+    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo")]
     [string]$Mode = "doctor",
     [string]$Python = "",
     [string]$Stockfish = "",
@@ -49,7 +49,9 @@ param(
     [double]$ExposureUs = 13000,
     [double]$BoardWidthMm = 279.0,
     [string]$DemoCopyDir = "",
-    [switch]$Headless
+    [switch]$Headless,
+    [string]$StartMoves = "",            # robot-demo: moves already on the board, e.g. "e2e4 e7e5"
+    [switch]$PlanOnly                    # robot-demo: read-only (checks + camera + engine choices), no motion
 )
 
 $ErrorActionPreference = "Stop"
@@ -202,6 +204,18 @@ switch ($Mode) {
             Write-Host "  cd software\chess_robot"
             Write-Host "  python -m chess_robot_hardware.cli supervised-arm-step --arm-side $Arm --approved-plan `"$plan`" --execute --confirm-go GO --operator-present --workspace-clear --output `"$Out\exec`""
         }
+    }
+    "robot-demo" {
+        # Two Stockfish players, two real Dobots (demo scope: non-capture moves each arm reaches directly).
+        $plies = if ($PSBoundParameters.ContainsKey("MaxPlies")) { $MaxPlies } else { 6 }
+        $a = @("-m", "chess_robot_hardware.robot_demo", "--max-plies", "$plies", "--white-skill", "$WhiteSkill",
+               "--black-skill", "$BlackSkill", "--think-s", "$ThinkTimeS")
+        if ($StartMoves) { $a += @("--start-moves", $StartMoves) }
+        if ($Sf) { $a += @("--stockfish", $Sf) }
+        if ($PlanOnly) { $a += "--plan-only" }
+        Write-Host "Close the MVS viewer and any camera recorder first (one camera process at a time)." -ForegroundColor Yellow
+        Push-Location $Pkg
+        try { & $Py @a; $code = $LASTEXITCODE } finally { Pop-Location }
     }
     "autonomous-game" {
         $a = @("dual-dobot-game", "--mode", "hardware", "--output", $Out, "--max-plies", "$MaxPlies")

@@ -1,0 +1,80 @@
+{
+  "_comment": "Robot-demo calibration (EMPIRICAL, camera J1-sweep fit). Valid only while neither controller has rebooted since calibration; robot_demo refuses otherwise.",
+  "calibrated_at_epoch": 1794809460.0,
+  "calibrated_at": "2026-11-16 11:41",
+  "controller_uptime_at_calibration_s": {
+    "left": 713.1,
+    "right": 707.2
+  },
+  "intrinsics_path": "docs/hardware/evidence/2026-11-12/camera_intrinsics.json",
+  "camera_serial": "00DA8639425",
+  "camera_T_board": [
+    [
+      0.9226000088158139,
+      0.1366671787927963,
+      0.3607371702138243,
+      -0.059942675708113194
+    ],
+    [
+      0.14112784749095017,
+      -0.989891173721925,
+      0.014085270675450682,
+      0.0066346712459947966
+    ],
+    [
+      0.35901553503383515,
+      0.0379149894929096,
+      -0.9325611503682327,
+      1.3773290747119393
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "cube_top_mm": 27.13,
+  "cup_height_offset_mm": 70.2,
+  "pick_z_mm": -46.0,
+  "retry_pick_z_mm": -48.0,
+  "suction_dwell_s": 2.5,
+  "profile": {
+    "coord_speed_mm_s": 40,
+    "joint_speed_deg_s": 45,
+    "ratio_pct": 50,
+    "max_vertical_step_mm": 50,
+    "max_lateral_mm": 150
+  },
+  "arms": {
+    "right": {
+      "name": "COM6",
+      "color": "white",
+      "axis": [
+        -5.3589660222326945,
+        -329.0460217323643
+      ],
+      "yaw": 84.06404932481719,
+      "tool": 62.43435989876255,
+      "transit_z_mm": 5.32,
+      "sweep_rms_mm": 0.1357185847785837
+    },
+    "left": {
+      "name": "COM5",
+      "color": "black",
+      "axis": [
+        -0.20827284895975076,
+        341.0118720428442
+      ],
+      "yaw": -96.24470244517867,
+      "tool": 65.72525911405734,
+      "transit_z_mm": -2.11,
+      "sweep_rms_mm": 0.3432928506712468
+    }
+  },
+  "limits": {
+    "max_flange_radius_mm": 265.0,
+    "max_j2_deg_at_pick": 80.0,
+    "max_hover_correction_mm": 8.0
+  }
+}

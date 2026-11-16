@@ -62,3 +62,24 @@ def test_lateral_move_keeps_tool_orientation():
     plan = _plan([{"type": "move", "dx": 30.0, "dy": 0.0}])
     j1, _, _, j4 = plan[0]["expected_joints_deg"]
     assert j1 + j4 == pytest.approx(START["j1_deg"] + START["j4_deg"], abs=1e-3)
+
+
+def test_program_profile_defaults_are_conservative_and_caps_enforced():
+    from chess_robot_hardware.guarded_motion import program_profile
+    d = program_profile({})
+    assert d == {"max_vertical_step_mm": 10.0, "max_lateral_mm": 60.0, "coord_speed_mm_s": 10.0,
+                 "joint_speed_deg_s": 15.0, "ratio_pct": 25.0}
+    fast = program_profile({"max_vertical_step_mm": 50, "max_lateral_mm": 150, "coord_speed_mm_s": 40,
+                            "joint_speed_deg_s": 45, "ratio_pct": 50})
+    assert fast["coord_speed_mm_s"] == 40 and fast["ratio_pct"] == 50
+    for bad in ({"max_vertical_step_mm": 60}, {"max_lateral_mm": 200}, {"coord_speed_mm_s": 80},
+                {"joint_speed_deg_s": 90}, {"ratio_pct": 100}, {"ratio_pct": 0}):
+        with pytest.raises(SafetyFault):
+            program_profile(bad)
+
+
+def test_large_vertical_step_allowed_only_with_profile():
+    with pytest.raises(SafetyFault):
+        _plan([{"type": "lift", "dz": 30.0}])
+    plan = _plan([{"type": "descend", "dz": 45.0}], z_floor_mm=-46.0, max_vertical_step_mm=50.0)
+    assert plan[0]["expected_xyz_mm"][2] == pytest.approx(START["z_mm"] - 45.0, abs=0.01)

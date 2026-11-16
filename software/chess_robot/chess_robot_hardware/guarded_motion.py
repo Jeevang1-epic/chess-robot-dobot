@@ -53,6 +53,26 @@ MAX_J1_STEP_DEG = 20.0
 COORD_SPEED_MM_S = 10.0
 JOINT_SPEED_DEG_S = 15.0
 RATIO_PCT = 25.0
+# Hard caps for program-level speed/step overrides (defaults above stay the conservative values).
+CAP_VERTICAL_STEP_MM = 50.0
+CAP_LATERAL_MM = 150.0
+CAP_COORD_SPEED_MM_S = 50.0
+CAP_JOINT_SPEED_DEG_S = 60.0
+CAP_RATIO_PCT = 60.0
+
+
+def program_profile(prog: dict) -> dict:
+    """Speed/step profile requested by a program, clamped to the hard caps."""
+    def cap(key, default, hi):
+        v = float(prog.get(key, default))
+        if not (0.0 < v <= hi):
+            raise SafetyFault(f"program {key}={v} outside (0, {hi}]")
+        return v
+    return {"max_vertical_step_mm": cap("max_vertical_step_mm", MAX_LIFT_MM, CAP_VERTICAL_STEP_MM),
+            "max_lateral_mm": cap("max_lateral_mm", 60.0, CAP_LATERAL_MM),
+            "coord_speed_mm_s": cap("coord_speed_mm_s", COORD_SPEED_MM_S, CAP_COORD_SPEED_MM_S),
+            "joint_speed_deg_s": cap("joint_speed_deg_s", JOINT_SPEED_DEG_S, CAP_JOINT_SPEED_DEG_S),
+            "ratio_pct": cap("ratio_pct", RATIO_PCT, CAP_RATIO_PCT)}
 
 
 def controller_frame_limits(bias_r_mm: float, bias_z_mm: float) -> DobotLimits:
@@ -60,12 +80,13 @@ def controller_frame_limits(bias_r_mm: float, bias_z_mm: float) -> DobotLimits:
     return DobotLimits(
         tool_offset_r_mm=bias_r_mm, tool_offset_z_mm=bias_z_mm,
         radial_reach_mm=(20.0, reach_hi), z_bounds_mm=(-60.0, 150.0), min_safe_z_mm=-55.0,
-        max_step_xyz_mm=MAX_LIFT_MM + 0.05, max_step_r_deg=0.5, max_age_s=0.5, command_timeout_s=30.0,
+        max_step_xyz_mm=CAP_LATERAL_MM + 0.05, max_step_r_deg=0.5, max_age_s=0.5, command_timeout_s=30.0,
     )
 
 
 def plan_program(start: dict, steps: list[dict], *, bias, min_lift_for_rotation_mm: float = 25.0,
-                 z_floor_mm: float | None = None, max_lateral_mm: float = 60.0) -> list[dict]:
+                 z_floor_mm: float | None = None, max_lateral_mm: float = 60.0,
+                 max_vertical_step_mm: float = MAX_LIFT_MM) -> list[dict]:
     """Return per-step planned start/target joints and Cartesian poses (controller frame). Sends nothing."""
     lim = controller_frame_limits(float(bias[0]), float(bias[2]))
     kin = DobotKinematics(lim)
@@ -79,8 +100,8 @@ def plan_program(start: dict, steps: list[dict], *, bias, min_lift_for_rotation_
         kind = st.get("type")
         if kind in ("lift", "descend"):
             dz = float(st["dz"])
-            if not (0.0 < dz <= MAX_LIFT_MM):
-                raise SafetyFault(f"step {i}: dz must be in (0, {MAX_LIFT_MM}] mm")
+            if not (0.0 < dz <= min(max_vertical_step_mm, CAP_VERTICAL_STEP_MM)):
+                raise SafetyFault(f"step {i}: dz must be in (0, {max_vertical_step_mm}] mm")
             tz = z + dz if kind == "lift" else z - dz
             if tz < z_floor - 0.05:
                 raise SafetyFault(f"step {i}: descend below program Z floor ({tz:.2f} < {z_floor:.2f})")
@@ -107,7 +128,7 @@ def plan_program(start: dict, steps: list[dict], *, bias, min_lift_for_rotation_
         elif kind == "move":
             dx, dy = float(st["dx"]), float(st["dy"])
             dist = math.hypot(dx, dy)
-            if not (0.0 < dist <= max_lateral_mm):
+            if not (0.0 < dist <= min(max_lateral_mm, CAP_LATERAL_MM)):
                 raise SafetyFault(f"step {i}: lateral move must be in (0, {max_lateral_mm}] mm")
             if z < start_z - 0.3:
                 raise SafetyFault(f"step {i}: lateral moves only at or above the session start Z ({z:.2f} < {start_z:.2f})")
@@ -185,9 +206,12 @@ def run(args) -> dict:
         start = transport.get_pose()  # validates alarms, joints, FK consistency (controller frame)
         result.update(eeprom_sn=sn, controller_bias_mm=bias, start_pose=_pose_dict(start))
         prog = json.loads(Path(args.program).read_text(encoding="utf-8"))
+        prof = program_profile(prog)
         plan = plan_program(_pose_dict(start), steps, bias=bias,
                             min_lift_for_rotation_mm=float(args.min_lift_for_rotation_mm),
-                            z_floor_mm=prog.get("z_floor_mm"), max_lateral_mm=float(prog.get("max_lateral_mm", 60.0)))
+                            z_floor_mm=prog.get("z_floor_mm"), max_lateral_mm=prof["max_lateral_mm"],
+                            max_vertical_step_mm=prof["max_vertical_step_mm"])
+        result["profile"] = prof
         result["plan"] = plan
         if not execute:
             result["status"] = "PROGRAM_PLANNED_READ_ONLY"
@@ -195,11 +219,11 @@ def run(args) -> dict:
         snap_dir = Path(args.snap_dir) if args.snap_dir else None
         transport._transact(CMD_SET_QUEUED_CMD_CLEAR, rw=True, is_queued=False)
         transport._transact(CMD_SET_PTP_COORDINATE_PARAMS, rw=True, is_queued=True,
-                            params=struct.pack("<4f", COORD_SPEED_MM_S, 15.0, COORD_SPEED_MM_S, 15.0))
+                            params=struct.pack("<4f", prof["coord_speed_mm_s"], 15.0, prof["coord_speed_mm_s"], 15.0))
         transport._transact(CMD_SET_PTP_JOINT_PARAMS, rw=True, is_queued=True,
-                            params=struct.pack("<8f", *([JOINT_SPEED_DEG_S] * 4 + [JOINT_SPEED_DEG_S] * 4)))
+                            params=struct.pack("<8f", *([prof["joint_speed_deg_s"]] * 8)))
         transport._transact(CMD_SET_PTP_COMMON_PARAMS, rw=True, is_queued=True,
-                            params=struct.pack("<2f", RATIO_PCT, RATIO_PCT))
+                            params=struct.pack("<2f", prof["ratio_pct"], prof["ratio_pct"]))
         transport._transact(CMD_SET_QUEUED_CMD_START_EXEC, rw=True, is_queued=False)
         _snap(snap_dir, "step00_start")
         for st in plan:
