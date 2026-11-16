@@ -206,3 +206,47 @@ def test_human_reply_made_while_robot_was_checking_is_accepted():
     assert g.early_human_move(b, t).uci() == "b5a4"
     g.scan_union = lambda frames=4: dict(t)                            # nothing moved: no early reply
     assert g.early_human_move(b, t) is None
+
+
+def test_board_mismatch_is_reported_once_and_rechecked(capsys):
+    g, logs = _console_game()
+    b = chess.Board(); t = start_tags(); mv = chess.Move.from_uci("g1f3")
+    broken = dict(t); broken.pop(chess.G1)
+    g.scan = lambda: (None, {tag: (sq, None, 0.0) for sq, tag in broken.items()})
+    assert g.resync(b, t, mv)[2] is False and g.resync(b, t, mv)[2] is False
+    assert capsys.readouterr().out.count("does not match") == 1 and logs.count("board_mismatch") == 1
+    g.scan = lambda: (None, {tag: (sq, None, 0.0) for sq, tag in t.items()})
+    assert g.resync(b, t, mv)[2] and g._mismatch is None       # pieces fixed: continues by itself
+
+
+def test_camera_is_reopened_after_it_stopped(monkeypatch, tmp_path):
+    import chess_robot_hardware.live_view as lv
+
+    class FakeCam:
+        def __init__(self, cfg, run_dir, show_window=True, record=True):
+            self.error = None; self.show_window = show_window; self.status = {}
+            self.video_path = run_dir / "game_video.mp4" if record else None; self.started = False
+        def is_alive(self): return self.started
+        def start(self): self.started = True
+        def release(self): self.started = False
+
+    monkeypatch.setattr(lv, "LiveCamera", FakeCam)
+    g, logs = _console_game(); g.cfg = {}; g.run_dir = tmp_path
+    old = FakeCam({}, tmp_path); old.start(); old.error = RuntimeError("usb")
+    g.cam = old; g.vision = type("V", (), {})()
+    assert g.camera_ok() and g.cam is not old and g.vision.cam is g.cam
+    assert g.cam.video_path.name == "game_video_2.mp4" and "camera_restarted" in logs
+    assert g.camera_ok() and logs.count("camera_restarted") == 1   # healthy camera: nothing to do
+
+
+def test_results_summary_survives_a_cut_off_log(tmp_path):
+    import runpy
+    from pathlib import Path
+    tool = Path(__file__).resolve().parents[1] / "tools" / "collect_game_results.py"
+    collect = runpy.run_path(str(tool), run_name="collect")["collect"]
+    run = tmp_path / "robot_game_20261116_120000"; run.mkdir()
+    (run / "events.jsonl").write_text('{"event": "start", "mode": "human"}\n{"event": "human_move"}\n{"event": "move_ver',
+                                      encoding="utf-8")
+    assert collect(tmp_path) == 1
+    md = (tmp_path / "test_results" / "RESULTS.md").read_text(encoding="utf-8")
+    assert "| robot_game_20261116_120000 | human | stopped | 0 | 1 |" in md

@@ -612,6 +612,31 @@ class Game(Demo):
                 self.log("recover_failed", arm=self.arms[side].c["name"], reason=str(e2))
         self.paused = True
 
+    def camera_ok(self):
+        """Re-open the camera if it stopped (USB glitch). False = still broken (game stays paused)."""
+        if self.cam.error is None and self.cam.is_alive():
+            return True
+        reason = self.cam.error or "camera thread stopped"
+        from .live_view import LiveCamera
+        old = self.cam
+        try:
+            old.release()
+            n = getattr(self, "_cam_restarts", 0) + 1
+            cam = LiveCamera(self.cfg, self.run_dir, show_window=old.show_window, record=old.video_path is not None)
+            if cam.video_path is not None:                     # keep the earlier video; continue in a new file
+                cam.video_path = self.run_dir / f"game_video_{n + 1}.mp4"
+            cam.status = dict(old.status); cam.start()
+        except Exception as exc:
+            self.log("camera_restart_failed", reason=str(exc))
+            print(f"Camera could not be re-opened ({exc}). Re-plug the camera USB / close the MVS viewer, then type C",
+                  flush=True)
+            self.paused = True
+            return False
+        self.cam = cam; self.vision.cam = cam; self.vision.cap = cam; self._cam_restarts = n
+        self.log("camera_restarted", reason=str(reason), count=n)
+        print("Camera re-opened", flush=True)
+        return True
+
     def early_human_move(self, board_after, tags_after):
         """Human mode: the legal human reply already on the board (placement = position after it), or None."""
         placement = self.scan_union()
@@ -624,6 +649,7 @@ class Game(Demo):
         """After a fault: find whether the interrupted move happened, using the camera. Returns (board, tags, ok)."""
         _, on = self.scan()
         placement = {sq: tag for tag, (sq, xy, d) in on.items()}
+        was_wrong, self._mismatch = getattr(self, "_mismatch", None), None
         if placement == tags:
             return board, tags, True
         if pending is not None:
@@ -640,8 +666,12 @@ class Game(Demo):
                     return b2, t3, True
         diff = sorted({chess.square_name(sq) for sq in set(placement) ^ set(tags)} |
                       {chess.square_name(sq) for sq in placement if sq in tags and placement[sq] != tags[sq]})
-        print(f"Board does not match the game: check squares {' '.join(diff)} and type C", flush=True)
-        self.show(banner="Board mismatch - fix pieces, then C", banner_color=(0, 0, 255))
+        if diff != was_wrong:                                   # print once per new mismatch, not every re-check
+            print(f"Board does not match the game: check squares {' '.join(diff)} "
+                  "(it continues by itself once they are right; P pause, N new game, E end)", flush=True)
+            self.log("board_mismatch", squares=diff)
+        self._mismatch = diff
+        self.show(banner="Board mismatch - fix " + " ".join(diff[:6]), banner_color=(0, 0, 255))
         return board, tags, False
 
     # ---------- main ----------
@@ -724,19 +754,33 @@ class Game(Demo):
             time.sleep(1.5)
             if getattr(self, "cam", None):
                 self.cam.release()
+            try:
+                import runpy
+                tool = Path(__file__).resolve().parents[1] / "tools" / "collect_game_results.py"
+                n = runpy.run_path(str(tool), run_name="collect")["collect"]()
+                print(f"Results saved: {n} runs in .runtime/test_results/RESULTS.md", flush=True)
+            except Exception as exc:
+                print(f"(results summary not updated: {exc})", flush=True)
 
     def run_game(self, board, tags, game, node, engines, names, human_color):
         """Play until the game ends or the operator types end/restart. Problems pause the game, never end it."""
-        a = self.args; pending = None
+        a = self.args; pending = None; waiting = False
         while True:
             if not a.plan_only:
                 cmd = self.poll_commands()
                 if cmd:
                     return cmd
+                if not self.camera_ok():
+                    continue
             if pending is not None:                                 # resuming after a fault
-                board_new, tags_new, ok = self.resync(board, tags, pending)
+                try:
+                    board_new, tags_new, ok = self.resync(board, tags, pending)
+                except SafetyFault as exc:
+                    self.pause_on_fault(exc, "board re-check"); continue
                 if not ok:
-                    self.paused = True; continue
+                    waiting = True; time.sleep(2.0); continue       # re-check until the pieces are fixed
+                if waiting:
+                    waiting = False; self.show(banner=None); print("Board matches now - continuing", flush=True)
                 if len(board_new.move_stack) > len(board.move_stack):
                     node = node.add_variation(pending)
                 board, tags, pending = board_new, tags_new, None
@@ -850,6 +894,10 @@ def main() -> int:
     except SafetyFault as exc:
         print(f"\nSTOPPED SAFELY: {exc}", flush=True)
         return 2
+    except KeyboardInterrupt:
+        print("\nSTOPPED with Ctrl+C: arm motion stopped, pump off, game saved "
+              "(run again without -NewGame to continue).", flush=True)
+        return 130
     return 0
 
 

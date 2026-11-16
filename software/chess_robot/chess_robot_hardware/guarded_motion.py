@@ -282,7 +282,7 @@ def run(args) -> dict:
         result["status"] = "PROGRAM_EXECUTED_ALL_STEPS_VERIFIED"
         result["end_pose"] = _pose_dict(transport.get_pose())
         return result
-    except Exception as exc:
+    except BaseException as exc:  # includes Ctrl+C: always stop the arm and the pump
         result["status"] = "ABORTED"
         result["error"] = f"{type(exc).__name__}: {exc}"
         if execute:
