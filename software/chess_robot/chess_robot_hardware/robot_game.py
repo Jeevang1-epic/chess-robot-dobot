@@ -630,7 +630,7 @@ class Game(Demo):
             t2 = self.apply_tags(board, pending, tags)
             if placement == t2:
                 b2 = board.copy(); b2.push(pending); self.log("resync_move_completed", move=pending.uci()); return b2, t2, True
-            if self.args.mode == "human":
+            if getattr(getattr(self, "args", None), "mode", "dual") == "human":
                 b2 = board.copy(); b2.push(pending)
                 early = self.early_human_move(b2, t2)
                 if early is not None:
