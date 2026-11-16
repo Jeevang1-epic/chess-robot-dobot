@@ -1,0 +1,134 @@
+"""Live camera window + video recording for the robot chess game.
+
+One background thread owns the Hikrobot camera: it keeps grabbing frames, draws the game status on them,
+shows them in a window and writes them to an MP4 in the run folder (local only, never committed).
+The game logic asks this thread for fresh frames, so the camera is opened exactly once per game.
+Press Q or Esc in the window to stop the game after the current move.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+
+import chess
+import cv2
+import numpy as np
+
+from .robot_demo import Vision, open_camera_with_retry, square_xy
+from .safety import SafetyFault
+
+WINDOW = "Chess Robot - live"
+DISPLAY_W, DISPLAY_H = 1296, 972
+
+
+class LiveCamera(threading.Thread):
+    def __init__(self, cfg, run_dir: Path, *, show_window=True, record=True, fps=8.0):
+        super().__init__(daemon=True)
+        self.cap = open_camera_with_retry(cfg)
+        self.lock = threading.Lock()
+        self.frame = None
+        self.count = 0
+        self.stop_flag = False
+        self.quit_requested = False
+        self.show_window = show_window
+        self.video_path = run_dir / "game_video.mp4" if record else None
+        self.fps = fps
+        self.writer = None
+        self.status = {"title": "", "lines": [], "banner": None, "banner_color": (0, 0, 255), "highlight": []}
+        self.geometry = Vision(cfg, open_camera=False)   # projection only
+        self.error = None
+
+    # ---------- thread ----------
+    def run(self):
+        try:
+            while not self.stop_flag:
+                ok, f = self.cap.read()
+                if not ok or f is None:
+                    time.sleep(0.03)
+                    continue
+                with self.lock:
+                    self.frame = f
+                    self.count += 1
+                disp = self.render(f)
+                if self.video_path is not None:
+                    if self.writer is None:
+                        self.writer = cv2.VideoWriter(str(self.video_path), cv2.VideoWriter_fourcc(*"mp4v"), self.fps,
+                                                      (disp.shape[1], disp.shape[0]))
+                    self.writer.write(disp)
+                if self.show_window:
+                    cv2.imshow(WINDOW, disp)
+                    k = cv2.waitKey(1) & 0xFF
+                    if k in (ord("q"), ord("Q"), 27):
+                        self.quit_requested = True
+        except Exception as exc:  # keep the reason for the game loop
+            self.error = exc
+        finally:
+            if self.writer is not None:
+                self.writer.release()
+            self.cap.release()
+            if self.show_window:
+                cv2.destroyAllWindows()
+
+    def grab(self, timeout_s=5.0):
+        """A full-resolution frame captured after this call (never a stale buffered image)."""
+        with self.lock:
+            c0 = self.count
+        t_end = time.time() + timeout_s
+        while time.time() < t_end:
+            if self.error is not None:
+                raise SafetyFault(f"camera stopped: {self.error}")
+            with self.lock:
+                if self.count >= c0 + 2 and self.frame is not None:
+                    return self.frame.copy()
+            time.sleep(0.02)
+        raise SafetyFault("camera returned no frame (re-plug the camera USB cable / close the MVS viewer)")
+
+    def release(self):
+        self.stop_flag = True
+        self.join(timeout=5.0)
+
+    # ---------- overlay ----------
+    def set(self, **kw):
+        with self.lock:
+            self.status.update(kw)
+
+    def render(self, frame):
+        disp = cv2.resize(frame, (DISPLAY_W, DISPLAY_H))
+        with self.lock:
+            st = {k: (list(v) if isinstance(v, list) else v) for k, v in self.status.items()}
+        for sq, color in st.get("highlight", []):
+            x, y = square_xy(sq); h = 34.875 / 2
+            pts = np.array([self.geometry.project(x + dx, y + dy, 0.0) for dx, dy in ((-h, -h), (h, -h), (h, h), (-h, h))]) / 2.0
+            cv2.polylines(disp, [pts.astype(np.int32)], True, color, 3)
+        lines = [st.get("title", "")] + st.get("lines", [])
+        panel_h = 24 + 26 * len(lines)
+        over = disp.copy()
+        cv2.rectangle(over, (8, 8), (560, 8 + panel_h), (0, 0, 0), -1)
+        disp = cv2.addWeighted(over, 0.55, disp, 0.45, 0)
+        for i, text in enumerate(lines):
+            cv2.putText(disp, str(text)[:58], (18, 34 + 26 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.62 if i else 0.7,
+                        (255, 255, 255) if i else (0, 255, 255), 1 if i else 2, cv2.LINE_AA)
+        if st.get("banner"):
+            (tw, th), _ = cv2.getTextSize(st["banner"], cv2.FONT_HERSHEY_SIMPLEX, 1.1, 3)
+            x0 = (DISPLAY_W - tw) // 2
+            cv2.rectangle(disp, (x0 - 16, DISPLAY_H - 90), (x0 + tw + 16, DISPLAY_H - 90 + th + 30), st.get("banner_color", (0, 0, 255)), -1)
+            cv2.putText(disp, st["banner"], (x0, DISPLAY_H - 90 + th + 14), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3, cv2.LINE_AA)
+        cv2.putText(disp, time.strftime("%H:%M:%S"), (DISPLAY_W - 130, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+        return disp
+
+
+class LiveVision(Vision):
+    """Vision helpers whose frames come from the LiveCamera thread."""
+
+    def __init__(self, cfg, cam: LiveCamera):
+        super().__init__(cfg, open_camera=False)
+        self.cam = cam
+        self.cap = cam          # .release() stops the camera thread
+
+    def grab(self):
+        return self.cam.grab()
+
+
+def square_name_list(squares):
+    return " ".join(chess.square_name(s) for s in squares)

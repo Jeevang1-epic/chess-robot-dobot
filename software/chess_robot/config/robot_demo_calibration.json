@@ -57,7 +57,7 @@
       "yaw": 84.06404932481719,
       "tool": 62.43435989876255,
       "transit_z_mm": 5.32,
-      "sweep_rms_mm": 0.1357185847785837
+      "sweep_rms_mm": 0.14
     },
     "left": {
       "name": "COM5",
@@ -76,5 +76,36 @@
     "max_flange_radius_mm": 265.0,
     "max_j2_deg_at_pick": 80.0,
     "max_hover_correction_mm": 8.0
-  }
+  },
+  "fast_profile": {
+    "coord_speed_mm_s": 50,
+    "joint_speed_deg_s": 60,
+    "ratio_pct": 60
+  },
+  "_speed_note": "profile (20 mm/s effective) for picks/places near pieces; fast_profile (30 mm/s effective, caps) for transit above the board and returning home",
+  "history": [
+    {
+      "time": "2026-11-16T12:10:21",
+      "arm": "COM6",
+      "old": {
+        "axis": [
+          -5.3589660222326945,
+          -329.0460217323643
+        ],
+        "yaw": 84.06404932481719,
+        "tool": 62.43435989876255
+      },
+      "new": {
+        "axis": [
+          -4.278128275910619,
+          -337.4289190511391
+        ],
+        "yaw": 82.15445747987062,
+        "tool": 72.28300544116638
+      },
+      "rms_mm": 0.8275961931853472,
+      "status": "REJECTED: rms 0.83 > 0.5 mm, wrong-circle triplet; restored the 11:41 verified fit"
+    }
+  ],
+  "calibration_epoch_by_arm": {}
 }

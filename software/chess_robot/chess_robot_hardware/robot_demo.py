@@ -45,30 +45,55 @@ def tag_identity(tag: int):
     return None
 
 
+def calibration_epoch(cfg, side):
+    """Wall-clock time of the side's last calibration (per-arm when available)."""
+    return cfg.get("calibration_epoch_by_arm", {}).get(side, cfg["calibrated_at_epoch"])
+
+
 def square_xy(sq: int):
     return (-122.0625 + chess.square_file(sq) * 34.875, -122.0625 + chess.square_rank(sq) * 34.875)
 
 
+def open_camera_with_retry(cfg, attempts=10):
+    """Open the Hikrobot camera; the previous camera process may still be releasing the device."""
+    last = None
+    for attempt in range(attempts):
+        try:
+            cap = MvsIndustrialCameraCapture(serial_number=cfg["camera_serial"], exposure_time_us=10000.0)
+            ok, _ = cap.read()
+            if ok:
+                cam = getattr(cap, "_cam", None)
+                if cam is not None and hasattr(cam, "MV_CC_SetGrabStrategy"):
+                    cam.MV_CC_SetGrabStrategy(1)  # latest image only: frames are live, not buffered
+                return cap
+            cap.release()
+        except Exception as exc:
+            last = exc
+        time.sleep(1.0)
+    raise SafetyFault(f"camera could not be opened ({last}); re-plug the camera USB cable / close the MVS viewer")
+
+
 class Vision:
-    def __init__(self, cfg):
+    def __init__(self, cfg, open_camera=True):
         intr = json.loads((REPO / cfg["intrinsics_path"]).read_text())
         self.K = np.array(intr["camera_matrix_K"], float); self.dist = np.array(intr["distortion_coeffs"], float).ravel()
         self.T = np.array(cfg["camera_T_board"], float); self.hc = float(cfg["cube_top_mm"])
         p = cv2.aruco.DetectorParameters(); p.adaptiveThreshWinSizeMax = 53; p.minMarkerPerimeterRate = 0.01
         p.polygonalApproxAccuracyRate = 0.08; p.errorCorrectionRate = 1.0
         self.det = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11), p)
-        self.cap = MvsIndustrialCameraCapture(serial_number=cfg["camera_serial"], exposure_time_us=10000.0)
-        self.cap.read()
-        cam = getattr(self.cap, "_cam", None)
-        if cam is not None and hasattr(cam, "MV_CC_SetGrabStrategy"):
-            cam.MV_CC_SetGrabStrategy(1)  # latest image only: frames are live, not buffered
+        if open_camera:
+            self.cap = open_camera_with_retry(cfg)
 
     def grab(self):
         fr = None
-        for _ in range(3):
+        for attempt in range(12):           # tolerate transient empty reads (USB3 camera)
             ok, f = self.cap.read()
-            if ok and f is not None: fr = f
-        if fr is None: raise SafetyFault("camera returned no frame")
+            if ok and f is not None:
+                fr = f
+                if attempt >= 1: break      # take the second good frame: newest image after any queued one
+            else:
+                time.sleep(0.1)
+        if fr is None: raise SafetyFault("camera returned no frame (check the cable / close the MVS viewer)")
         return fr
 
     def ray(self, uv, h_mm):
@@ -132,7 +157,7 @@ class Demo:
     def __init__(self, args):
         self.args = args
         self.cfg = json.loads(CFG_PATH.read_text())
-        self.run_dir = REPO / ".runtime" / f"robot_demo_{datetime.now():%Y%m%d_%H%M%S}"
+        self.run_dir = REPO / ".runtime" / f"{getattr(self, 'RUN_PREFIX', 'robot_demo')}_{datetime.now():%Y%m%d_%H%M%S}"
         (self.run_dir / "snapshots").mkdir(parents=True)
         self.events = open(self.run_dir / "events.jsonl", "a", encoding="utf-8")
         self.arms = {s: Arm(s, self.cfg["arms"][s], self.cfg) for s in ("right", "left")}
@@ -143,9 +168,9 @@ class Demo:
         self.events.write(json.dumps(rec, default=str) + "\n"); self.events.flush()
         print(f"[{rec['t'][11:]}] {kind}: " + ", ".join(f"{k}={v}" for k, v in kw.items() if k not in ("detail",)), flush=True)
 
-    def program(self, side, steps, *, execute, z_floor=None, name="move"):
+    def program(self, side, steps, *, execute, z_floor=None, name="move", fast=False):
         self.n_prog += 1
-        prog = {"description": name, "steps": steps, **self.cfg["profile"]}
+        prog = {"description": name, "steps": steps, **self.cfg["profile"], **(self.cfg.get("fast_profile", {}) if fast else {})}
         if z_floor is not None: prog["z_floor_mm"] = z_floor
         pf = self.run_dir / f"prog_{self.n_prog:03d}_{side}_{name}.json"; pf.write_text(json.dumps(prog, indent=1))
         ns = Namespace(arm_side=side, port=PORT[side], program=str(pf), output=str(self.run_dir / f"exec_{self.n_prog:03d}_{side}_{name}"),
@@ -155,7 +180,7 @@ class Demo:
 
     # ---------- checks ----------
     def preflight(self):
-        now = time.time(); cal_t = self.cfg["calibrated_at_epoch"]
+        now = time.time()
         for side, arm in self.arms.items():
             res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="readpose")
             sp = res["start_pose"]; arm.home = sp
@@ -165,7 +190,7 @@ class Demo:
             self.log("arm_ok", arm=arm.c["name"], eeprom=res.get("eeprom_sn"), bias=res.get("controller_bias_mm"), home=sp)
         uptimes = self.read_uptimes()
         for side, up in uptimes.items():
-            expected = self.cfg["controller_uptime_at_calibration_s"][side] + (now - cal_t)
+            expected = self.cfg["controller_uptime_at_calibration_s"][side] + (now - calibration_epoch(self.cfg, side))
             if up < expected - 120:
                 raise SafetyFault(f"{PORT[side]} rebooted since calibration (uptime {up:.0f} s, expected ~{expected:.0f} s): "
                                   "run the camera J1 re-calibration first (base angle is not kept across power cycles)")

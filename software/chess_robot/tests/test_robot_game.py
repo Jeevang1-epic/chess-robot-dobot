@@ -1,0 +1,131 @@
+"""Offline tests for the full-game move planner (no camera, no serial, no engine)."""
+
+import chess
+import pytest
+
+from chess_robot_hardware.robot_demo import Arm
+from chess_robot_hardware.robot_game import SLOTS, Game, start_tags
+
+CFG = {"pick_z_mm": -46.0, "limits": {"max_flange_radius_mm": 265.0, "max_j2_deg_at_pick": 80.0}}
+# Today's (2026-11-16) geometry: no overlap between the arms.
+FAR = {"right": {"name": "COM6", "axis": [-5.4, -329.0], "yaw": 84.06, "tool": 62.4, "transit_z_mm": 5.32},
+       "left": {"name": "COM5", "axis": [-0.2, 341.0], "yaw": -96.24, "tool": 65.7, "transit_z_mm": -2.11}}
+# Bases ~40 mm closer (as on 2026-11-15 morning): ranks 4-5 reachable by both.
+NEAR = {"right": dict(FAR["right"], axis=[-5.0, -290.0]), "left": dict(FAR["left"], axis=[0.0, 300.0])}
+
+
+def make(geom):
+    g = Game.__new__(Game)
+    g.arms = {s: Arm(s, geom[s], CFG) for s in ("right", "left")}
+    g.captured = {"right": [], "left": []}
+    return g
+
+
+def board_after(moves):
+    b = chess.Board()
+    for u in moves.split():
+        b.push_uci(u)
+    return b
+
+
+def test_start_tags_mapping():
+    t = start_tags()
+    assert t[chess.E2] == 104 and t[chess.E1] == 112 and t[chess.E7] == 120 and t[chess.E8] == 128 and len(t) == 32
+
+
+def test_direct_move_uses_own_arm():
+    legs, why = make(FAR).plan_move(chess.Board(), chess.Move.from_uci("g1f3"))
+    assert legs == [("right", chess.G1, chess.F3)]
+
+
+def test_cross_board_move_rejected_without_overlap_and_relayed_with_overlap():
+    b = board_after("e2e4 e7e5 d2d4 b8c6")
+    mv = chess.Move.from_uci("d4d5")   # White pawn to rank 5
+    assert make(FAR).plan_move(b, mv)[0] is None
+    legs, why = make(NEAR).plan_move(b, mv)
+    assert legs is not None and why == "ok"
+    if len(legs) == 2:   # relay: COM6 to a shared square, COM5 onward
+        assert legs[0][0] == "right" and legs[1][0] == "left" and legs[0][2] == legs[1][1]
+
+
+def test_capture_goes_to_slot_first():
+    b = board_after("e2e4 d7d5")
+    legs, why = make(NEAR).plan_move(b, chess.Move.from_uci("e4d5"))
+    assert legs is not None and legs[0][2] == "slot" and legs[-1][2] == chess.D5
+
+
+def test_castling_moves_king_then_rook():
+    b = board_after("e2e4 e7e5 g1f3 b8c6 f1c4 g8f6")
+    legs, why = make(FAR).plan_move(b, chess.Move.from_uci("e1g1"))
+    assert legs == [("right", chess.E1, chess.G1), ("right", chess.H1, chess.F1)]
+
+
+def test_promotion_is_refused():
+    b = chess.Board("8/P7/8/8/8/8/8/k6K w - - 0 1")
+    legs, why = make(NEAR).plan_move(b, chess.Move.from_uci("a7a8q"))
+    assert legs is None and "promotion" in why
+
+
+def test_apply_tags_capture_castling_en_passant():
+    g = make(FAR)
+    b = board_after("e2e4 d7d5"); t = start_tags()
+    for u in ("e2e4", "d7d5"):
+        t = g.apply_tags(board_after(" ".join(["e2e4", "d7d5"][: ["e2e4", "d7d5"].index(u)])), chess.Move.from_uci(u), t)
+    t2 = g.apply_tags(b, chess.Move.from_uci("e4d5"), t)
+    assert t2[chess.D5] == 104 and 119 not in t2.values() and len(t2) == 31
+    b = board_after("e2e4 e7e5 g1f3 b8c6 f1c4 g8f6"); t = start_tags()
+    for i, u in enumerate("e2e4 e7e5 g1f3 b8c6 f1c4 g8f6".split()):
+        t = g.apply_tags(board_after(" ".join("e2e4 e7e5 g1f3 b8c6 f1c4 g8f6".split()[:i])), chess.Move.from_uci(u), t)
+    t3 = g.apply_tags(b, chess.Move.from_uci("e1g1"), t)
+    assert t3[chess.G1] == 112 and t3[chess.F1] == 115 and chess.E1 not in t3 and chess.H1 not in t3
+
+
+def test_slots_are_off_board_and_reachable_by_their_arm():
+    g = make(FAR)
+    for side, slots in SLOTS.items():
+        assert all(abs(x) > 150 for x, _ in slots)
+        assert g.free_slot(side) is not None
+
+
+def test_resume_accepts_saved_game_plus_one_completed_move():
+    g = make(FAR)
+    moves = "g1f3 d7d6 d2d4 g7g6 b1c3".split()
+    b = chess.Board(); t = start_tags()
+    for u in moves:
+        t = g.apply_tags(b, chess.Move.from_uci(u), t); b.push_uci(u)
+    st = {"moves": moves, "tags": {str(k): v for k, v in t.items()}, "captured": {"right": [], "left": []}}
+    assert g.resume_match(st, dict(t))[2] == "resumed saved game"
+    placed = g.apply_tags(b, chess.Move.from_uci("g8f6"), t)
+    board, tags, why = g.resume_match(st, placed)
+    assert board.move_stack[-1].uci() == "g8f6" and "completed move g8f6" in why
+    assert g.resume_match(st, {chess.A1: 108}) is None
+
+
+def test_human_move_detection_flags_illegal_then_accepts_legal(monkeypatch):
+    import chess_robot_hardware.robot_game as rg
+
+    clock = {"t": 0.0}
+    monkeypatch.setattr(rg.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(rg.time, "sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+
+    g = make(FAR)
+    b = board_after("e2e4"); t = g.apply_tags(chess.Board(), chess.Move.from_uci("e2e4"), start_tags())
+    held = {sq: tag for sq, tag in t.items() if sq != chess.E7}                 # pawn in the hand
+    illegal = dict(held); illegal[chess.E3] = 120                                # e7 -> e3: illegal
+    legal = g.apply_tags(b, chess.Move.from_uci("e7e5"), t)
+    frames = [t] * 12 + [held] * 12 + [illegal] * 20 + [t] * 12 + [legal] * 12
+    shown, logs = [], []
+
+    class Cam:
+        quit_requested = False
+        def set(self, **kw): shown.append(kw)
+
+    g.cam = Cam(); g.args = type("A", (), {"guide": False})(); g.run_dir = __import__("pathlib").Path(".")
+    g.log = lambda kind, **kw: logs.append(kind)
+    it = iter(frames)
+    g.scan = lambda: (None, {tag: (sq, None, 0.0) for sq, tag in next(it).items()})
+    mv = g.wait_human_move(b, t, {})
+    assert mv.uci() == "e7e5"
+    assert "illegal_move" in logs and "illegal_undone" in logs
+    assert any(s.get("banner", "") and "ILLEGAL" in s["banner"] for s in shown)
+    assert not any("GUIDE" in " ".join(s.get("lines", [])) for s in shown)       # no hints by default

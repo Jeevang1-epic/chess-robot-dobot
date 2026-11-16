@@ -26,7 +26,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo")]
+    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo", "robot-game")]
     [string]$Mode = "doctor",
     [string]$Python = "",
     [string]$Stockfish = "",
@@ -51,7 +51,14 @@ param(
     [string]$DemoCopyDir = "",
     [switch]$Headless,
     [string]$StartMoves = "",            # robot-demo: moves already on the board, e.g. "e2e4 e7e5"
-    [switch]$PlanOnly                    # robot-demo: read-only (checks + camera + engine choices), no motion
+    [switch]$PlanOnly,                   # robot-demo/robot-game: read-only (checks + camera + engine choices), no motion
+    [switch]$NewGame,                    # robot-game: ignore the saved game and start from the start position
+    [switch]$Recalibrate,                # robot-game: force the camera J1 re-calibration of both arms
+    [switch]$CalibrateOnly,              # robot-game: run the checks + camera re-calibration, then stop
+    [switch]$Human,                      # robot-game: you play (Black by default) against the robot COM6; default = robot vs robot
+    [int]$RobotSkill = 8,                # robot-game -Mode human: robot Stockfish skill 0-20
+    [switch]$Guide,                      # robot-game -Mode human: show the suggested move for the human
+    [switch]$NoWindow                    # robot-game: no live camera window (video still recorded)
 )
 
 $ErrorActionPreference = "Stop"
@@ -213,6 +220,24 @@ switch ($Mode) {
         if ($StartMoves) { $a += @("--start-moves", $StartMoves) }
         if ($Sf) { $a += @("--stockfish", $Sf) }
         if ($PlanOnly) { $a += "--plan-only" }
+        Write-Host "Close the MVS viewer and any camera recorder first (one camera process at a time)." -ForegroundColor Yellow
+        Push-Location $Pkg
+        try { & $Py @a; $code = $LASTEXITCODE } finally { Pop-Location }
+    }
+    "robot-game" {
+        # Full game, resumable (rerun the same command to continue). Re-calibrates automatically after a controller power cycle.
+        $plies = if ($PSBoundParameters.ContainsKey("MaxPlies")) { $MaxPlies } else { 200 }
+        $hc = if ($PSBoundParameters.ContainsKey("HumanColor") -and $HumanColor -ne "both") { $HumanColor } else { "black" }
+        $a = @("-m", "chess_robot_hardware.robot_game", "--mode", $(if ($Human) { "human" } else { "dual" }), "--max-plies", "$plies", "--white-skill", "$WhiteSkill",
+               "--black-skill", "$BlackSkill", "--think-s", "$ThinkTimeS", "--robot-skill", "$RobotSkill", "--human-color", $hc)
+        if ($Guide) { $a += "--guide" }
+        if ($NoWindow) { $a += "--no-window" }
+        if ($StartMoves) { $a += @("--start-moves", $StartMoves) }
+        if ($Sf) { $a += @("--stockfish", $Sf) }
+        if ($PlanOnly) { $a += "--plan-only" }
+        if ($NewGame) { $a += "--new-game" }
+        if ($Recalibrate) { $a += "--recalibrate" }
+        if ($CalibrateOnly) { $a += @("--recalibrate", "--calibrate-only") }
         Write-Host "Close the MVS viewer and any camera recorder first (one camera process at a time)." -ForegroundColor Yellow
         Push-Location $Pkg
         try { & $Py @a; $code = $LASTEXITCODE } finally { Pop-Location }
