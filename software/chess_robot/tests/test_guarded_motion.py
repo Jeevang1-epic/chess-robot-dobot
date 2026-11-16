@@ -83,3 +83,11 @@ def test_large_vertical_step_allowed_only_with_profile():
         _plan([{"type": "lift", "dz": 30.0}])
     plan = _plan([{"type": "descend", "dz": 45.0}], z_floor_mm=-46.0, max_vertical_step_mm=50.0)
     assert plan[0]["expected_xyz_mm"][2] == pytest.approx(START["z_mm"] - 45.0, abs=0.01)
+
+
+def test_wrist_rotation_keeps_position_and_respects_j4_limit():
+    plan = _plan([{"type": "wrist", "dj4": 120.0}])
+    assert plan[0]["expected_xyz_mm"] == pytest.approx([START["x_mm"], START["y_mm"], START["z_mm"]], abs=0.01)
+    assert plan[0]["expected_joints_deg"][3] == pytest.approx(START["j4_deg"] + 120.0)
+    with pytest.raises(SafetyFault):
+        _plan([{"type": "wrist", "dj4": 150.0}])           # J4 would exceed +140 deg

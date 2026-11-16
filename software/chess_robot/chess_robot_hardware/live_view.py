@@ -3,7 +3,7 @@
 One background thread owns the Hikrobot camera: it keeps grabbing frames, draws the game status on them,
 shows them in a window and writes them to an MP4 in the run folder (local only, never committed).
 The game logic asks this thread for fresh frames, so the camera is opened exactly once per game.
-Press Q or Esc in the window to stop the game after the current move.
+Keys in the window: P pause, C continue, N new game, E (or Q / Esc) end.
 """
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ class LiveCamera(threading.Thread):
         self.count = 0
         self.stop_flag = False
         self.quit_requested = False
+        import queue
+        self.key_cmds = queue.Queue()   # P / C / N / E pressed in the window
         self.show_window = show_window
         self.video_path = run_dir / "game_video.mp4" if record else None
         self.fps = fps
@@ -61,6 +63,14 @@ class LiveCamera(threading.Thread):
                     k = cv2.waitKey(1) & 0xFF
                     if k in (ord("q"), ord("Q"), 27):
                         self.quit_requested = True
+                    elif k in (ord("p"), ord("P")):
+                        self.key_cmds.put("p")
+                    elif k in (ord("c"), ord("C")):
+                        self.key_cmds.put("c")
+                    elif k in (ord("n"), ord("N")):
+                        self.key_cmds.put("n")
+                    elif k in (ord("e"), ord("E")):
+                        self.key_cmds.put("e")
         except Exception as exc:  # keep the reason for the game loop
             self.error = exc
         finally:
@@ -115,6 +125,8 @@ class LiveCamera(threading.Thread):
             cv2.rectangle(disp, (x0 - 16, DISPLAY_H - 90), (x0 + tw + 16, DISPLAY_H - 90 + th + 30), st.get("banner_color", (0, 0, 255)), -1)
             cv2.putText(disp, st["banner"], (x0, DISPLAY_H - 90 + th + 14), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3, cv2.LINE_AA)
         cv2.putText(disp, time.strftime("%H:%M:%S"), (DISPLAY_W - 130, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+        cv2.putText(disp, "P pause  C continue  N new game  E end", (DISPLAY_W - 470, DISPLAY_H - 14),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
         return disp
 
 

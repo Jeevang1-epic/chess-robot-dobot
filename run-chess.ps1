@@ -55,6 +55,7 @@ param(
     [switch]$NewGame,                    # robot-game: ignore the saved game and start from the start position
     [switch]$Recalibrate,                # robot-game: force the camera J1 re-calibration of both arms
     [switch]$CalibrateOnly,              # robot-game: run the checks + camera re-calibration, then stop
+    [switch]$CalibrateBoard,             # robot-game: hover both arms over board squares (no suction), camera refit, then stop
     [switch]$Human,                      # robot-game: you play (Black by default) against the robot COM6; default = robot vs robot
     [int]$RobotSkill = 8,                # robot-game -Mode human: robot Stockfish skill 0-20
     [switch]$Guide,                      # robot-game -Mode human: show the suggested move for the human
@@ -238,6 +239,7 @@ switch ($Mode) {
         if ($NewGame) { $a += "--new-game" }
         if ($Recalibrate) { $a += "--recalibrate" }
         if ($CalibrateOnly) { $a += @("--recalibrate", "--calibrate-only") }
+        if ($CalibrateBoard) { $a += "--calibrate-board" }
         Write-Host "Close the MVS viewer and any camera recorder first (one camera process at a time)." -ForegroundColor Yellow
         Push-Location $Pkg
         try { & $Py @a; $code = $LASTEXITCODE } finally { Pop-Location }

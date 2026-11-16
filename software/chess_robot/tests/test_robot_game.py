@@ -129,3 +129,67 @@ def test_human_move_detection_flags_illegal_then_accepts_legal(monkeypatch):
     assert "illegal_move" in logs and "illegal_undone" in logs
     assert any(s.get("banner", "") and "ILLEGAL" in s["banner"] for s in shown)
     assert not any("GUIDE" in " ".join(s.get("lines", [])) for s in shown)       # no hints by default
+
+
+def _console_game():
+    import queue
+    g = make(FAR)
+    g.cmds = queue.Queue(); g.paused = False; logs = []
+    g.log = lambda kind, **kw: logs.append(kind)
+    g.cam = type("C", (), {"quit_requested": False, "set": lambda self, **kw: None})()
+    g.show = lambda **kw: None
+    return g, logs
+
+
+def test_commands_pause_resume_end_restart():
+    g, logs = _console_game()
+    assert g.poll_commands() is None                       # nothing typed: keep playing
+    for c in ("pause", "resume"):
+        g.cmds.put(c)
+    assert g.poll_commands() is None and not g.paused and logs[-2:] == ["operator_pause", "operator_resume"]
+    g.cmds.put("pause"); g.cmds.put("end")
+    assert g.poll_commands() == "end"                      # end works even while paused
+    g.cmds.put("restart")
+    assert g.poll_commands() == "restart"
+
+
+def test_resync_detects_whether_the_interrupted_move_happened():
+    g, logs = _console_game()
+    b = chess.Board(); t = start_tags(); mv = chess.Move.from_uci("g1f3")
+    after = g.apply_tags(b, mv, t)
+    g.scan = lambda: (None, {tag: (sq, None, 0.0) for sq, tag in t.items()})
+    b2, t2, ok = g.resync(b, t, mv)
+    assert ok and len(b2.move_stack) == 0                  # move not done yet: retry it
+    g.scan = lambda: (None, {tag: (sq, None, 0.0) for sq, tag in after.items()})
+    b2, t2, ok = g.resync(b, t, mv)
+    assert ok and b2.move_stack[-1] == mv and t2 == after  # move completed before the fault
+    broken = dict(after); broken.pop(chess.F3)
+    g.scan = lambda: (None, {tag: (sq, None, 0.0) for sq, tag in broken.items()})
+    assert g.resync(b, t, mv)[2] is False                  # mismatch: stays paused
+
+
+def test_start_position_tolerates_hidden_tags_but_not_wrong_squares():
+    g = make(FAR); start = start_tags()
+    hidden = {sq: t for sq, t in start.items() if sq not in (chess.E8, chess.D8)}      # two tags hidden by an arm
+    assert g.compare(hidden, start)[0]
+    moved = dict(start); moved[chess.E4] = moved.pop(chess.E2)                      # a pawn on the wrong square
+    ok, wrong, _ = g.compare(moved, start)
+    assert not ok and "e4" in wrong
+
+
+def test_board_from_any_position_read_by_camera():
+    g = make(FAR)
+    b = board_after("e2e4 e7e5 g1f3"); t = start_tags()
+    for i, u in enumerate("e2e4 e7e5 g1f3".split()):
+        t = g.apply_tags(board_after(" ".join("e2e4 e7e5 g1f3".split()[:i])), chess.Move.from_uci(u), t)
+    pos = g.board_from_placement(t, chess.BLACK)
+    assert pos.board_fen() == b.board_fen() and pos.turn == chess.BLACK and pos.is_valid()
+    assert pos.has_kingside_castling_rights(chess.WHITE)          # king and rook still home
+
+
+def test_single_letter_commands():
+    g, logs = _console_game()
+    g.cmds.put("p"); g.cmds.put("c")
+    assert g.poll_commands() is None and not g.paused
+    g.cmds.put("N"); assert g.poll_commands() == "restart"
+    g.cmds.put("e"); assert g.poll_commands() == "end"

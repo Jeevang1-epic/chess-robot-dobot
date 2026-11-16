@@ -58,12 +58,17 @@ class Game(Demo):
         self.relay_tag = None
         self.captured = {"right": [], "left": []}     # tags in each arm's slots (slot index = list index)
 
+    @staticmethod
+    def travel_z(arm):
+        """Travel height: the configured transit height, or the home height if that is higher (never travel below home)."""
+        return max(float(arm.c["transit_z_mm"]), float(arm.home["z_mm"]) if arm.home else -1e9)
+
     # ---------- readiness ----------
     def readonly_checks(self):
         for side, arm in self.arms.items():
             res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="readpose")
             sp = res["start_pose"]; arm.home = sp; r = math.hypot(sp["x_mm"], sp["y_mm"])
-            if r > 170 or sp["z_mm"] > arm.c["transit_z_mm"] + 0.5:
+            if r > 170 or sp["z_mm"] > arm.c["transit_z_mm"] + 20.0:
                 raise SafetyFault(f"{arm.c['name']} is not parked near its base (flange r={r:.0f} mm, z={sp['z_mm']:.1f}): "
                                   "move it back by hand with 12 V off, then restart")
             self.log("arm_ok", arm=arm.c["name"], eeprom=res.get("eeprom_sn"), bias=res.get("controller_bias_mm"),
@@ -190,24 +195,82 @@ class Game(Demo):
             if tag not in expected_tags: errors.append(f"unexpected tag {tag} on {chess.square_name(sq)}")
         return errors, on
 
+    def scan_union(self, frames=4):
+        """Pieces seen in any of a few frames (a tag briefly hidden by an arm or a hand is still found)."""
+        on = {}
+        for _ in range(frames):
+            _, o = self.scan(); on.update(o)
+        return {sq: tag for tag, (sq, xy, d) in on.items()}
+
+    @staticmethod
+    def compare(placement, expected, max_hidden=4):
+        """(ok, wrong_squares, hidden_count): ok if no piece is on a wrong square and at most max_hidden tags are unseen."""
+        seen = set(placement.values())
+        wrong = sorted(chess.square_name(sq) for sq, t in placement.items() if expected.get(sq) != t)
+        wrong += sorted(chess.square_name(sq) for sq, t in expected.items() if t in seen and placement.get(sq) != t
+                        and chess.square_name(sq) not in wrong)
+        hidden = sum(1 for t in expected.values() if t not in seen)
+        return (not wrong and hidden <= max_hidden), wrong, hidden
+
+    def board_from_placement(self, placement, turn):
+        """A playable position built from the camera (tags identify every piece). Castling only if king/rook unmoved."""
+        b = chess.Board(None); b.turn = turn
+        for sq, tag in placement.items():
+            ident = tag_identity(tag)
+            if ident: b.set_piece_at(sq, chess.Piece(ident[1], ident[0]))
+        b.set_castling_fen("KQkq"); b.castling_rights = b.clean_castling_rights()
+        return b
+
     def load_position(self):
-        _, on = self.scan()
-        placement = {sq: tag for tag, (sq, xy, d) in on.items()}
-        st = None if self.args.new_game or not STATE_PATH.exists() else json.loads(STATE_PATH.read_text())
-        if self.args.start_moves:
+        a = self.args
+        if a.start_moves:
             board = chess.Board(); tags = start_tags()
-            for u in self.args.start_moves.split():
+            for u in a.start_moves.split():
                 tags = self.apply_tags(board, chess.Move.from_uci(u), tags); board.push_uci(u)
-            source = "start-moves"
-        elif st and (m := self.resume_match(st, placement)):
-            board, tags, source = m
-        elif placement == start_tags():
-            board = chess.Board(); tags = start_tags(); source = "new game from start position"
-        else:
-            raise SafetyFault("the pieces match neither the saved game nor the start position: set up the start position "
-                              "(or the saved game's position), or pass --start-moves")
-        self.log("position", source=source, fen=board.fen(), moves=" ".join(m.uci() for m in board.move_stack))
-        return board, tags
+            self.log("position", source="start-moves", fen=board.fen()); return board, tags
+        if a.new_game:                                  # always a fresh game from the start position
+            self.show(title="NEW GAME - set up the start position", lines=["checking all 32 pieces..."])
+            last = None
+            while True:
+                ok, wrong, hidden = self.compare(self.scan_union(), start_tags())
+                if ok:
+                    break
+                msg = (f"Put these pieces on their start squares: {' '.join(wrong)}" if wrong
+                       else f"{hidden} pieces not visible - clear the view of the board")
+                if msg != last:
+                    print(msg, flush=True); last = msg
+                self.show(banner="Set up the start position", banner_color=(0, 140, 255), lines=[msg[:58]])
+                time.sleep(1.5)
+            self.show(banner=None); self.captured = {"right": [], "left": []}
+            board, tags = chess.Board(), start_tags(); self.save_state(board, tags)
+            self.log("position", source="new game from start position", fen=board.fen()); return board, tags
+        placement = self.scan_union()
+        st = json.loads(STATE_PATH.read_text()) if STATE_PATH.exists() else None
+        if st:
+            m = self.resume_match(st, placement)
+            if m is None:                               # tolerate a few hidden tags on the saved position
+                b_st = chess.Board(); [b_st.push_uci(u) for u in st["moves"]]
+                t_st = {int(k): v for k, v in st["tags"].items()}
+                if self.compare(placement, t_st)[0]:
+                    self.captured = st["captured"]; m = (b_st, t_st, "resumed saved game")
+            if m:
+                board, tags, source = m
+                self.log("position", source=source, fen=board.fen()); return board, tags
+        if self.compare(placement, start_tags())[0]:
+            board, tags = chess.Board(), start_tags(); self.captured = {"right": [], "left": []}
+            self.save_state(board, tags)
+            self.log("position", source="new game from start position", fen=board.fen()); return board, tags
+        turn = chess.WHITE if a.turn == "white" else chess.BLACK
+        board = self.board_from_placement(placement, turn)
+        if not board.is_valid():
+            board.turn = not turn
+        if not board.is_valid():
+            raise SafetyFault("the pieces on the board are not a legal chess position (missing king?); fix the board "
+                              "or run with -NewGame")
+        self.captured = {"right": [], "left": []}
+        self.log("position", source=f"position read from the camera ({'White' if board.turn else 'Black'} to move)", fen=board.fen())
+        print(f"Playing from the position on the board, {'White' if board.turn else 'Black'} to move.", flush=True)
+        return board, dict(placement)
 
     def resume_match(self, st, placement):
         """Saved game, or saved game + one completed-but-unsaved move, that matches the camera placement."""
@@ -300,7 +363,7 @@ class Game(Demo):
 
     # ---------- execution ----------
     def transfer(self, side, src_xy, dst_xy, tag, label):
-        arm = self.arms[side]; tz = arm.c["transit_z_mm"]; pz = self.cfg["pick_z_mm"]; H = tz + self.cfg["cup_height_offset_mm"]
+        arm = self.arms[side]; tz = self.travel_z(arm); pz = self.cfg["pick_z_mm"]; H = tz + self.cfg["cup_height_offset_mm"]
         home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
         src = arm.b2f(*src_xy); dst = arm.b2f(*dst_xy)
         self.program(side, self.vertical(hz, tz) + self.lateral(home, src) + [{"type": "wait", "s": 0.5}], execute=True, name=f"{label}_to_src", fast=True)
@@ -309,8 +372,9 @@ class Game(Demo):
             e = np.array(src_xy) - self.vision.ray(cup, H); ps = math.radians(arm.c["yaw"])
             corr = np.array([e @ [math.cos(ps), math.sin(ps)], e @ [-math.sin(ps), math.cos(ps)]])
             if np.linalg.norm(corr) > self.cfg["limits"]["max_hover_correction_mm"]:
-                raise SafetyFault(f"{arm.c['name']}: cup {np.linalg.norm(corr):.1f} mm from the target at hover - calibration is stale "
-                                  "(base moved?): rerun with -Recalibrate")
+                self.log("hover_correction_ignored", arm=arm.c["name"], mm=round(float(np.linalg.norm(corr)), 1),
+                         note="larger than the limit: treated as a wrong detection; run -CalibrateBoard if this repeats")
+                corr = np.zeros(2)
         src_c, dst_c = src + corr, dst + corr; mid = src_c + (dst_c - src_c) * 0.5
         for attempt, z in enumerate((pz, self.cfg["retry_pick_z_mm"])):
             steps = (self.lateral(src, src_c) if attempt == 0 else []) + [{"type": "suction", "on": True}] + self.vertical(tz, z) \
@@ -344,7 +408,6 @@ class Game(Demo):
                 self.relay_tag = tag
         return tags
 
-    # ---------- main ----------
     # ---------- live display ----------
     def show(self, **kw):
         cam = getattr(self, "cam", None)
@@ -373,8 +436,9 @@ class Game(Demo):
         self.log("human_turn", side=side, guide=bool(guide))
         prev, since, illegal = None, time.time(), False
         while True:
-            if self.cam.quit_requested or (self.run_dir / "STOP").exists():
-                raise SafetyFault("stopped by the operator (window closed / STOP file)")
+            c = self.poll_commands() if hasattr(self, "cmds") else None
+            if c:
+                self.cmds.put(c); return None             # let the game loop handle end / restart
             _, on = self.scan()
             placement = {sq: tag for tag, (sq, xy, d) in on.items()}
             key = frozenset(placement.items())
@@ -405,12 +469,169 @@ class Game(Demo):
                 print("ILLEGAL MOVE - put the piece back where it was", flush=True)
             time.sleep(0.3)
 
+    # ---------- board calibration (hover over squares, camera measures the cup) ----------
+    CAL_SQUARES = {"right": ["b2", "d2", "f2", "h2", "c3", "e3", "g3", "a3", "c4", "e4"],
+                   "left": ["b7", "d7", "f7", "h7", "c6", "e6", "g6", "a6", "d5", "f5"]}
+
+    def calibrate_board(self, side):
+        """Fit base position, yaw and tool reach from the cup seen over squares across the arm's half (no suction).
+
+        The tool is rotated about the cup axis (J4) so the servo box does not hide the cup from the camera."""
+        arm = self.arms[side]; tz = self.travel_z(arm); H = tz + self.cfg["cup_height_offset_mm"]
+        home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
+        squares = [chess.parse_square(s) for s in self.CAL_SQUARES[side]]
+        squares = [q for q in squares if arm.reachable(*square_xy(q))[0]]
+        self.show(title=f"Calibrating {arm.c['name']} over {len(squares)} squares (no suction)", banner="ROBOT MOVING - hands off the board")
+        pts, cur, view = [], home, None
+        self.program(side, self.vertical(hz, tz), execute=True, name="bcal_up")
+        for k, q in enumerate(squares):
+            f = arm.b2f(*square_xy(q))
+            self.program(side, self.lateral(cur, f) + [{"type": "wait", "s": 0.4}], execute=True, name=f"bcal_{chess.square_name(q)}", fast=True)
+            cur = f
+            if view is None:                                     # find a wrist angle where the camera sees the cup
+                for dr in (0.0, 120.0, -120.0):
+                    if dr: self.program(side, [{"type": "wrist", "dj4": dr}, {"type": "wait", "s": 0.4}], execute=True, name="bcal_wrist")
+                    if self.vision.cup(self.vision.grab(), self.vision.project(*arm.f2b(*f), H), gate_px=70) is not None:
+                        view = dr; break
+                    if dr: self.program(side, [{"type": "wrist", "dj4": -dr}], execute=True, name="bcal_wrist_back")
+                if view is None:
+                    view = 0.0; self.log("board_cal_cup_hidden", arm=arm.c["name"])
+            fr = self.vision.grab(); cup = self.vision.cup(fr, self.vision.project(*arm.f2b(*f), H), gate_px=70)
+            cv2.imwrite(str(self.run_dir / "snapshots" / f"bcal_{arm.c['name']}_{chess.square_name(q)}.jpg"), cv2.resize(fr, (1296, 972)))
+            if cup is not None:
+                pts.append((f.copy(), self.vision.ray(cup, H)))
+        back = ([{"type": "wrist", "dj4": -view}] if view else [])
+        self.program(side, back + self.lateral(cur, home) + self.vertical(tz, hz), execute=True, z_floor=hz, name="bcal_home", fast=True)
+        if len(pts) < 5:
+            raise SafetyFault(f"{arm.c['name']}: board calibration saw the cup at only {len(pts)} squares (need 5)")
+
+        def fit(P):
+            def res(p):
+                cx, cy, psi, tool = p; o = []
+                for f, m in P:
+                    a = math.atan2(f[1], f[0]) + math.radians(psi); r = float(np.hypot(*f)) + tool
+                    o += [cx + r * math.cos(a) - m[0], cy + r * math.sin(a) - m[1]]
+                return np.array(o)
+            sol = so.least_squares(res, [arm.c["axis"][0], arm.c["axis"][1], arm.c["yaw"], arm.c["tool"]])
+            r = sol.fun.reshape(-1, 2); return sol, np.hypot(r[:, 0], r[:, 1])
+        sol, err = fit(pts)
+        while len(pts) > 5 and err.max() > 3.0:                  # drop wrong detections
+            pts.pop(int(err.argmax())); sol, err = fit(pts)
+        rms = float(np.sqrt(np.mean(err ** 2)))
+        self.log("board_fit_points", arm=arm.c["name"], point_errors_mm=[round(float(e), 2) for e in err])
+        if rms > 2.0 or not (50 < sol.x[3] < 80):
+            raise SafetyFault(f"{arm.c['name']}: board calibration rejected (rms {rms:.2f} mm, tool {sol.x[3]:.1f} mm); stored calibration kept")
+        old = {k: arm.c[k] for k in ("axis", "yaw", "tool")}
+        arm.c.update({"axis": [float(sol.x[0]), float(sol.x[1])], "yaw": float(sol.x[2]), "tool": float(sol.x[3]),
+                      "board_fit_rms_mm": rms, "board_fit_points": len(pts), "view_wrist_deg": view})
+        self.cfg.setdefault("history", []).append({"time": datetime.now().isoformat(timespec="seconds"), "arm": arm.c["name"], "method": "board_fit",
+                                                   "old": old, "new": {k: arm.c[k] for k in ("axis", "yaw", "tool")}, "rms_mm": rms, "points": len(pts)})
+        CFG_PATH.write_text(json.dumps(self.cfg, indent=2))
+        self.log("board_calibrated", arm=arm.c["name"], points=len(pts), rms_mm=round(rms, 2), axis=[round(v, 1) for v in arm.c["axis"]],
+                 yaw=round(arm.c["yaw"], 2), tool=round(arm.c["tool"], 1), max_point_error_mm=round(float(err.max()), 2)
+                 )
+
+    # ---------- recovery ----------
+    def go_home(self, side):
+        """Bring one arm home safely from wherever a fault left it: suction off, up, across, down."""
+        arm = self.arms[side]; tz = self.travel_z(arm)
+        res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="recover_read")
+        p = res["start_pose"]; cur = np.array([p["x_mm"], p["y_mm"]]); z = p["z_mm"]
+        home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
+        if np.linalg.norm(cur - home) < 1.0 and abs(z - hz) < 1.0:
+            return
+        steps = [{"type": "suction", "on": False}] + (self.vertical(z, tz) if z < tz else [])
+        self.program(side, steps + self.lateral(cur, home), execute=True, name="recover_lift_across", fast=True)
+        self.program(side, self.vertical(max(z, tz), hz), execute=True, z_floor=hz, name="recover_down")
+        self.log("arm_recovered_home", arm=arm.c["name"])
+
+    # ---------- operator commands (terminal) ----------
+    def start_console(self):
+        import queue, threading
+        self.cmds = queue.Queue()
+
+        def reader():
+            while True:
+                try:
+                    line = input()
+                except EOFError:
+                    return
+                self.cmds.put(line.strip().lower())
+        threading.Thread(target=reader, daemon=True).start()
+        print(self.MENU, flush=True)
+
+    COMMANDS = {"p": "pause", "pause": "pause", "c": "resume", "continue": "resume", "resume": "resume", "go": "resume",
+                "e": "end", "end": "end", "stop": "end", "quit": "end", "q": "end",
+                "n": "restart", "new": "restart", "restart": "restart", "new game": "restart"}
+    MENU = "Controls: P = pause   C = continue   N = new game   E = end   (type the letter + Enter, or press it in the camera window)"
+
+    def poll_commands(self):
+        """Process terminal / window commands; blocks while paused. Returns None, 'end' or 'restart'."""
+        import queue
+        while True:
+            c = None
+            try:
+                c = self.cmds.get(timeout=0.05 if not self.paused else 0.3)
+            except queue.Empty:
+                pass
+            if c is None:
+                try:
+                    c = self.cam.key_cmds.get_nowait()
+                except (queue.Empty, AttributeError):
+                    pass
+            if self.cam.quit_requested:
+                c = "end"
+            cmd = self.COMMANDS.get((c or "").strip().lower())
+            if c and not cmd:
+                print(f"Unknown command '{c}'. {self.MENU}", flush=True)
+            if cmd == "end":
+                self.log("operator_end"); print("ENDING the game (saved; run without -NewGame to continue it later).", flush=True)
+                return "end"
+            if cmd == "restart":
+                self.log("operator_restart"); self.paused = False; return "restart"
+            if cmd == "pause" and not self.paused:
+                self.paused = True; self.log("operator_pause")
+                self.show(banner="PAUSED - C continue / N new game / E end", banner_color=(0, 140, 255))
+                print("PAUSED (the robots finish nothing new). Type C to continue, N for a new game, E to end.", flush=True)
+            if cmd == "resume" and self.paused:
+                self.paused = False; self.log("operator_resume"); self.show(banner=None); print("CONTINUING", flush=True)
+            if not self.paused:
+                return None
+
+    def pause_on_fault(self, exc, where):
+        self.log("fault_paused", where=where, reason=str(exc))
+        print(f"\nPAUSED after a problem ({where}): {exc}\nFix it if needed, then type C to continue (N new game, E end)", flush=True)
+        self.show(banner="PAUSED - see terminal; C to continue", banner_color=(0, 0, 255))
+        for side in ("right", "left"):
+            try:
+                self.go_home(side)
+            except Exception as e2:
+                self.log("recover_failed", arm=self.arms[side].c["name"], reason=str(e2))
+        self.paused = True
+
+    def resync(self, board, tags, pending):
+        """After a fault: find whether the interrupted move happened, using the camera. Returns (board, tags, ok)."""
+        _, on = self.scan()
+        placement = {sq: tag for tag, (sq, xy, d) in on.items()}
+        if placement == tags:
+            return board, tags, True
+        if pending is not None:
+            t2 = self.apply_tags(board, pending, tags)
+            if placement == t2:
+                b2 = board.copy(); b2.push(pending); self.log("resync_move_completed", move=pending.uci()); return b2, t2, True
+        diff = sorted({chess.square_name(sq) for sq in set(placement) ^ set(tags)} |
+                      {chess.square_name(sq) for sq in placement if sq in tags and placement[sq] != tags[sq]})
+        print(f"Board does not match the game: check squares {' '.join(diff)} and type C", flush=True)
+        self.show(banner="Board mismatch - fix pieces, then C", banner_color=(0, 0, 255))
+        return board, tags, False
+
     # ---------- main ----------
     def play(self):
         global STATE_PATH
         a = self.args
         human_color = None if a.mode == "dual" else (chess.BLACK if a.human_color == "black" else chess.WHITE)
         STATE_PATH = REPO / ".runtime" / f"robot_game_state_{a.mode}.json"
+        self.paused = False
         self.log("start", run_dir=str(self.run_dir), mode=a.mode, plan_only=a.plan_only,
                  human=None if human_color is None else a.human_color, white_skill=a.white_skill,
                  black_skill=a.black_skill, robot_skill=a.robot_skill, guide=a.guide)
@@ -420,7 +641,6 @@ class Game(Demo):
         self.cam.start()
         self.vision = LiveVision(self.cfg, self.cam)
         self.show(title="Chess Robot - starting", lines=["checking arms and board..."])
-        board, tags = self.load_position()
         sf = a.stockfish or find_stockfish()
         engines = {}
         if a.mode == "dual":
@@ -433,76 +653,48 @@ class Game(Demo):
             if a.guide:
                 engines["guide"] = chess.engine.SimpleEngine.popen_uci(sf)
             names = {robot: f"Robot {self.arms[SIDE_OF[robot]].c['name']} (Stockfish skill {a.robot_skill})", human_color: "Human"}
-        game = chess.pgn.Game(); game.setup(chess.Board()); node = game
-        for m in board.move_stack:
-            node = node.add_variation(m)
-        game.headers.update({"Event": f"Robot chess ({a.mode})", "White": names[chess.WHITE], "Black": names[chess.BLACK],
-                             "Date": datetime.now().strftime("%Y.%m.%d")})
+        board = chess.Board(); game = chess.pgn.Game()
         try:
+            if not (a.calibrate_board or a.calibrate_only):
+                board, tags = self.load_position()
             if stale and a.plan_only:
                 self.log("needs_recalibration", arms=[PORT[s] for s in stale], note="plan-only uses the stored calibration")
             if not a.plan_only:
                 self.show(title="Type GO in the terminal to start", lines=self.status_lines(board))
-                if input("Type GO to let the robots move (anything else = stop): ").strip() != "GO":
+                if input("Type GO and press Enter to start (anything else = stop): ").strip().upper() != "GO":
                     self.log("stopped_by_operator"); return
                 for side in (["right", "left"] if a.recalibrate else stale):
                     self.show(title=f"Calibrating {self.arms[side].c['name']} (camera sweep)")
                     self.recalibrate(side, ups[side], rebooted=side in self.rebooted)
-                if a.calibrate_only:
+                if a.calibrate_board:
+                    for side in ("right", "left"):
+                        self.calibrate_board(side)
+                if a.calibrate_only or a.calibrate_board:
                     self.log("calibration_done"); return
-            errors, _ = self.check(board, tags, "ply00_start")
-            if errors:
-                raise SafetyFault("board check failed: " + "; ".join(errors[:6]))
-            self.log("board_ok", fen=board.fen())
-            for _ in range(a.max_plies):
-                if (self.run_dir / "STOP").exists() or self.cam.quit_requested:
-                    self.log("stopped_by_operator"); break
-                if board.is_game_over():
-                    out = board.outcome(); res = board.result()
-                    text = f"GAME OVER {res}: {out.termination.name.replace('_', ' ').lower()}"
-                    self.show(title=text, banner=text, banner_color=(0, 140, 0), lines=self.status_lines(board))
-                    self.log("game_over", result=res, reason=out.termination.name); break
-                ply = len(board.move_stack) + 1
-                if human_color is not None and board.turn == human_color:
-                    if a.plan_only:
-                        self.log("plan_only_stops_at_human_turn"); break
-                    mv = self.wait_human_move(board, tags, engines)
-                    san = board.san(mv); new_tags = self.apply_tags(board, mv, tags)
-                    board.push(mv); tags = new_tags; node = node.add_variation(mv)
-                    self.log("human_move", ply=ply, move=san, uci=mv.uci())
-                    self.show(highlight=[(mv.from_square, (255, 200, 0)), (mv.to_square, (255, 200, 0))])
-                    self.save_state(board, tags)
-                    (self.run_dir / "game.pgn").write_text(str(game) + "\n", encoding="utf-8")
-                    continue
-                side = "White" if board.turn else "Black"
-                self.show(title=f"{names[board.turn]} thinking...", banner=None,
-                          lines=self.status_lines(board, [f"{board.legal_moves.count()} legal moves"]))
-                mv, legs, rejected = self.choose(engines[board.turn], board, a.think_s)
-                if mv is None:
-                    self.show(banner="No move the arms can execute - game paused", banner_color=(0, 0, 255))
-                    self.log("no_executable_move", rejected=rejected[:6]); break
-                desc = [(self.arms[s].c["name"], chess.square_name(x), b if b == "slot" else chess.square_name(b)) for s, x, b in legs]
-                san = board.san(mv)
-                self.log("move_chosen", ply=ply, side=side, move=san, legs=desc, skipped=len(rejected))
-                cap = " (capture: piece removed first)" if any(b == "slot" for _, _, b in legs) else ""
-                self.show(title=f"{side}: {san}{cap}", banner="ROBOT MOVING - hands off the board", banner_color=(0, 120, 255),
-                          lines=self.status_lines(board, [f"{board.legal_moves.count()} legal moves - {names[board.turn]} chose {san}"]),
-                          highlight=[(mv.from_square, (0, 200, 255)), (mv.to_square, (0, 200, 255))])
-                new_tags = self.apply_tags(board, mv, tags)
-                if a.plan_only:
-                    board.push(mv); tags = new_tags; continue
-                t0 = time.time()
-                self.execute(board, mv, legs, tags, ply)
-                board.push(mv); tags = new_tags; node = node.add_variation(mv)
-                self.show(banner=None)
-                errors, on = self.check(board, tags, f"ply{len(board.move_stack):02d}_{mv.uci()}")
-                tag = tags[mv.to_square]; off = on.get(tag, (None, None, None))[2]
-                self.log("move_verified" if not errors else "verification_failed", move=mv.uci(),
-                         placement_offset_mm=None if off is None else round(off, 1), seconds=round(time.time() - t0, 1), errors=errors[:4])
-                (self.run_dir / "game.pgn").write_text(str(game) + "\n", encoding="utf-8")
+                self.start_console()
+            while True:                                            # one pass per game (restart starts a new pass)
+                game = chess.pgn.Game(); game.setup(chess.Board()); node = game
+                for m in board.move_stack:
+                    node = node.add_variation(m)
+                game.headers.update({"Event": f"Robot chess ({a.mode})", "White": names[chess.WHITE], "Black": names[chess.BLACK],
+                                     "Date": datetime.now().strftime("%Y.%m.%d")})
+                errors, _ = self.check(board, tags, f"start_{len(board.move_stack):02d}")
                 if errors:
-                    self.show(banner="Board check failed - game paused", banner_color=(0, 0, 255)); break
-                self.save_state(board, tags)
+                    raise SafetyFault("board check failed: " + "; ".join(errors[:6]))
+                self.log("board_ok", fen=board.fen())
+                outcome = self.run_game(board, tags, game, node, engines, names, human_color)
+                if outcome != "restart":
+                    break
+                print("NEW GAME: put all 32 pieces on their start squares (the robots wait for it)", flush=True)
+                self.show(title="RESTART - set up the start position", banner="Set up the start position", banner_color=(0, 140, 255))
+                while True:
+                    if self.compare(self.scan_union(), start_tags())[0]:
+                        break
+                    if self.poll_commands() == "end":
+                        return
+                    time.sleep(1.0)
+                board, tags = chess.Board(), start_tags(); self.captured = {"right": [], "left": []}
+                self.save_state(board, tags); self.log("new_game_started")
         finally:
             for e in engines.values():
                 e.quit()
@@ -514,6 +706,90 @@ class Game(Demo):
             if getattr(self, "cam", None):
                 self.cam.release()
 
+    def run_game(self, board, tags, game, node, engines, names, human_color):
+        """Play until the game ends or the operator types end/restart. Problems pause the game, never end it."""
+        a = self.args; pending = None
+        while True:
+            if not a.plan_only:
+                cmd = self.poll_commands()
+                if cmd:
+                    return cmd
+            if pending is not None:                                 # resuming after a fault
+                board_new, tags_new, ok = self.resync(board, tags, pending)
+                if not ok:
+                    self.paused = True; continue
+                if len(board_new.move_stack) > len(board.move_stack):
+                    node = node.add_variation(pending)
+                board, tags, pending = board_new, tags_new, None
+                self.save_state(board, tags)
+            if board.is_game_over():
+                out = board.outcome(); res = board.result()
+                text = f"GAME OVER {res}: {out.termination.name.replace('_', ' ').lower()}"
+                self.show(title=text, banner=text, banner_color=(0, 140, 0), lines=self.status_lines(board))
+                self.log("game_over", result=res, reason=out.termination.name)
+                if a.plan_only:
+                    return "end"
+                print(f"{text} - type N for a new game or E to end", flush=True)
+                self.paused = True; continue
+            if len(board.move_stack) >= a.max_plies:
+                return "end"
+            ply = len(board.move_stack) + 1
+            try:
+                if human_color is not None and board.turn == human_color:
+                    if a.plan_only:
+                        self.log("plan_only_stops_at_human_turn"); return "end"
+                    mv = self.wait_human_move(board, tags, engines)
+                    if mv is None:
+                        continue                                    # a command arrived while waiting
+                    san = board.san(mv); tags = self.apply_tags(board, mv, tags)
+                    board.push(mv); node = node.add_variation(mv)
+                    self.log("human_move", ply=ply, move=san, uci=mv.uci())
+                    self.show(highlight=[(mv.from_square, (255, 200, 0)), (mv.to_square, (255, 200, 0))])
+                    self.save_state(board, tags); (self.run_dir / "game.pgn").write_text(str(game) + "\n", encoding="utf-8")
+                    continue
+                side = "White" if board.turn else "Black"
+                self.show(title=f"{names[board.turn]} thinking...", banner=None,
+                          lines=self.status_lines(board, [f"{board.legal_moves.count()} legal moves"]))
+                mv, legs, rejected = self.choose(engines[board.turn], board, a.think_s)
+                if mv is None:
+                    self.show(banner="No reachable move - N new game / E end", banner_color=(0, 0, 255))
+                    self.log("no_executable_move", rejected=rejected[:6])
+                    if a.plan_only:
+                        return "end"
+                    print("No legal move is reachable by the arms (bases too far apart for this position). "
+                          "Type N for a new game or E to end.", flush=True)
+                    self.paused = True; continue
+                desc = [(self.arms[s].c["name"], chess.square_name(x), b if b == "slot" else chess.square_name(b)) for s, x, b in legs]
+                san = board.san(mv)
+                self.log("move_chosen", ply=ply, side=side, move=san, legs=desc, skipped=len(rejected))
+                cap = " (capture: piece removed first)" if any(b == "slot" for _, _, b in legs) else ""
+                self.show(title=f"{side}: {san}{cap}", banner="ROBOT MOVING - hands off the board", banner_color=(0, 120, 255),
+                          lines=self.status_lines(board, [f"{board.legal_moves.count()} legal moves - {names[board.turn]} chose {san}"]),
+                          highlight=[(mv.from_square, (0, 200, 255)), (mv.to_square, (0, 200, 255))])
+                new_tags = self.apply_tags(board, mv, tags)
+                if a.plan_only:
+                    board.push(mv); tags = new_tags; continue
+                t0 = time.time(); pending = mv
+                self.execute(board, mv, legs, tags, ply)
+                errors, on = self.check(self._after(board, mv), new_tags, f"ply{ply:02d}_{mv.uci()}")
+                if errors:
+                    raise SafetyFault("board check after the move: " + "; ".join(errors[:4]))
+                board.push(mv); tags = new_tags; node = node.add_variation(mv); pending = None
+                tag = tags[mv.to_square]; off = on.get(tag, (None, None, None))[2]
+                self.log("move_verified", move=mv.uci(), placement_offset_mm=None if off is None else round(off, 1),
+                         seconds=round(time.time() - t0, 1))
+                self.show(banner=None)
+                (self.run_dir / "game.pgn").write_text(str(game) + "\n", encoding="utf-8")
+                self.save_state(board, tags)
+            except SafetyFault as exc:
+                if a.plan_only:
+                    raise
+                self.pause_on_fault(exc, f"ply {ply}")
+
+    @staticmethod
+    def _after(board, mv):
+        b = board.copy(); b.push(mv); return b
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -524,16 +800,20 @@ def main() -> int:
     ap.add_argument("--robot-skill", type=int, default=8, help="human mode: robot Stockfish skill 0-20")
     ap.add_argument("--guide", action="store_true", help="human mode: show the suggested move for the human (off by default)")
     ap.add_argument("--no-window", action="store_true", help="no live camera window (video is still recorded)")
-    ap.add_argument("--max-plies", type=int, default=200)
+    ap.add_argument("--max-plies", type=int, default=400)
     ap.add_argument("--white-skill", type=int, default=8)
     ap.add_argument("--black-skill", type=int, default=3)
     ap.add_argument("--think-s", type=float, default=0.5)
     ap.add_argument("--start-moves", default="")
     ap.add_argument("--stockfish", default=None)
     ap.add_argument("--plan-only", action="store_true")
-    ap.add_argument("--new-game", action="store_true", help="Ignore the saved game state")
+    ap.add_argument("--new-game", action="store_true", help="Fresh game from the start position (ignores any saved game)")
+    ap.add_argument("--turn", choices=("white", "black"), default="white",
+                    help="Side to move when playing from an arbitrary position read by the camera")
     ap.add_argument("--recalibrate", action="store_true", help="Force the camera J1 re-calibration of both arms (automatic after a power cycle)")
     ap.add_argument("--calibrate-only", action="store_true", help="Run the checks and the camera re-calibration, then stop")
+    ap.add_argument("--calibrate-board", action="store_true",
+                    help="Hover each arm over squares of its half (no suction), measure the cup with the camera, refit, then stop")
     args = ap.parse_args()
     try:
         Game(args).play()

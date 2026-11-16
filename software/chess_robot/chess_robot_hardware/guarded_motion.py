@@ -139,6 +139,15 @@ def plan_program(start: dict, steps: list[dict], *, bias, min_lift_for_rotation_
             lim.validate_joints(*nj)
             target = {"x_mm": x + dx, "y_mm": y + dy, "z_mm": z, "r_deg": j[0] + j[3]}
             mode = PTP_MOVL_XYZ
+        elif kind == "wrist":
+            # J4-only rotation (suction tool spins about the cup axis; position, J1-J3 unchanged)
+            dj4 = float(st["dj4"])
+            if not (0.0 < abs(dj4) <= 180.0):
+                raise SafetyFault(f"step {i}: |dj4| must be in (0, 180] deg")
+            nj = [j[0], j[1], j[2], j[3] + dj4]
+            lim.validate_joints(*nj)
+            target = {"j1_deg": nj[0], "j2_deg": nj[1], "j3_deg": nj[2], "j4_deg": nj[3]}
+            mode = PTP_MOVJ_ANGLE
         elif kind in ("suction", "wait"):
             nj = list(j)
             target = {"on": bool(st.get("on"))} if kind == "suction" else {"s": min(max(float(st["s"]), 0.0), 10.0)}
