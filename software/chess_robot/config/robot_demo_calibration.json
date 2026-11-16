@@ -42,7 +42,7 @@
   "profile": {
     "coord_speed_mm_s": 70,
     "joint_speed_deg_s": 45,
-    "ratio_pct": 50,
+    "ratio_pct": 80,
     "max_vertical_step_mm": 50,
     "max_lateral_mm": 150
   },
@@ -86,9 +86,9 @@
   "fast_profile": {
     "coord_speed_mm_s": 70,
     "joint_speed_deg_s": 60,
-    "ratio_pct": 75
+    "ratio_pct": 80
   },
-  "_speed_note": "profile (70 mm/s x 50 % = 35 mm/s) for picks/places near pieces; fast_profile (70 mm/s x 75 % = 52 mm/s) for transit and returning home",
+  "_speed_note": "profile (70 mm/s x 80 % = 56 mm/s) for picks/places; fast_profile (70 mm/s x 80 % = 56 mm/s) for transit and returning home",
   "history": [
     {
       "time": "2026-11-16T12:10:21",

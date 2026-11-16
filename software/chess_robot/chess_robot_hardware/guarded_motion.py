@@ -58,7 +58,7 @@ CAP_VERTICAL_STEP_MM = 50.0
 CAP_LATERAL_MM = 150.0
 CAP_COORD_SPEED_MM_S = 70.0
 CAP_JOINT_SPEED_DEG_S = 60.0
-CAP_RATIO_PCT = 75.0
+CAP_RATIO_PCT = 80.0
 
 
 def program_profile(prog: dict) -> dict:
