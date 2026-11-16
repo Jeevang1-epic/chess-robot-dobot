@@ -375,7 +375,10 @@ class Game(Demo):
                 self.log("hover_correction_ignored", arm=arm.c["name"], mm=round(float(np.linalg.norm(corr)), 1),
                          note="larger than the limit: treated as a wrong detection; run -CalibrateBoard if this repeats")
                 corr = np.zeros(2)
-        src_c, dst_c = src + corr, dst + corr; mid = src_c + (dst_c - src_c) * 0.5
+        src_c, dst_c = src + corr, dst + corr
+        # pick check point: pulled 60 mm back toward the base (never inside home radius) so the arm does not hide the source
+        r_src = float(np.linalg.norm(src_c)); r_chk = max(float(np.linalg.norm(home)) + 5.0, r_src - 60.0)
+        mid = src_c * (r_chk / r_src)
         for attempt, z in enumerate((pz, self.cfg["retry_pick_z_mm"])):
             steps = (self.lateral(src, src_c) if attempt == 0 else []) + [{"type": "suction", "on": True}] + self.vertical(tz, z) \
                 + [{"type": "wait", "s": self.cfg["suction_dwell_s"]}] + self.vertical(z, tz) + self.lateral(src_c, mid) + [{"type": "wait", "s": 0.6}]
@@ -609,6 +612,14 @@ class Game(Demo):
                 self.log("recover_failed", arm=self.arms[side].c["name"], reason=str(e2))
         self.paused = True
 
+    def early_human_move(self, board_after, tags_after):
+        """Human mode: the legal human reply already on the board (placement = position after it), or None."""
+        placement = self.scan_union()
+        for m in board_after.legal_moves:
+            if self.compare(placement, self.apply_tags(board_after, m, tags_after), max_hidden=2)[0]:
+                return m
+        return None
+
     def resync(self, board, tags, pending):
         """After a fault: find whether the interrupted move happened, using the camera. Returns (board, tags, ok)."""
         _, on = self.scan()
@@ -619,6 +630,14 @@ class Game(Demo):
             t2 = self.apply_tags(board, pending, tags)
             if placement == t2:
                 b2 = board.copy(); b2.push(pending); self.log("resync_move_completed", move=pending.uci()); return b2, t2, True
+            if self.args.mode == "human":
+                b2 = board.copy(); b2.push(pending)
+                early = self.early_human_move(b2, t2)
+                if early is not None:
+                    t3 = self.apply_tags(b2, early, t2); hs = b2.san(early); b2.push(early)
+                    self.log("resync_move_completed", move=pending.uci())
+                    self.log("human_move", move=hs, uci=early.uci(), note="made while the robot was checking")
+                    return b2, t3, True
         diff = sorted({chess.square_name(sq) for sq in set(placement) ^ set(tags)} |
                       {chess.square_name(sq) for sq in placement if sq in tags and placement[sq] != tags[sq]})
         print(f"Board does not match the game: check squares {' '.join(diff)} and type C", flush=True)
@@ -772,6 +791,17 @@ class Game(Demo):
                 t0 = time.time(); pending = mv
                 self.execute(board, mv, legs, tags, ply)
                 errors, on = self.check(self._after(board, mv), new_tags, f"ply{ply:02d}_{mv.uci()}")
+                if errors and human_color is not None:
+                    early = self.early_human_move(self._after(board, mv), new_tags)
+                    if early is not None:                     # robot move done AND the human already replied
+                        board.push(mv); tags = new_tags; node = node.add_variation(mv); pending = None
+                        self.log("move_verified", move=mv.uci(), placement_offset_mm=None, seconds=round(time.time() - t0, 1))
+                        hs = board.san(early); tags = self.apply_tags(board, early, tags); board.push(early)
+                        node = node.add_variation(early)
+                        self.log("human_move", ply=ply + 1, move=hs, uci=early.uci(), note="made while the robot was checking")
+                        self.show(banner=None); self.save_state(board, tags)
+                        (self.run_dir / "game.pgn").write_text(str(game) + "\n", encoding="utf-8")
+                        continue
                 if errors:
                     raise SafetyFault("board check after the move: " + "; ".join(errors[:4]))
                 board.push(mv); tags = new_tags; node = node.add_variation(mv); pending = None

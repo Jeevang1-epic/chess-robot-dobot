@@ -193,3 +193,16 @@ def test_single_letter_commands():
     assert g.poll_commands() is None and not g.paused
     g.cmds.put("N"); assert g.poll_commands() == "restart"
     g.cmds.put("e"); assert g.poll_commands() == "end"
+
+
+def test_human_reply_made_while_robot_was_checking_is_accepted():
+    g, logs = _console_game(); g.args = type("A", (), {"mode": "human"})()
+    moves = "d2d4 b7b5 b1d2 c7c5 e2e4 c8a6 a2a4".split()        # robot just played a4
+    b = chess.Board(); t = start_tags()
+    for u in moves:
+        t = g.apply_tags(b, chess.Move.from_uci(u), t); b.push_uci(u)
+    early = g.apply_tags(b, chess.Move.from_uci("b5a4"), t)          # human cross-captures before the check
+    g.scan_union = lambda frames=4: dict(early)
+    assert g.early_human_move(b, t).uci() == "b5a4"
+    g.scan_union = lambda frames=4: dict(t)                            # nothing moved: no early reply
+    assert g.early_human_move(b, t) is None
