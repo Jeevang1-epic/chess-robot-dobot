@@ -40,7 +40,7 @@
   "retry_pick_z_mm": -48.0,
   "suction_dwell_s": 2.5,
   "profile": {
-    "coord_speed_mm_s": 40,
+    "coord_speed_mm_s": 56,
     "joint_speed_deg_s": 45,
     "ratio_pct": 50,
     "max_vertical_step_mm": 50,
@@ -84,11 +84,11 @@
     "max_hover_correction_mm": 15.0
   },
   "fast_profile": {
-    "coord_speed_mm_s": 50,
+    "coord_speed_mm_s": 70,
     "joint_speed_deg_s": 60,
     "ratio_pct": 60
   },
-  "_speed_note": "profile (20 mm/s effective) for picks/places near pieces; fast_profile (30 mm/s effective, caps) for transit above the board and returning home",
+  "_speed_note": "profile (56 mm/s x 50 % = 28 mm/s) for picks/places near pieces; fast_profile (70 mm/s x 60 % = 42 mm/s) for transit and returning home",
   "history": [
     {
       "time": "2026-11-16T12:10:21",

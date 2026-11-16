@@ -56,7 +56,7 @@ RATIO_PCT = 25.0
 # Hard caps for program-level speed/step overrides (defaults above stay the conservative values).
 CAP_VERTICAL_STEP_MM = 50.0
 CAP_LATERAL_MM = 150.0
-CAP_COORD_SPEED_MM_S = 50.0
+CAP_COORD_SPEED_MM_S = 70.0
 CAP_JOINT_SPEED_DEG_S = 60.0
 CAP_RATIO_PCT = 60.0
 
