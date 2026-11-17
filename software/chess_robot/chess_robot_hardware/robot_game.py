@@ -50,6 +50,17 @@ def start_tags():
     return out
 
 
+def rigid_fit_2d(measured, true):
+    """(theta_rad, t) with true ~= R(theta) @ measured + t; one point gives a pure translation."""
+    m = np.array(measured, float); q = np.array(true, float)
+    if len(m) == 1:
+        return 0.0, q[0] - m[0]
+    mc, qc = m.mean(0), q.mean(0); A, B = m - mc, q - qc
+    th = math.atan2(float(np.sum(A[:, 0] * B[:, 1] - A[:, 1] * B[:, 0])), float(np.sum(A[:, 0] * B[:, 0] + A[:, 1] * B[:, 1])))
+    R = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
+    return th, qc - R @ mc
+
+
 class Game(Demo):
     RUN_PREFIX = "robot_game"
 
@@ -87,13 +98,17 @@ class Game(Demo):
         """Camera J1 sweep of one arm; fits base position + yaw with the measured tool length held fixed.
 
         Search space: J1 zero offset (+-25 deg after a power cycle, +-4 deg otherwise) x straight base slide along
-        the board axis (+-60 mm), so moved bases and lost J1 zeros are both recovered. Accept only rms <= 0.5 mm.
+        the board axis (+-60 mm), so moved bases and lost J1 zeros are both recovered. Accept only rms <= 1.0 mm.
+        The sweep (cup ~70 mm above the board) and the board-level fit see slightly different tool reaches, so the
+        sweep is compared with the reference sweep taken with that board fit ("sweep_ref") and only the change
+        (J1 zero after a power cycle, base shift) is applied to the board-level calibration.
         """
         arm = self.arms[side]; h = arm.home; cfg = self.cfg; H0 = cfg["cup_height_offset_mm"]
         z = h["z_mm"]; lift = max(0.0, -15.0 - z)                       # sweep with the cup >= ~55 mm above the board
         f0 = np.array([h["x_mm"], h["y_mm"]]); rf0 = float(np.linalg.norm(f0)); u0 = f0 / rf0
-        dmax = 25.0 if rebooted else 4.0; tool = float(arm.c["tool"]); H = z + lift + H0
-        ax0 = np.array(arm.c["axis"], float); yaw0 = float(arm.c["yaw"]); fwd = np.array([0.0, 1.0 if side == "right" else -1.0])
+        ref = arm.c.get("sweep_ref") or {k: arm.c[k] for k in ("axis", "yaw", "tool")}
+        dmax = 25.0 if rebooted else 4.0; tool = float(ref["tool"]); H = z + lift + H0
+        ax0 = np.array(ref["axis"], float); yaw0 = float(ref["yaw"]); fwd = np.array([0.0, 1.0 if side == "right" else -1.0])
 
         def tip(dj, delta, slide, rf):
             a = math.radians(h["j1_deg"] + dj + yaw0 + delta); c = ax0 + fwd * slide
@@ -156,7 +171,9 @@ class Game(Demo):
         if rms > 1.0:
             raise SafetyFault(f"{arm.c['name']}: re-calibration rms {rms:.2f} mm > 1.0 mm (stored calibration kept)")
         old = {k: arm.c[k] for k in ("axis", "yaw", "tool")}
-        arm.c.update({"axis": [float(sol.x[0]), float(sol.x[1])], "yaw": float(sol.x[2]), "sweep_rms_mm": rms})
+        fit = {"axis": [float(sol.x[0]), float(sol.x[1])], "yaw": float(sol.x[2]), "tool": tool}
+        arm.c.update({"axis": [old["axis"][i] + fit["axis"][i] - float(ref["axis"][i]) for i in (0, 1)],
+                      "yaw": old["yaw"] + fit["yaw"] - float(ref["yaw"]), "sweep_rms_mm": rms, "sweep_ref": fit})
         cfg.setdefault("history", []).append({"time": datetime.now().isoformat(timespec="seconds"), "arm": arm.c["name"], "old": old,
                                               "new": {k: arm.c[k] for k in ("axis", "yaw", "tool")}, "rms_mm": rms, "rebooted": rebooted})
         cfg["controller_uptime_at_calibration_s"][side] = uptime_s + (time.time() - self.t_uptime_read)
@@ -165,6 +182,34 @@ class Game(Demo):
         self.log("recalibrated", arm=arm.c["name"], axis=[round(v, 1) for v in arm.c["axis"]], yaw=round(arm.c["yaw"], 2),
                  rms_mm=round(rms, 2), axis_moved_mm=round(math.dist(old["axis"], arm.c["axis"]), 1),
                  j1_offset_deg=round(arm.c["yaw"] - old["yaw"], 2), sweep_radial_mm=radial)
+
+    # ---------- camera drift ----------
+    def correct_camera(self, frames=6):
+        """The camera stand drifts a few mm (seen 2026-11-16/17). Re-anchor the camera pose on the table corner
+        markers 40-43 (known board positions) so pieces, squares and arms stay in the same physical frame."""
+        ref = self.cfg.get("board_anchors_mm") or {}
+        seen = {}
+        for _ in range(frames):
+            g = cv2.cvtColor(self.vision.grab(), cv2.COLOR_BGR2GRAY)
+            for im in (g, cv2.createCLAHE(3.0, (8, 8)).apply(g)):
+                c, ids, _ = self.vision.det.detectMarkers(im)
+                for cc, i in zip(c or [], [] if ids is None else ids.ravel()):
+                    if str(int(i)) in ref:
+                        seen.setdefault(str(int(i)), []).append(self.vision.ray(cc[0].mean(0), 0.0))
+        use = sorted(k for k, v in seen.items() if len(v) >= 3)
+        if not use:
+            self.log("camera_anchors_not_seen", note="stored camera pose used; hover correction still applies")
+            return None
+        meas = [np.median(np.array(seen[k]), axis=0) for k in use]
+        th, t = rigid_fit_2d(meas, [ref[k] for k in use])
+        if np.linalg.norm(t) > 40.0 or abs(math.degrees(th)) > 3.0:
+            raise SafetyFault(f"camera moved {np.linalg.norm(t):.0f} mm / {math.degrees(th):.1f} deg: fix the camera mount, then re-register")
+        C = np.eye(4); C[:2, :2] = [[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]]; C[:2, 3] = t / 1000.0
+        T = self.vision.T @ np.linalg.inv(C)
+        self.vision.T = T; self.cam.geometry.T = T
+        self.log("camera_drift_corrected", anchors=[int(k) for k in use], dx_mm=round(float(t[0]), 1),
+                 dy_mm=round(float(t[1]), 1), rot_deg=round(math.degrees(th), 2))
+        return th, t
 
     # ---------- board state ----------
     def scan(self):
@@ -387,7 +432,8 @@ class Game(Demo):
             if not (tag in seen and math.dist(seen[tag], src_xy) < 10.0): break
             self.program(side, self.lateral(mid, src_c), execute=True, name=f"{label}_back")
         else:
-            self.program(side, [{"type": "suction", "on": False}] + self.lateral(src_c, home) + self.vertical(tz, hz), execute=True, name=f"{label}_abort")
+            self.program(side, [{"type": "suction", "on": False}] + self.lateral(src_c, home) + self.vertical(tz, hz), execute=True,
+                         z_floor=min(hz, tz), name=f"{label}_abort")
             raise SafetyFault(f"pick failed ({label}, tag {tag}) after retry")
         self.program(side, self.lateral(mid, dst_c) + self.vertical(tz, z) + [{"type": "suction", "on": False}, {"type": "wait", "s": 0.6}]
                      + self.vertical(z, tz), execute=True, z_floor=z, name=f"{label}_place")
@@ -632,6 +678,7 @@ class Game(Demo):
                   flush=True)
             self.paused = True
             return False
+        cam.geometry.T = self.vision.T                          # keep the drift-corrected camera pose
         self.cam = cam; self.vision.cam = cam; self.vision.cap = cam; self._cam_restarts = n
         self.log("camera_restarted", reason=str(reason), count=n)
         print("Camera re-opened", flush=True)
@@ -690,6 +737,7 @@ class Game(Demo):
         self.cam.start()
         self.vision = LiveVision(self.cfg, self.cam)
         self.show(title="Chess Robot - starting", lines=["checking arms and board..."])
+        self.correct_camera()
         sf = a.stockfish or find_stockfish()
         engines = {}
         if a.mode == "dual":
@@ -712,7 +760,7 @@ class Game(Demo):
                 self.show(title="Type GO in the terminal to start", lines=self.status_lines(board))
                 if input("Type GO and press Enter to start (anything else = stop): ").strip().upper() != "GO":
                     self.log("stopped_by_operator"); return
-                for side in (["right", "left"] if a.recalibrate else stale):
+                for side in (["right", "left"] if a.recalibrate or a.calibrate_board else stale):
                     self.show(title=f"Calibrating {self.arms[side].c['name']} (camera sweep)")
                     self.recalibrate(side, ups[side], rebooted=side in self.rebooted)
                 if a.calibrate_board:

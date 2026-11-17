@@ -226,6 +226,7 @@ def test_camera_is_reopened_after_it_stopped(monkeypatch, tmp_path):
         def __init__(self, cfg, run_dir, show_window=True, record=True):
             self.error = None; self.show_window = show_window; self.status = {}
             self.video_path = run_dir / "game_video.mp4" if record else None; self.started = False
+            self.geometry = type("G", (), {"T": None})()
         def is_alive(self): return self.started
         def start(self): self.started = True
         def release(self): self.started = False
@@ -233,9 +234,10 @@ def test_camera_is_reopened_after_it_stopped(monkeypatch, tmp_path):
     monkeypatch.setattr(lv, "LiveCamera", FakeCam)
     g, logs = _console_game(); g.cfg = {}; g.run_dir = tmp_path
     old = FakeCam({}, tmp_path); old.start(); old.error = RuntimeError("usb")
-    g.cam = old; g.vision = type("V", (), {})()
+    g.cam = old; g.vision = type("V", (), {"T": "corrected-pose"})()
     assert g.camera_ok() and g.cam is not old and g.vision.cam is g.cam
     assert g.cam.video_path.name == "game_video_2.mp4" and "camera_restarted" in logs
+    assert g.cam.geometry.T == "corrected-pose"                   # drift correction kept after the restart
     assert g.camera_ok() and logs.count("camera_restarted") == 1   # healthy camera: nothing to do
 
 
@@ -250,3 +252,44 @@ def test_results_summary_survives_a_cut_off_log(tmp_path):
     assert collect(tmp_path) == 1
     md = (tmp_path / "test_results" / "RESULTS.md").read_text(encoding="utf-8")
     assert "| robot_game_20261116_120000 | human | stopped | 0 | 1 |" in md
+
+
+def test_rigid_fit_2d_recovers_camera_drift():
+    import math
+    import numpy as np
+    from chess_robot_hardware.robot_game import rigid_fit_2d
+    true = np.array([[150.0, 161.7], [-148.2, 152.8], [149.9, -150.6]])
+    th0, t0 = math.radians(0.4), np.array([-3.8, -8.7])
+    Rm = np.array([[math.cos(th0), -math.sin(th0)], [math.sin(th0), math.cos(th0)]])
+    meas = (np.linalg.inv(Rm) @ (true - t0).T).T                 # what the drifted camera reports
+    th, t = rigid_fit_2d(meas, true)
+    assert abs(th - th0) < 1e-9 and np.allclose(t, t0)
+    th, t = rigid_fit_2d(meas[:1], true[:1])                      # one anchor: translation only
+    assert th == 0.0 and np.allclose(meas[0] + t, true[0])
+
+
+def test_drift_corrected_camera_pose_reads_true_board_positions():
+    import json, math
+    from pathlib import Path
+    import numpy as np
+    from chess_robot_hardware.robot_demo import Vision
+    cfg = json.loads((Path(__file__).resolve().parents[1] / "config" / "robot_demo_calibration.json").read_text())
+    v = Vision(cfg, open_camera=False)
+    th, t = math.radians(-0.3), np.array([3.7, 8.6])            # measured -> true
+    C = np.eye(4); C[:2, :2] = [[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]]; C[:2, 3] = t / 1000
+    p_true = np.array([-148.2, 152.8])
+    m = np.linalg.inv(C[:2, :2]) @ (p_true - t)                   # old pose reports m for that physical point
+    uv = v.project(m[0], m[1], 0.0)
+    v.T = v.T @ np.linalg.inv(C)                                   # same correction as Game.correct_camera
+    assert np.allclose(v.ray(uv, 0.0), p_true, atol=1e-6)
+    assert np.allclose(v.project(*p_true, 0.0), uv, atol=1e-6)
+
+
+def test_config_has_anchors_and_sweep_references():
+    import json
+    from pathlib import Path
+    cfg = json.loads((Path(__file__).resolve().parents[1] / "config" / "robot_demo_calibration.json").read_text())
+    assert sorted(cfg["board_anchors_mm"]) == ["40", "41", "42", "43"]
+    for arm in cfg["arms"].values():
+        assert set(arm["sweep_ref"]) == {"axis", "yaw", "tool"} and 55 < arm["sweep_ref"]["tool"] < 80
+    assert cfg["retry_pick_z_mm"] < cfg["pick_z_mm"] <= -46.0

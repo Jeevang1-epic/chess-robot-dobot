@@ -36,8 +36,8 @@
   ],
   "cube_top_mm": 27.13,
   "cup_height_offset_mm": 70.2,
-  "pick_z_mm": -46.0,
-  "retry_pick_z_mm": -48.0,
+  "pick_z_mm": -48.0,
+  "retry_pick_z_mm": -50.0,
   "suction_dwell_s": 2.5,
   "profile": {
     "coord_speed_mm_s": 70,
@@ -51,31 +51,47 @@
       "name": "COM6",
       "color": "white",
       "axis": [
-        -7.929155276443163,
-        -327.6483210182139
+        -3.9191,
+        -327.57
       ],
-      "yaw": 90.45375411966894,
+      "yaw": 90.3811,
       "tool": 69.67236392487402,
-      "transit_z_mm": 6.0,
+      "transit_z_mm": 0.0,
       "sweep_rms_mm": 0.3794947738381832,
       "board_fit_rms_mm": 1.5405041036463187,
       "board_fit_points": 10,
-      "view_wrist_deg": 0.0
+      "view_wrist_deg": 0.0,
+      "sweep_ref": {
+        "axis": [
+          -4.3274,
+          -326.7984
+        ],
+        "yaw": 90.7881,
+        "tool": 62.43435989876255
+      }
     },
     "left": {
       "name": "COM5",
       "color": "black",
       "axis": [
-        -4.127480823008979,
-        342.95294194579253
+        0.7324,
+        343.0259
       ],
-      "yaw": -87.80673611494461,
+      "yaw": -87.8793,
       "tool": 72.24469712353337,
-      "transit_z_mm": 6.0,
+      "transit_z_mm": 0.0,
       "sweep_rms_mm": 0.16950127000559048,
       "board_fit_rms_mm": 1.3310092652357866,
       "board_fit_points": 10,
-      "view_wrist_deg": 0.0
+      "view_wrist_deg": 0.0,
+      "sweep_ref": {
+        "axis": [
+          0.3772,
+          340.7927
+        ],
+        "yaw": -87.4322,
+        "tool": 65.72525911405734
+      }
     }
   },
   "limits": {
@@ -224,10 +240,74 @@
       },
       "rms_mm": 1.3310092652357866,
       "points": 10
+    },
+    {
+      "time": "2026-11-17T15:00:00",
+      "arm": "COM6",
+      "method": "frame_to_table_anchors",
+      "old": {
+        "axis": [
+          -7.929155276443163,
+          -327.6483210182139
+        ],
+        "yaw": 90.45375411966894,
+        "tool": 69.67236392487402
+      },
+      "new": {
+        "axis": [
+          -3.9191,
+          -327.57
+        ],
+        "yaw": 90.3811,
+        "tool": 69.67236392487402
+      },
+      "rms_mm": null,
+      "note": "camera drift at calibration time (anchors ['40', '41']): rot -0.073 deg, t [4.43, 0.07] mm; game now re-anchors the camera on 40-43 at every start"
+    },
+    {
+      "time": "2026-11-17T15:00:00",
+      "arm": "COM5",
+      "method": "frame_to_table_anchors",
+      "old": {
+        "axis": [
+          -4.127480823008979,
+          342.95294194579253
+        ],
+        "yaw": -87.80673611494461,
+        "tool": 72.24469712353337
+      },
+      "new": {
+        "axis": [
+          0.7324,
+          343.0259
+        ],
+        "yaw": -87.8793,
+        "tool": 72.24469712353337
+      },
+      "rms_mm": null,
+      "note": "camera drift at calibration time (anchors ['40', '41']): rot -0.073 deg, t [4.43, 0.07] mm; game now re-anchors the camera on 40-43 at every start"
     }
   ],
   "calibration_epoch_by_arm": {
     "right": 1794821458.2412584,
     "left": 1794821475.77798
+  },
+  "board_anchors_mm": {
+    "40": [
+      150.009,
+      161.691
+    ],
+    "41": [
+      -148.194,
+      152.836
+    ],
+    "42": [
+      -152.278,
+      -152.588
+    ],
+    "43": [
+      149.889,
+      -150.584
+    ]
   }
 }
