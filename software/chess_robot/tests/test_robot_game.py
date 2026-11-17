@@ -293,3 +293,41 @@ def test_config_has_anchors_and_sweep_references():
     for arm in cfg["arms"].values():
         assert set(arm["sweep_ref"]) == {"axis", "yaw", "tool"} and 55 < arm["sweep_ref"]["tool"] < 80
     assert cfg["retry_pick_z_mm"] < cfg["pick_z_mm"] <= -46.0
+
+
+class _FakeEngine:
+    """Skill-limited choice + full-strength multipv list (centipawns for the side to move)."""
+    def __init__(self, board, choice, scores):
+        self.board, self.choice, self.scores = board, choice, scores
+    def play(self, board, limit):
+        return type("R", (), {"move": chess.Move.from_uci(self.choice)})()
+    def analyse(self, board, limit, multipv=1):
+        return [{"pv": [chess.Move.from_uci(u)], "score": chess.engine.PovScore(chess.engine.Cp(cp), board.turn)}
+                for u, cp in sorted(self.scores.items(), key=lambda kv: -kv[1])]
+
+
+def test_robot_takes_a_clearly_better_reachable_capture():
+    import chess.engine
+    g, logs = _console_game()
+    b = board_after("g1f3 c7c5 c2c4 b7b5 b2b3 b5c4")                     # 4. bxc4 recaptures (seen 2026-11-16)
+    eng = _FakeEngine(b, "e2e3", {"b3c4": 10, "b1c3": -64, "e2e3": -70})
+    mv, legs, rejected = g.choose(eng, b, 0.1)
+    assert mv.uci() == "b3c4" and legs[0][2] == "slot" and "capture_preferred" in logs
+    eng = _FakeEngine(b, "b1c3", {"b3c4": 10, "b1c3": -30, "e2e3": -70})   # capture only 0.4 pawn better: keep skill choice
+    assert g.choose(eng, b, 0.1)[0].uci() == "b1c3"
+
+
+def test_unreachable_engine_move_falls_back_to_best_reachable():
+    import chess.engine
+    g, logs = _console_game()
+    b = board_after("e2e4 d7d5")
+    eng = _FakeEngine(b, "e4d5", {"e4d5": 40, "b1c3": 20, "g1f3": 15})    # d5 is out of COM6 reach (FAR geometry)
+    mv, legs, rejected = g.choose(eng, b, 0.1)
+    assert mv.uci() == "b1c3" and rejected[0][0] == "e4d5"
+
+
+def test_eight_capture_slots_per_arm():
+    g = make(FAR)
+    assert all(len(v) == 8 for v in SLOTS.values())
+    g.captured["right"] = list(range(7)); assert g.free_slot("right") == 7
+    g.captured["right"] = list(range(8)); assert g.free_slot("right") is None

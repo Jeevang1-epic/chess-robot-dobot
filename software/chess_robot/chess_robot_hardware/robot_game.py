@@ -35,9 +35,12 @@ from .safety import SafetyFault
 
 OTHER = {"right": "left", "left": "right"}
 STATE_PATH = REPO / ".runtime" / "robot_game_state.json"
-SLOTS = {"right": [(-185.0, -140.0), (185.0, -140.0), (-185.0, -105.0), (185.0, -105.0), (-185.0, -70.0), (185.0, -70.0)],
-         "left": [(-185.0, 140.0), (185.0, 140.0), (-185.0, 105.0), (185.0, 105.0), (-185.0, 70.0), (185.0, 70.0)]}
+SLOTS = {"right": [(-185.0, -140.0), (185.0, -140.0), (-185.0, -105.0), (185.0, -105.0), (-185.0, -70.0), (185.0, -70.0),
+                   (-185.0, -175.0), (185.0, -175.0)],
+         "left": [(-185.0, 140.0), (185.0, 140.0), (-185.0, 105.0), (185.0, 105.0), (-185.0, 70.0), (185.0, 70.0),
+                  (-185.0, 175.0), (185.0, 175.0)]}
 ON_BOARD_MM = 150.0
+CAPTURE_MARGIN_CP = 50      # take a reachable capture that full-strength analysis rates >= 0.5 pawn better
 
 
 def start_tags():
@@ -395,16 +398,34 @@ class Game(Demo):
             tags[rt] = tags.pop(rf)
         return tags
 
-    def choose(self, engine, board, think_s):
+    def choose(self, engine, board, think_s, analyst=None):
+        """Engine move at its skill level, or the best reachable one. A reachable capture that is clearly better
+        (CAPTURE_MARGIN_CP) is always taken: low Stockfish skill levels otherwise often leave free pieces.
+        Scores come from the full-strength analyst engine (a skill-limited engine's multipv list is unreliable)."""
         first = engine.play(board, chess.engine.Limit(time=think_s)).move
+        scored = sorted(((i["pv"][0], i["score"].pov(board.turn).score(mate_score=100000))
+                         for i in (analyst or engine).analyse(board, chess.engine.Limit(time=think_s), multipv=12) if i.get("pv")),
+                        key=lambda mv_val: -mv_val[1])
         legs, why = self.plan_move(board, first)
-        if legs: return first, legs, []
-        rejected = [(first.uci(), why)]
-        for info in engine.analyse(board, chess.engine.Limit(time=think_s), multipv=12):
-            mv = info["pv"][0]; legs, why = self.plan_move(board, mv)
-            if legs: return mv, legs, rejected
-            rejected.append((mv.uci(), why))
-        return None, None, rejected
+        pick = (first, legs) if legs else None; rejected = []
+        if pick is None:
+            rejected.append((first.uci(), why))
+            for mv, _ in scored:
+                if mv == first: continue
+                legs, why = self.plan_move(board, mv)
+                if legs: pick = (mv, legs); break
+                rejected.append((mv.uci(), why))
+            if pick is None:
+                return None, None, rejected
+        sc = dict(scored); s_pick = sc.get(pick[0], min(sc.values()) if sc else None)
+        for mv, val in scored:                                           # best first
+            if s_pick is None or val - s_pick < CAPTURE_MARGIN_CP: break
+            if board.is_capture(mv) and mv != pick[0]:
+                legs, _ = self.plan_move(board, mv)
+                if legs:
+                    self.log("capture_preferred", move=board.san(mv), instead_of=board.san(pick[0]), gain_cp=val - s_pick)
+                    return mv, legs, rejected
+        return pick[0], pick[1], rejected
 
     # ---------- execution ----------
     def transfer(self, side, src_xy, dst_xy, tag, label):
@@ -750,6 +771,7 @@ class Game(Demo):
             if a.guide:
                 engines["guide"] = chess.engine.SimpleEngine.popen_uci(sf)
             names = {robot: f"Robot {self.arms[SIDE_OF[robot]].c['name']} (Stockfish skill {a.robot_skill})", human_color: "Human"}
+        engines["analysis"] = chess.engine.SimpleEngine.popen_uci(sf)      # full strength: move scores for choose()
         board = chess.Board(); game = chess.pgn.Game()
         try:
             if not (a.calibrate_board or a.calibrate_only):
@@ -858,10 +880,21 @@ class Game(Demo):
                     self.show(highlight=[(mv.from_square, (255, 200, 0)), (mv.to_square, (255, 200, 0))])
                     self.save_state(board, tags); (self.run_dir / "game.pgn").write_text(str(game) + "\n", encoding="utf-8")
                     continue
+                full = [s for s in ("right", "left") if self.free_slot(s) is None]
+                if full and not a.plan_only:
+                    who = " and ".join(self.arms[s].c["name"] for s in full)
+                    print(f"Capture area of {who} is full: take the captured pieces away from beside the board, then type C", flush=True)
+                    self.show(banner="Capture area full - clear it, then C", banner_color=(0, 140, 255)); self.log("slots_full", arms=who)
+                    self.paused = True; cmd = self.poll_commands()
+                    if cmd:
+                        return cmd
+                    for s in full:
+                        self.captured[s] = []
+                    self.save_state(board, tags); self.log("slots_cleared", arms=who); continue
                 side = "White" if board.turn else "Black"
                 self.show(title=f"{names[board.turn]} thinking...", banner=None,
                           lines=self.status_lines(board, [f"{board.legal_moves.count()} legal moves"]))
-                mv, legs, rejected = self.choose(engines[board.turn], board, a.think_s)
+                mv, legs, rejected = self.choose(engines[board.turn], board, a.think_s, engines.get("analysis"))
                 if mv is None:
                     self.show(banner="No reachable move - N new game / E end", banner_color=(0, 0, 255))
                     self.log("no_executable_move", rejected=rejected[:6])
@@ -872,7 +905,10 @@ class Game(Demo):
                     self.paused = True; continue
                 desc = [(self.arms[s].c["name"], chess.square_name(x), b if b == "slot" else chess.square_name(b)) for s, x, b in legs]
                 san = board.san(mv)
-                self.log("move_chosen", ply=ply, side=side, move=san, legs=desc, skipped=len(rejected))
+                self.log("move_chosen", ply=ply, side=side, move=san, legs=desc, skipped=len(rejected), out_of_reach=rejected[:3])
+                if rejected:
+                    print(f"  (preferred {', '.join(board.san(chess.Move.from_uci(u)) for u, _ in rejected[:3])} "
+                          "not reachable by the arms - played the best reachable move)", flush=True)
                 cap = " (capture: piece removed first)" if any(b == "slot" for _, _, b in legs) else ""
                 self.show(title=f"{side}: {san}{cap}", banner="ROBOT MOVING - hands off the board", banner_color=(0, 120, 255),
                           lines=self.status_lines(board, [f"{board.legal_moves.count()} legal moves - {names[board.turn]} chose {san}"]),
