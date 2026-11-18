@@ -59,7 +59,9 @@ param(
     [switch]$Human,                      # robot-game: you play (Black by default) against the robot COM6; default = robot vs robot
     [int]$RobotSkill = 8,                # robot-game -Mode human: robot Stockfish skill 0-20
     [switch]$Guide,                      # robot-game -Mode human: show the suggested move for the human
-    [switch]$NoWindow                    # robot-game: no live camera window (video still recorded)
+    [switch]$NoWindow,                   # robot-game: no live camera window (video still recorded)
+    [switch]$Gripper,                    # robot-game: two-finger gripper mounted instead of the suction cup
+    [switch]$GripperTest                 # robot-game: open/close the gripper on both arms (no arm motion), then stop
 )
 
 $ErrorActionPreference = "Stop"
@@ -240,6 +242,8 @@ switch ($Mode) {
         if ($Recalibrate) { $a += "--recalibrate" }
         if ($CalibrateOnly) { $a += @("--recalibrate", "--calibrate-only") }
         if ($CalibrateBoard) { $a += "--calibrate-board" }
+        if ($Gripper) { $a += @("--end-effector", "gripper") }
+        if ($GripperTest) { $a += "--gripper-test" }
         Write-Host "Close the MVS viewer and any camera recorder first (one camera process at a time)." -ForegroundColor Yellow
         Push-Location $Pkg
         try { & $Py @a; $code = $LASTEXITCODE } finally { Pop-Location }
