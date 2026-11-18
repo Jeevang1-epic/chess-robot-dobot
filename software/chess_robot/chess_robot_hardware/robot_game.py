@@ -29,6 +29,7 @@ import numpy as np
 import scipy.optimize as so
 
 from .dual_game import find_stockfish
+from .end_effector import EFFECTORS, GRIPPER_TEST_STEPS, make_effector
 from .guarded_motion import run as run_program
 from .robot_demo import CFG_PATH, PORT, REPO, SIDE_OF, Arm, Demo, calibration_epoch, square_xy, tag_identity
 from .safety import SafetyFault
@@ -71,6 +72,10 @@ class Game(Demo):
         super().__init__(args)
         self.relay_tag = None
         self.captured = {"right": [], "left": []}     # tags in each arm's slots (slot index = list index)
+        if not getattr(args, "gripper_test", False):  # the bench test only opens/closes the fingers
+            self.effector = make_effector(self.cfg, getattr(args, "end_effector", None))
+            for arm in self.arms.values():
+                arm.pick_z, arm.reach_extra = self.effector.pick_z, self.effector.reach_extra
 
     @staticmethod
     def travel_z(arm):
@@ -429,11 +434,13 @@ class Game(Demo):
 
     # ---------- execution ----------
     def transfer(self, side, src_xy, dst_xy, tag, label):
-        arm = self.arms[side]; tz = self.travel_z(arm); pz = self.cfg["pick_z_mm"]; H = tz + self.cfg["cup_height_offset_mm"]
+        eff = self.effector; arm = self.arms[side]; tz = self.travel_z(arm); H = tz + eff.height_offset
+        eff.check_travel(tz, self.cfg["cube_top_mm"])
         home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
         src = arm.b2f(*src_xy); dst = arm.b2f(*dst_xy)
         self.program(side, self.vertical(hz, tz) + self.lateral(home, src) + [{"type": "wait", "s": 0.5}], execute=True, name=f"{label}_to_src", fast=True)
-        fr = self.vision.grab(); cup = self.vision.cup(fr, self.vision.project(*arm.f2b(*src), H)); corr = np.zeros(2)
+        corr = np.zeros(2)
+        cup = self.vision.cup(self.vision.grab(), self.vision.project(*arm.f2b(*src), H)) if eff.hover_correction else None
         if cup is not None:
             e = np.array(src_xy) - self.vision.ray(cup, H); ps = math.radians(arm.c["yaw"])
             corr = np.array([e @ [math.cos(ps), math.sin(ps)], e @ [-math.sin(ps), math.cos(ps)]])
@@ -445,21 +452,22 @@ class Game(Demo):
         # pick check point: pulled 60 mm back toward the base (never inside home radius) so the arm does not hide the source
         r_src = float(np.linalg.norm(src_c)); r_chk = max(float(np.linalg.norm(home)) + 5.0, r_src - 60.0)
         mid = src_c * (r_chk / r_src)
-        for attempt, z in enumerate((pz, self.cfg["retry_pick_z_mm"])):
-            steps = (self.lateral(src, src_c) if attempt == 0 else []) + [{"type": "suction", "on": True}] + self.vertical(tz, z) \
-                + [{"type": "wait", "s": self.cfg["suction_dwell_s"]}] + self.vertical(z, tz) + self.lateral(src_c, mid) + [{"type": "wait", "s": 0.6}]
+        for attempt, z in enumerate((eff.pick_z, eff.retry_z)):
+            steps = (self.lateral(src, src_c) if attempt == 0 else []) + eff.before_descend() + self.vertical(tz, z) \
+                + eff.grasp() + self.vertical(z, tz) + self.lateral(src_c, mid) + [{"type": "wait", "s": 0.6}]
             self.program(side, steps, execute=True, z_floor=z, name=f"{label}_pick{attempt + 1}")
             seen = self.vision.pieces(self.vision.grab())
             if not (tag in seen and math.dist(seen[tag], src_xy) < 10.0): break
             self.program(side, self.lateral(mid, src_c), execute=True, name=f"{label}_back")
         else:
-            self.program(side, [{"type": "suction", "on": False}] + self.lateral(src_c, home) + self.vertical(tz, hz), execute=True,
+            self.program(side, eff.off() + self.lateral(src_c, home) + self.vertical(tz, hz), execute=True,
                          z_floor=min(hz, tz), name=f"{label}_abort")
             raise SafetyFault(f"pick failed ({label}, tag {tag}) after retry")
-        self.program(side, self.lateral(mid, dst_c) + self.vertical(tz, z) + [{"type": "suction", "on": False}, {"type": "wait", "s": 0.6}]
-                     + self.vertical(z, tz), execute=True, z_floor=z, name=f"{label}_place")
+        self.program(side, self.lateral(mid, dst_c) + self.vertical(tz, z) + eff.release()
+                     + self.vertical(z, tz) + eff.after_release(), execute=True, z_floor=z, name=f"{label}_place")
         self.program(side, self.lateral(dst_c, home) + self.vertical(tz, hz), execute=True, z_floor=hz, name=f"{label}_home", fast=True)
-        self.log("transfer", arm=arm.c["name"], tag=tag, hover_correction_mm=corr.round(2).tolist(), pick_z=z)
+        self.log("transfer", arm=arm.c["name"], tag=tag, hover_correction_mm=corr.round(2).tolist(), pick_z=round(z, 2),
+                 effector=eff.name)
 
     def execute(self, board, move, legs, tags, ply):
         for i, (side, a, b) in enumerate(legs):
@@ -601,16 +609,28 @@ class Game(Demo):
                  yaw=round(arm.c["yaw"], 2), tool=round(arm.c["tool"], 1), max_point_error_mm=round(float(err.max()), 2)
                  )
 
+    # ---------- two-finger gripper bench test (no arm motion) ----------
+    def gripper_test(self):
+        print("Gripper test: each arm opens, closes, opens and switches the gripper off. The arms do not move.", flush=True)
+        if input("Type GO and press Enter to start (anything else = stop): ").strip().upper() != "GO":
+            self.log("stopped_by_operator"); return
+        for side in ("right", "left"):
+            arm = self.arms[side]
+            print(f"  {arm.c['name']}: watch the fingers (open -> close -> open)", flush=True)
+            res = self.program(side, GRIPPER_TEST_STEPS, execute=True, name="gripper_test")
+            self.log("gripper_test_done", arm=arm.c["name"], commands=res.get("gripper_commands", 0))
+        print("Gripper test finished. If a gripper closed when it should open, tell the developer (command polarity).", flush=True)
+
     # ---------- recovery ----------
     def go_home(self, side):
-        """Bring one arm home safely from wherever a fault left it: suction off, up, across, down."""
+        """Bring one arm home safely from wherever a fault left it: end effector off, up, across, down."""
         arm = self.arms[side]; tz = self.travel_z(arm)
         res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="recover_read")
         p = res["start_pose"]; cur = np.array([p["x_mm"], p["y_mm"]]); z = p["z_mm"]
         home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
         if np.linalg.norm(cur - home) < 1.0 and abs(z - hz) < 1.0:
             return
-        steps = [{"type": "suction", "on": False}] + (self.vertical(z, tz) if z < tz else [])
+        steps = self.effector.off() + (self.vertical(z, tz) if z < tz else [])
         self.program(side, steps + self.lateral(cur, home), execute=True, name="recover_lift_across", fast=True)
         self.program(side, self.vertical(max(z, tz), hz), execute=True, z_floor=hz, name="recover_down")
         self.log("arm_recovered_home", arm=arm.c["name"])
@@ -753,6 +773,12 @@ class Game(Demo):
                  human=None if human_color is None else a.human_color, white_skill=a.white_skill,
                  black_skill=a.black_skill, robot_skill=a.robot_skill, guide=a.guide)
         stale, ups = self.readonly_checks()
+        if a.gripper_test:
+            self.gripper_test(); return
+        self.log("end_effector", name=self.effector.name, pick_z=round(self.effector.pick_z, 2), retry_z=round(self.effector.retry_z, 2))
+        if not self.effector.camera_calibration and not a.plan_only and (stale or a.recalibrate or a.calibrate_board):
+            raise SafetyFault(f"camera calibration needs the suction cup ({'power cycle of ' + ', '.join(PORT[s] for s in stale) if stale else 'calibration requested'}): "
+                              "mount the suction cup, run 'robot-game -CalibrateOnly', then swap to the gripper without switching the arms off")
         from .live_view import LiveCamera, LiveVision
         self.cam = LiveCamera(self.cfg, self.run_dir, show_window=not a.no_window, record=not a.plan_only)
         self.cam.start()
@@ -972,6 +998,10 @@ def main() -> int:
     ap.add_argument("--calibrate-only", action="store_true", help="Run the checks and the camera re-calibration, then stop")
     ap.add_argument("--calibrate-board", action="store_true",
                     help="Hover each arm over squares of its half (no suction), measure the cup with the camera, refit, then stop")
+    ap.add_argument("--end-effector", choices=EFFECTORS, default=None,
+                    help="Mounted tool (default: 'end_effector' in the config, normally suction)")
+    ap.add_argument("--gripper-test", action="store_true",
+                    help="No arm motion: open, close, open and switch off the two-finger gripper on both arms, then stop")
     args = ap.parse_args()
     try:
         Game(args).play()

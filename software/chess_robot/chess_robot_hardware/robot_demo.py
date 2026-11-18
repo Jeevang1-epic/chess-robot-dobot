@@ -129,24 +129,30 @@ class Arm:
         self.side, self.c, self.cfg = side, c, cfg
         self.kin = DobotKinematics(controller_frame_limits(0.0, 0.0))
         self.home = None
+        self.pick_z = float(cfg["pick_z_mm"])    # set by the game for the mounted end effector
+        self.reach_extra = 0.0                   # end effector reach beyond the calibrated (suction cup) tool
+
+    @property
+    def tool(self):
+        return self.c["tool"] + self.reach_extra
 
     def b2f(self, x, y):
         v = np.array([x - self.c["axis"][0], y - self.c["axis"][1]]); ps = math.radians(self.c["yaw"])
         bx = v @ [math.cos(ps), math.sin(ps)]; by = v @ [-math.sin(ps), math.cos(ps)]
-        rt = math.hypot(bx, by); j1 = math.atan2(by, bx); rf = rt - self.c["tool"]
+        rt = math.hypot(bx, by); j1 = math.atan2(by, bx); rf = rt - self.tool
         return np.array([rf * math.cos(j1), rf * math.sin(j1)])
 
     def f2b(self, fx, fy):
-        j1 = math.atan2(fy, fx); rt = math.hypot(fx, fy) + self.c["tool"]; a = j1 + math.radians(self.c["yaw"])
+        j1 = math.atan2(fy, fx); rt = math.hypot(fx, fy) + self.tool; a = j1 + math.radians(self.c["yaw"])
         return np.array([self.c["axis"][0] + rt * math.cos(a), self.c["axis"][1] + rt * math.sin(a)])
 
     def reachable(self, x, y):
         f = self.b2f(x, y); r = float(np.linalg.norm(f))
         if r > self.cfg["limits"]["max_flange_radius_mm"]: return False, f"flange radius {r:.0f} mm"
         try:
-            for z in (self.cfg["pick_z_mm"], self.c["transit_z_mm"]):
+            for z in (self.pick_z, self.c["transit_z_mm"]):
                 j = self.kin.ik_mm(float(f[0]), float(f[1]), z, 0.0)
-            j = self.kin.ik_mm(float(f[0]), float(f[1]), self.cfg["pick_z_mm"], 0.0)
+            j = self.kin.ik_mm(float(f[0]), float(f[1]), self.pick_z, 0.0)
             if j[1] > self.cfg["limits"]["max_j2_deg_at_pick"]: return False, f"J2 {j[1]:.1f} deg at pick height"
         except Exception as exc:
             return False, str(exc)

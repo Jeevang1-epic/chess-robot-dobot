@@ -39,6 +39,17 @@
   "pick_z_mm": -48.0,
   "retry_pick_z_mm": -50.0,
   "suction_dwell_s": 2.5,
+  "end_effector": "suction",
+  "gripper": {
+    "_note": "Two-finger pneumatic gripper. Measure length_vs_cup_mm (how much lower the closed fingertips reach below the flange than the suction-cup tip; negative if shorter) and reach_vs_cup_mm (how much further from the base axis the finger centre is than the cup centre) before the first gripper game. Heights are fingertip heights above the board.",
+    "length_vs_cup_mm": null,
+    "reach_vs_cup_mm": null,
+    "grip_height_mm": 12.0,
+    "retry_grip_height_mm": 8.0,
+    "open_dwell_s": 0.8,
+    "close_dwell_s": 1.0,
+    "min_travel_clearance_mm": 10.0
+  },
   "profile": {
     "coord_speed_mm_s": 100,
     "coord_accel_mm_s2": 150,
