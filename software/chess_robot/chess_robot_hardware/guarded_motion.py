@@ -1,10 +1,12 @@
-"""Supervised guarded-motion program runner for ONE Dobot arm (controller frame, no suction).
+"""Supervised guarded-motion program runner for ONE Dobot arm (controller frame).
 
 Allowed step types (all verified against FK/IK and joint limits before sending):
   {"type": "lift",    "dz": <0..10 mm>}              pure +Z MOVL
   {"type": "descend", "dz": <0..10 mm>}              pure -Z MOVL, never below the session start Z
   {"type": "j1",      "dj1": <-20..20 deg>}          J1-only MOVJ_ANGLE (J2/J3/J4 held, radius and Z constant);
                                                      only when Z >= start Z + min_lift_for_rotation_mm
+  {"type": "suction", "on": true|false}              suction cup pump on/off (no motion)
+  {"type": "gripper", "state": "open"|"close"|"off"} two-finger pneumatic gripper (no motion); "off" stops the pump
 Hard stops: identity/EEPROM SN mismatch, controller tool bias != expected, any alarm, pose drift,
 FK mismatch after a step (> 0.6 mm / 0.3 deg), timeout. On any fault: ForceStopExec, no retry.
 
@@ -25,6 +27,7 @@ from pathlib import Path
 
 from .dobot_adapter import (
     CMD_GET_DEVICE_SN,
+    CMD_SET_END_EFFECTOR_GRIPPER,
     CMD_SET_END_EFFECTOR_SUCTION_CUP,
     CMD_SET_PTP_CMD,
     CMD_SET_PTP_COMMON_PARAMS,
@@ -60,6 +63,24 @@ CAP_COORD_SPEED_MM_S = 100.0
 CAP_COORD_ACCEL_MM_S2 = 200.0   # Dobot's own default PTP acceleration is 200 mm/s^2
 CAP_JOINT_SPEED_DEG_S = 60.0
 CAP_RATIO_PCT = 80.0
+# Dobot SetEndEffectorGripper(enable, grip): enable=1 drives the pump, grip=1 closes the fingers, enable=0 = pump off.
+GRIPPER_PARAMS = {"open": (1, 0), "close": (1, 1), "off": (0, 0)}
+
+
+def end_effector_command(step: dict) -> tuple[int, bytes]:
+    """(command id, parameter bytes) for a suction or gripper step."""
+    if step["type"] == "suction":
+        return CMD_SET_END_EFFECTOR_SUCTION_CUP, struct.pack("<BB", 1, 1 if step.get("on") else 0)
+    if step["type"] == "gripper":
+        return CMD_SET_END_EFFECTOR_GRIPPER, struct.pack("<BB", *GRIPPER_PARAMS[step["state"]])
+    raise SafetyFault(f"not an end-effector step: {step.get('type')!r}")
+
+
+def release_command(steps: list[dict]) -> tuple[int, bytes]:
+    """Command that releases the end effector after a fault: gripper pump off for gripper programs, else suction off."""
+    if any(st.get("type") == "gripper" for st in steps):
+        return end_effector_command({"type": "gripper", "state": "off"})
+    return end_effector_command({"type": "suction", "on": False})
 
 
 def program_profile(prog: dict) -> dict:
@@ -151,15 +172,21 @@ def plan_program(start: dict, steps: list[dict], *, bias, min_lift_for_rotation_
             lim.validate_joints(*nj)
             target = {"j1_deg": nj[0], "j2_deg": nj[1], "j3_deg": nj[2], "j4_deg": nj[3]}
             mode = PTP_MOVJ_ANGLE
-        elif kind in ("suction", "wait"):
+        elif kind in ("suction", "gripper", "wait"):
             nj = list(j)
-            target = {"on": bool(st.get("on"))} if kind == "suction" else {"s": min(max(float(st["s"]), 0.0), 10.0)}
+            if kind == "gripper":
+                if st.get("state") not in GRIPPER_PARAMS:
+                    raise SafetyFault(f"step {i}: gripper state must be one of {sorted(GRIPPER_PARAMS)}")
+                target = {"state": st["state"]}
+            else:
+                target = {"on": bool(st.get("on"))} if kind == "suction" else {"s": min(max(float(st["s"]), 0.0), 10.0)}
             mode = None
         else:
             raise SafetyFault(f"step {i}: unknown step type {kind!r}")
         ex, ey, ez, _ = kin.fk_mm(*nj)
         out.append({
-            "index": i, "step": st, "ptp_mode": mode, "target": {k: round(v, 4) for k, v in target.items()},
+            "index": i, "step": st, "ptp_mode": mode,
+            "target": {k: (round(v, 4) if isinstance(v, (int, float)) else v) for k, v in target.items()},
             "expected_joints_deg": [round(v, 4) for v in nj],
             "expected_xyz_mm": [round(ex, 4), round(ey, 4), round(ez, 4)],
             "expected_radius_mm": round(math.hypot(ex, ey), 4),
@@ -248,11 +275,12 @@ def run(args) -> dict:
             t = st["target"]
             if st["ptp_mode"] is None:
                 t0 = time.monotonic()
-                if st["step"]["type"] == "suction":
-                    _, _, raw_idx = transport._transact(CMD_SET_END_EFFECTOR_SUCTION_CUP, rw=True, is_queued=True,
-                                                        params=struct.pack("<BB", 1, 1 if t["on"] else 0))
+                if st["step"]["type"] in ("suction", "gripper"):
+                    cmd_id, params = end_effector_command(st["step"])
+                    _, _, raw_idx = transport._transact(cmd_id, rw=True, is_queued=True, params=params)
                     transport.wait_for_cmd(int(struct.unpack("<Q", raw_idx)[0]))
-                    result["suction_commands"] = result.get("suction_commands", 0) + 1
+                    key = f"{st['step']['type']}_commands"
+                    result[key] = result.get(key, 0) + 1
                 else:
                     time.sleep(t["s"])
                 alarms = transport.get_alarms()
@@ -292,8 +320,8 @@ def run(args) -> dict:
             transport.stop()
             try:  # never leave the pump running after a fault (immediate, non-queued)
                 transport.allow_writes = True; transport.faulted = False
-                transport._transact(CMD_SET_END_EFFECTOR_SUCTION_CUP, rw=True, is_queued=False,
-                                    params=struct.pack("<BB", 1, 0))
+                cmd_id, params = release_command(steps)
+                transport._transact(cmd_id, rw=True, is_queued=False, params=params)
             except Exception:
                 pass
         raise

@@ -27,6 +27,29 @@ def test_pick_sequence_plans_and_returns_to_hover():
     assert plan[-1]["expected_xyz_mm"][0] == pytest.approx(START["x_mm"], abs=0.01)
 
 
+def test_gripper_steps_plan_without_motion_and_bad_state_is_rejected():
+    steps = [{"type": "gripper", "state": "open"}, {"type": "descend", "dz": 10.0}, {"type": "gripper", "state": "close"},
+             {"type": "lift", "dz": 10.0}, {"type": "gripper", "state": "off"}]
+    plan = _plan(steps, z_floor_mm=-10.0)
+    assert [p["target"] for p in plan if p["step"]["type"] == "gripper"] == [{"state": "open"}, {"state": "close"}, {"state": "off"}]
+    assert plan[0]["ptp_mode"] is None and plan[0]["expected_xyz_mm"][2] == pytest.approx(START["z_mm"], abs=0.01)
+    with pytest.raises(SafetyFault):
+        _plan([{"type": "gripper", "state": "half"}])
+
+
+def test_end_effector_commands_and_fault_release():
+    from chess_robot_hardware.dobot_adapter import CMD_SET_END_EFFECTOR_GRIPPER, CMD_SET_END_EFFECTOR_SUCTION_CUP
+    from chess_robot_hardware.guarded_motion import end_effector_command, release_command
+    assert end_effector_command({"type": "gripper", "state": "close"}) == (CMD_SET_END_EFFECTOR_GRIPPER, bytes([1, 1]))
+    assert end_effector_command({"type": "gripper", "state": "open"}) == (CMD_SET_END_EFFECTOR_GRIPPER, bytes([1, 0]))
+    assert end_effector_command({"type": "gripper", "state": "off"}) == (CMD_SET_END_EFFECTOR_GRIPPER, bytes([0, 0]))
+    assert end_effector_command({"type": "suction", "on": True}) == (CMD_SET_END_EFFECTOR_SUCTION_CUP, bytes([1, 1]))
+    # a fault stops the pump the way the program uses it; suction programs keep the old command exactly
+    assert release_command([{"type": "suction", "on": True}]) == (CMD_SET_END_EFFECTOR_SUCTION_CUP, bytes([1, 0]))
+    assert release_command([{"type": "wait", "s": 1}]) == (CMD_SET_END_EFFECTOR_SUCTION_CUP, bytes([1, 0]))
+    assert release_command([{"type": "gripper", "state": "close"}]) == (CMD_SET_END_EFFECTOR_GRIPPER, bytes([0, 0]))
+
+
 def test_descend_below_floor_is_rejected():
     with pytest.raises(SafetyFault, match="floor"):
         _plan([{"type": "descend", "dz": 10.0}], z_floor_mm=0.0)
