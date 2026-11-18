@@ -40,7 +40,8 @@
   "retry_pick_z_mm": -50.0,
   "suction_dwell_s": 2.5,
   "profile": {
-    "coord_speed_mm_s": 70,
+    "coord_speed_mm_s": 100,
+    "coord_accel_mm_s2": 150,
     "joint_speed_deg_s": 45,
     "ratio_pct": 80,
     "max_vertical_step_mm": 50,
@@ -100,11 +101,12 @@
     "max_hover_correction_mm": 15.0
   },
   "fast_profile": {
-    "coord_speed_mm_s": 70,
+    "coord_speed_mm_s": 100,
+    "coord_accel_mm_s2": 150,
     "joint_speed_deg_s": 60,
     "ratio_pct": 80
   },
-  "_speed_note": "profile (70 mm/s x 80 % = 56 mm/s) for picks/places; fast_profile (70 mm/s x 80 % = 56 mm/s) for transit and returning home",
+  "_speed_note": "straight-line moves: 100 mm/s x 80 % = 80 mm/s, acceleration 150 mm/s^2 x 80 % = 120 mm/s^2 (was 56 mm/s, 56 mm/s^2 until 2026-11-18). profile = picks/places, fast_profile = transit/home (J1 joint speed 60 deg/s)",
   "history": [
     {
       "time": "2026-11-16T12:10:21",

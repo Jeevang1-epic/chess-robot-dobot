@@ -56,7 +56,8 @@ RATIO_PCT = 25.0
 # Hard caps for program-level speed/step overrides (defaults above stay the conservative values).
 CAP_VERTICAL_STEP_MM = 50.0
 CAP_LATERAL_MM = 150.0
-CAP_COORD_SPEED_MM_S = 70.0
+CAP_COORD_SPEED_MM_S = 100.0
+CAP_COORD_ACCEL_MM_S2 = 200.0   # Dobot's own default PTP acceleration is 200 mm/s^2
 CAP_JOINT_SPEED_DEG_S = 60.0
 CAP_RATIO_PCT = 80.0
 
@@ -71,6 +72,8 @@ def program_profile(prog: dict) -> dict:
     return {"max_vertical_step_mm": cap("max_vertical_step_mm", MAX_LIFT_MM, CAP_VERTICAL_STEP_MM),
             "max_lateral_mm": cap("max_lateral_mm", 60.0, CAP_LATERAL_MM),
             "coord_speed_mm_s": cap("coord_speed_mm_s", COORD_SPEED_MM_S, CAP_COORD_SPEED_MM_S),
+            # straight-line acceleration; programs without it keep the old behaviour (same number as the speed)
+            "coord_accel_mm_s2": cap("coord_accel_mm_s2", prog.get("coord_speed_mm_s", COORD_SPEED_MM_S), CAP_COORD_ACCEL_MM_S2),
             "joint_speed_deg_s": cap("joint_speed_deg_s", JOINT_SPEED_DEG_S, CAP_JOINT_SPEED_DEG_S),
             "ratio_pct": cap("ratio_pct", RATIO_PCT, CAP_RATIO_PCT)}
 
@@ -228,7 +231,7 @@ def run(args) -> dict:
         snap_dir = Path(args.snap_dir) if args.snap_dir else None
         transport._transact(CMD_SET_QUEUED_CMD_CLEAR, rw=True, is_queued=False)
         transport._transact(CMD_SET_PTP_COORDINATE_PARAMS, rw=True, is_queued=True,
-                            params=struct.pack("<4f", prof["coord_speed_mm_s"], 15.0, prof["coord_speed_mm_s"], 15.0))
+                            params=struct.pack("<4f", prof["coord_speed_mm_s"], 15.0, prof["coord_accel_mm_s2"], 15.0))
         transport._transact(CMD_SET_PTP_JOINT_PARAMS, rw=True, is_queued=True,
                             params=struct.pack("<8f", *([prof["joint_speed_deg_s"]] * 8)))
         transport._transact(CMD_SET_PTP_COMMON_PARAMS, rw=True, is_queued=True,

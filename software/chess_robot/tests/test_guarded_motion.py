@@ -67,15 +67,28 @@ def test_lateral_move_keeps_tool_orientation():
 def test_program_profile_defaults_are_conservative_and_caps_enforced():
     from chess_robot_hardware.guarded_motion import program_profile
     d = program_profile({})
-    assert d == {"max_vertical_step_mm": 10.0, "max_lateral_mm": 60.0, "coord_speed_mm_s": 10.0,
+    assert d == {"max_vertical_step_mm": 10.0, "max_lateral_mm": 60.0, "coord_speed_mm_s": 10.0, "coord_accel_mm_s2": 10.0,
                  "joint_speed_deg_s": 15.0, "ratio_pct": 25.0}
+    assert program_profile({"coord_speed_mm_s": 40})["coord_accel_mm_s2"] == 40      # old configs: accel = speed
+    assert program_profile({"coord_speed_mm_s": 100, "coord_accel_mm_s2": 150})["coord_accel_mm_s2"] == 150
     fast = program_profile({"max_vertical_step_mm": 50, "max_lateral_mm": 150, "coord_speed_mm_s": 40,
                             "joint_speed_deg_s": 45, "ratio_pct": 50})
     assert fast["coord_speed_mm_s"] == 40 and fast["ratio_pct"] == 50
-    for bad in ({"max_vertical_step_mm": 60}, {"max_lateral_mm": 200}, {"coord_speed_mm_s": 80},
+    for bad in ({"max_vertical_step_mm": 60}, {"max_lateral_mm": 200}, {"coord_speed_mm_s": 110},
+                {"coord_accel_mm_s2": 250}, {"coord_accel_mm_s2": 0},
                 {"joint_speed_deg_s": 90}, {"ratio_pct": 100}, {"ratio_pct": 0}):
         with pytest.raises(SafetyFault):
             program_profile(bad)
+
+
+def test_shipped_game_profiles_are_within_caps():
+    import json
+    from pathlib import Path
+    from chess_robot_hardware.guarded_motion import program_profile
+    cfg = json.loads((Path(__file__).resolve().parents[1] / "config/robot_demo_calibration.json").read_text(encoding="utf-8"))
+    for prof in (cfg["profile"], {**cfg["profile"], **cfg["fast_profile"]}):
+        p = program_profile(prof)
+        assert p["coord_accel_mm_s2"] == prof["coord_accel_mm_s2"] and p["coord_speed_mm_s"] == prof["coord_speed_mm_s"]
 
 
 def test_large_vertical_step_allowed_only_with_profile():
