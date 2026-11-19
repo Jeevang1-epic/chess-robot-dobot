@@ -55,6 +55,36 @@ def start_tags():
     return out
 
 
+def choose_move(engine, board, think_s, plan, log, analyst=None):
+    """Engine move at its skill level, or the best one the arms can make (plan(board, move) -> (legs, why)).
+    A reachable capture that is clearly better (CAPTURE_MARGIN_CP) is always taken: low Stockfish skill levels otherwise often leave free pieces.
+    Scores come from the full-strength analyst engine (a skill-limited engine's multipv list is unreliable)."""
+    first = engine.play(board, chess.engine.Limit(time=think_s)).move
+    scored = sorted(((i["pv"][0], i["score"].pov(board.turn).score(mate_score=100000))
+                     for i in (analyst or engine).analyse(board, chess.engine.Limit(time=think_s), multipv=12) if i.get("pv")),
+                    key=lambda mv_val: -mv_val[1])
+    legs, why = plan(board, first)
+    pick = (first, legs) if legs else None; rejected = []
+    if pick is None:
+        rejected.append((first.uci(), why))
+        for mv, _ in scored:
+            if mv == first: continue
+            legs, why = plan(board, mv)
+            if legs: pick = (mv, legs); break
+            rejected.append((mv.uci(), why))
+        if pick is None:
+            return None, None, rejected
+    sc = dict(scored); s_pick = sc.get(pick[0], min(sc.values()) if sc else None)
+    for mv, val in scored:                                           # best first
+        if s_pick is None or val - s_pick < CAPTURE_MARGIN_CP: break
+        if board.is_capture(mv) and mv != pick[0]:
+            legs, _ = plan(board, mv)
+            if legs:
+                log("capture_preferred", move=board.san(mv), instead_of=board.san(pick[0]), gain_cp=val - s_pick)
+                return mv, legs, rejected
+    return pick[0], pick[1], rejected
+
+
 class Game(Demo):
     RUN_PREFIX = "robot_game"
 
@@ -394,33 +424,7 @@ class Game(Demo):
         return tags
 
     def choose(self, engine, board, think_s, analyst=None):
-        """Engine move at its skill level, or the best reachable one. A reachable capture that is clearly better
-        (CAPTURE_MARGIN_CP) is always taken: low Stockfish skill levels otherwise often leave free pieces.
-        Scores come from the full-strength analyst engine (a skill-limited engine's multipv list is unreliable)."""
-        first = engine.play(board, chess.engine.Limit(time=think_s)).move
-        scored = sorted(((i["pv"][0], i["score"].pov(board.turn).score(mate_score=100000))
-                         for i in (analyst or engine).analyse(board, chess.engine.Limit(time=think_s), multipv=12) if i.get("pv")),
-                        key=lambda mv_val: -mv_val[1])
-        legs, why = self.plan_move(board, first)
-        pick = (first, legs) if legs else None; rejected = []
-        if pick is None:
-            rejected.append((first.uci(), why))
-            for mv, _ in scored:
-                if mv == first: continue
-                legs, why = self.plan_move(board, mv)
-                if legs: pick = (mv, legs); break
-                rejected.append((mv.uci(), why))
-            if pick is None:
-                return None, None, rejected
-        sc = dict(scored); s_pick = sc.get(pick[0], min(sc.values()) if sc else None)
-        for mv, val in scored:                                           # best first
-            if s_pick is None or val - s_pick < CAPTURE_MARGIN_CP: break
-            if board.is_capture(mv) and mv != pick[0]:
-                legs, _ = self.plan_move(board, mv)
-                if legs:
-                    self.log("capture_preferred", move=board.san(mv), instead_of=board.san(pick[0]), gain_cp=val - s_pick)
-                    return mv, legs, rejected
-        return pick[0], pick[1], rejected
+        return choose_move(engine, board, think_s, self.plan_move, self.log, analyst)
 
     # ---------- execution ----------
     def transfer(self, side, src_xy, dst_xy, tag, label):
