@@ -31,6 +31,7 @@ import scipy.optimize as so
 from .dual_game import find_stockfish
 from .end_effector import EFFECTORS, GRIPPER_TEST_STEPS, make_effector
 from .guarded_motion import run as run_program
+from .piece_vision import rigid_fit_2d
 from .robot_demo import CFG_PATH, PORT, REPO, SIDE_OF, Arm, Demo, calibration_epoch, square_xy, tag_identity
 from .safety import SafetyFault
 
@@ -52,17 +53,6 @@ def start_tags():
             out[sq] = next(t for t in range(100, 132) if tag_identity(t) == (pc.color, pc.piece_type)
                            and t not in out.values() and (t - 100) % 8 == chess.square_file(sq))
     return out
-
-
-def rigid_fit_2d(measured, true):
-    """(theta_rad, t) with true ~= R(theta) @ measured + t; one point gives a pure translation."""
-    m = np.array(measured, float); q = np.array(true, float)
-    if len(m) == 1:
-        return 0.0, q[0] - m[0]
-    mc, qc = m.mean(0), q.mean(0); A, B = m - mc, q - qc
-    th = math.atan2(float(np.sum(A[:, 0] * B[:, 1] - A[:, 1] * B[:, 0])), float(np.sum(A[:, 0] * B[:, 0] + A[:, 1] * B[:, 1])))
-    R = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
-    return th, qc - R @ mc
 
 
 class Game(Demo):
