@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -28,7 +29,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[1]))
-from chess_robot_hardware.piece_vision import (BoardCamera, CLASSES, detect_tags, label_vector, make_detector, rigid_fit_2d,  # noqa: E402
+from chess_robot_hardware.piece_vision import (BoardCamera, CLASSES, CROP_PX, detect_tags, label_vector, make_detector, rigid_fit_2d,  # noqa: E402
                                                occupancy, occupancy_key, square_crops, tag_occupancy)
 
 REPO = HERE.parents[3]
@@ -141,24 +142,49 @@ def build_recording(rec: Path, out: Path):
 
 
 def save(path, X, Y, P, T, names, run, source, pose_info):
+    """Write one run. The crops are moved into one array frame by frame (peak memory ~1x, not 2x), and the file is
+    written under a temporary name and renamed at the end, so a stopped build never leaves a broken .npz."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, x=np.concatenate(X), y=np.concatenate(Y), pos=np.concatenate(P), ptype=np.concatenate(T),
-                        frame=np.repeat(np.arange(len(X)), 64), sq=np.tile(np.arange(64, dtype=np.uint8), len(X)),
-                        names=np.array(names), run=run, source=source, pose=json.dumps(pose_info), classes=np.array(CLASSES))
+    x = np.empty((len(X) * 64,) + X[0].shape[1:], np.uint8)
+    for i in range(len(X)):
+        x[i * 64:(i + 1) * 64] = X[i]; X[i] = None
+    tmp = path.with_name(path.name + ".part")
+    with open(tmp, "wb") as fh:
+        np.savez_compressed(fh, x=x, y=np.concatenate(Y), pos=np.concatenate(P), ptype=np.concatenate(T),
+                            frame=np.repeat(np.arange(len(Y)), 64), sq=np.tile(np.arange(64, dtype=np.uint8), len(Y)),
+                            names=np.array(names), run=run, source=source, pose=json.dumps(pose_info), classes=np.array(CLASSES))
+    os.replace(tmp, path)
+
+
+def is_valid(path: Path) -> bool:
+    """True when a dataset file exists and reads completely."""
+    try:
+        with np.load(path) as z:
+            return len(z["y"]) > 0 and len(z["x"]) == len(z["y"])
+    except Exception:
+        return False
 
 
 def preview(out: Path):
-    """A grid of random crops per class, to check the labels by eye."""
+    """A grid of random crops per class, to check the labels by eye (reads one file at a time)."""
     rows = []
     rng = np.random.default_rng(0)
-    data = [np.load(p) for p in sorted(out.glob("*.npz"))]
-    if not data:
+    pool = {c: [] for c in range(len(CLASSES))}
+    for p in sorted(out.glob("*.npz")):
+        if not is_valid(p):
+            continue
+        with np.load(p) as z:
+            x, y = z["x"], z["y"]
+        for c in pool:
+            idx = np.flatnonzero(y == c)
+            pool[c] += [x[i].copy() for i in rng.choice(idx, size=min(3, len(idx)), replace=False)] if len(idx) else []
+        del x, y
+    if not any(pool.values()):
         return
-    x = np.concatenate([d["x"] for d in data]); y = np.concatenate([d["y"] for d in data])
+    blank = np.zeros((CROP_PX, CROP_PX, 3), np.uint8)
     for c in range(len(CLASSES)):
-        idx = np.flatnonzero(y == c)
-        pick = rng.choice(idx, size=min(12, len(idx)), replace=False) if len(idx) else []
-        tiles = [x[i] for i in pick] + [np.zeros_like(x[0])] * (12 - len(pick))
+        pick = [pool[c][i] for i in rng.permutation(len(pool[c]))[:12]]
+        tiles = pick + [blank] * (12 - len(pick))
         row = np.concatenate(tiles, 1)
         cv2.putText(row, CLASSES[c], (4, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
         rows.append(row)
@@ -171,16 +197,32 @@ def main():
     ap.add_argument("--runs", nargs="*", help="run folder names in .runtime (default: all robot games and recordings)")
     ap.add_argument("--every", type=int, default=4, help="use every N-th video frame (videos are 8 fps)")
     ap.add_argument("--max-per-position", type=int, default=12, help="video frames kept per game position and run")
+    ap.add_argument("--skip-existing", action="store_true", help="keep runs whose dataset file is already complete")
     a = ap.parse_args()
-    out = Path(a.out); det = make_detector(); summary = []
+    out = Path(a.out); det = make_detector()
+    for part in out.glob("*.npz.part"):                 # left over from a stopped build
+        part.unlink()
+    for bad in [p for p in out.glob("*.npz") if not is_valid(p)]:
+        print(f"incomplete dataset file removed (will be rebuilt): {bad.name}", flush=True); bad.unlink()
+    old = {}
+    if a.skip_existing and (out / "summary.json").exists():
+        old = {r["run"]: r for r in json.loads((out / "summary.json").read_text())}
+    summary = {}
     runs = [RT / r for r in a.runs] if a.runs else sorted(RT.glob("robot_game_2*")) + sorted((RT / "piece_recordings").glob("*"))
     for run in runs:
         if not run.is_dir():
             continue
+        if a.skip_existing and (out / f"{run.name}.npz").exists():
+            if run.name not in old:
+                with np.load(out / f"{run.name}.npz") as z:
+                    old[run.name] = {"run": run.name, "matched": int(len(z["y"]) // 64), "note": "kept from an earlier build"}
+            summary[run.name] = old[run.name]; print(f"kept {run.name}", flush=True)
+            continue
         res = build_recording(run, out) if (run / "recording.json").exists() else build_game_run(run, out, a.every, a.max_per_position, det)
         if res:
-            summary.append(res); print(json.dumps(res), flush=True)
+            summary[run.name] = res; print(json.dumps(res), flush=True)
     preview(out)
+    summary = [summary[k] for k in sorted(summary)]
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     n = sum(r.get("matched", 0) for r in summary)
     print(f"\n{n} labelled frames ({n * 64} square crops) from {sum(1 for r in summary if r.get('matched'))} runs -> {out}")

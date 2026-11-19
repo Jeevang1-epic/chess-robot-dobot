@@ -3,10 +3,11 @@
   python software/chess_robot/tools/train_piece_classifier.py --check-gpu
   python software/chess_robot/tools/train_piece_classifier.py                      # defaults below
   python software/chess_robot/tools/train_piece_classifier.py --epochs 60 --batch 256 --real-weight 4
+  python software/chess_robot/tools/train_piece_classifier.py --epochs 200 --patience 0    # full overnight run
 
 Validation uses whole held-out runs (never frames of a run that is also in training), so the reported accuracy
-is what a new game looks like. The best epoch (balanced accuracy on validation) is kept; training stops early
-when validation has not improved for --patience epochs. Augmentation runs on the GPU: random rotation /
+is what a new game looks like. The best epoch (balanced accuracy on validation, then validation loss) is kept;
+training stops early when validation has not improved for --patience epochs (--patience 0: run all epochs). Augmentation runs on the GPU: random rotation /
 shift / scale, flips, brightness / contrast / colour cast, grey-scale and noise (lighting differs at a venue).
 
 Output: .runtime/piece_model/<time>/best.pt (+ history.csv, metrics.json); best.pt is also copied to
@@ -46,11 +47,15 @@ def check_gpu():
 
 
 def load(dirs):
+    """Labels and metadata of every dataset file; the crops are read later by stack() (one copy in memory)."""
     runs = {}
     for d in dirs:
         for p in sorted(Path(d).glob("*.npz")):
-            z = np.load(p)
-            runs[str(z["run"])] = {"x": z["x"], "y": z["y"], "pos": z["pos"], "source": str(z["source"])}
+            try:
+                with np.load(p) as z:
+                    runs[str(z["run"])] = {"path": p, "y": z["y"], "pos": z["pos"], "source": str(z["source"])}
+            except Exception as e:      # e.g. a file from a stopped build: rebuild it with build_piece_dataset.py
+                print(f"WARNING: skipped unreadable dataset file {p.name} ({e}); rerun build_piece_dataset.py", flush=True)
     if not runs:
         raise SystemExit(f"no dataset files in {dirs}: run build_piece_dataset.py first")
     return runs
@@ -76,12 +81,19 @@ def split(runs, val_runs):
     return train, val
 
 
-def stack(runs, names, real_weight=1):
-    xs, ys = [], []
+def stack(runs, names):
+    """(crops, labels, is_real) of these runs, read file by file into one preallocated array."""
+    n = sum(len(runs[r]["y"]) for r in names)
+    x = np.empty((n, CROP_PX, CROP_PX, 3), np.uint8); y = np.empty(n, np.int64); real = np.zeros(n, bool); i = 0
     for r in names:
-        k = real_weight if runs[r]["source"] == "real_pieces" else 1
-        xs += [runs[r]["x"]] * k; ys += [runs[r]["y"]] * k
-    return np.concatenate(xs), np.concatenate(ys).astype(np.int64)
+        with np.load(runs[r]["path"]) as z:
+            xr = z["x"]
+        k = len(xr)
+        if xr.shape[1:] != x.shape[1:] or k != len(runs[r]["y"]):
+            raise SystemExit(f"{runs[r]['path'].name}: crops {xr.shape} do not match the labels / {CROP_PX} px; rebuild the dataset")
+        x[i:i + k] = xr; y[i:i + k] = runs[r]["y"]; real[i:i + k] = runs[r]["source"] == "real_pieces"; i += k
+        del xr
+    return x, y, real
 
 
 def augment(x):
@@ -132,7 +144,7 @@ def main():
     ap.add_argument("--data", nargs="*", default=[str(RT / "piece_dataset")])
     ap.add_argument("--out", default=str(RT / "piece_model"))
     ap.add_argument("--epochs", type=int, default=40, help="upper limit; early stopping usually ends sooner")
-    ap.add_argument("--patience", type=int, default=8)
+    ap.add_argument("--patience", type=int, default=8, help="stop after N epochs without improvement; 0 = run all epochs")
     ap.add_argument("--batch", type=int, default=256)
     ap.add_argument("--lr", type=float, default=5e-4)
     ap.add_argument("--no-pretrained", action="store_true", help="do not start from ImageNet weights")
@@ -149,21 +161,24 @@ def main():
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     device = "cuda" if gpu else "cpu"
     runs = load(a.data); train_runs, val_runs = split(runs, a.val_runs)
-    xtr, ytr = stack(runs, train_runs, a.real_weight); xva, yva = stack(runs, val_runs)
+    xva, yva, _ = stack(runs, val_runs); xtr, ytr, real = stack(runs, train_runs)
+    # real-piece recordings are repeated --real-weight times per epoch (by index, without copying the crops)
+    tr_idx = np.concatenate([np.arange(len(ytr))] + [np.flatnonzero(real)] * max(a.real_weight - 1, 0))
     print(f"train: {len(ytr)} squares from {train_runs}\nval:   {len(yva)} squares from {val_runs}")
-    print("class counts (train):", dict(zip(CLASSES, np.bincount(ytr, minlength=len(CLASSES)).tolist())))
+    print("class counts (train):", dict(zip(CLASSES, np.bincount(ytr[tr_idx], minlength=len(CLASSES)).tolist())))
     model = build_model(len(CLASSES), pretrained=not a.no_pretrained)
     if a.init:
         model.load_state_dict(torch.load(a.init, map_location="cpu", weights_only=False)["state_dict"])
     model.to(device)
-    w = torch.tensor(len(ytr) / (len(CLASSES) * np.maximum(np.bincount(ytr, minlength=len(CLASSES)), 1)), dtype=torch.float32, device=device)
+    cnt = np.bincount(ytr[tr_idx], minlength=len(CLASSES))
+    w = torch.tensor(len(tr_idx) / (len(CLASSES) * np.maximum(cnt, 1)), dtype=torch.float32, device=device)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
-    steps = a.epochs * math.ceil(len(ytr) / a.batch); sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=steps)
+    steps = a.epochs * math.ceil(len(tr_idx) / a.batch); sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=steps)
     scaler = torch.amp.GradScaler(enabled=device == "cuda")
     out = Path(a.out) / datetime.now().strftime("%Y%m%d_%H%M%S"); out.mkdir(parents=True, exist_ok=True)
-    best, best_ep, hist = -1.0, 0, []
+    best, best_loss, best_ep, hist, t_start = -1.0, math.inf, 0, [], time.time()
     for ep in range(1, a.epochs + 1):
-        model.train(); t0 = time.time(); perm = np.random.permutation(len(ytr)); tl = 0.0
+        model.train(); t0 = time.time(); perm = np.random.permutation(tr_idx); tl = 0.0
         for i in range(0, len(perm), a.batch):
             idx = np.sort(perm[i:i + a.batch])
             xb = augment(preprocess(xtr[idx], device)); yb = torch.as_tensor(ytr[idx], device=device)
@@ -172,16 +187,18 @@ def main():
             opt.zero_grad(set_to_none=True); scaler.scale(loss).backward(); scaler.step(opt); scaler.update(); sched.step()
             tl += float(loss.detach()) * len(idx)
         ev = evaluate(model, xva, yva, device, a.batch)
-        row = {"epoch": ep, "train_loss": round(tl / len(ytr), 4), "val_loss": round(ev["loss"], 4), "val_acc": round(ev["acc"], 4),
+        eta = (time.time() - t_start) / ep * (a.epochs - ep) / 60
+        row = {"epoch": ep, "train_loss": round(tl / len(perm), 4), "val_loss": round(ev["loss"], 4), "val_acc": round(ev["acc"], 4),
                "val_balanced_acc": round(ev["balanced_acc"], 4), "seconds": round(time.time() - t0, 1)}
-        hist.append(row); print(json.dumps(row | {"recall": ev["recall"]}), flush=True)
-        if ev["balanced_acc"] > best:
-            best, best_ep = ev["balanced_acc"], ep
+        hist.append(row); print(json.dumps(row | {"recall": ev["recall"], "eta_min": round(eta, 1)}), flush=True)
+        # better = higher balanced accuracy; at equal accuracy (often 1.0 on easy data) the lower validation loss
+        if ev["balanced_acc"] > best + 1e-9 or (ev["balanced_acc"] >= best - 1e-9 and ev["loss"] < best_loss):
+            best, best_loss, best_ep = max(best, ev["balanced_acc"]), ev["loss"], ep
             torch.save({"state_dict": model.state_dict(), "classes": CLASSES, "crop_px": CROP_PX, "arch": "resnet18",
                         "epoch": ep, "val": ev, "train_runs": train_runs, "val_runs": val_runs,
                         "created": datetime.now().isoformat(timespec="seconds")}, out / "best.pt")
             (out / "metrics.json").write_text(json.dumps({"best_epoch": ep, **ev}, indent=1))
-        elif ep - best_ep >= a.patience:
+        elif a.patience > 0 and ep - best_ep >= a.patience:
             print(f"no improvement for {a.patience} epochs: stopping"); break
     with open(out / "history.csv", "w", newline="") as fh:
         wr = csv.DictWriter(fh, fieldnames=list(hist[0])); wr.writeheader(); wr.writerows(hist)
