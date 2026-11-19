@@ -6,6 +6,8 @@ pure-Python/NumPy PNG & grid decoder so offline environments without C++ cv2
 produce identical tag36h11 decoding across all rotations.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 import hashlib
 import json
