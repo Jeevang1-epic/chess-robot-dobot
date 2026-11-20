@@ -61,7 +61,8 @@ param(
     [switch]$Guide,                      # robot-game -Mode human: show the suggested move for the human
     [switch]$NoWindow,                   # robot-game: no live camera window (video still recorded)
     [switch]$Gripper,                    # robot-game: two-finger gripper mounted instead of the suction cup
-    [switch]$GripperTest                 # robot-game: open/close the gripper on both arms (no arm motion), then stop
+    [switch]$GripperTest,                # robot-game: open/close the gripper on both arms (no arm motion), then stop
+    [switch]$NoTags                      # robot-game: pieces without AprilTags (camera square classifier; GPU environment)
 )
 
 $ErrorActionPreference = "Stop"
@@ -244,9 +245,17 @@ switch ($Mode) {
         if ($CalibrateBoard) { $a += "--calibrate-board" }
         if ($Gripper) { $a += @("--end-effector", "gripper") }
         if ($GripperTest) { $a += "--gripper-test" }
+        $GamePy = $Py
+        if ($NoTags) {
+            $a += "--no-tags"
+            # the square classifier needs torch + torchvision: the GPU environment, unless -Python was given
+            $venvPy = Join-Path $Runtime "so101-venv\Scripts\python.exe"
+            if (-not $Python -and (Test-Path $venvPy)) { $GamePy = $venvPy }
+            Write-Host "No-tags mode: square classifier $(Join-Path $Runtime 'piece_model\latest.pt'), Python $GamePy" -ForegroundColor Cyan
+        }
         Write-Host "Close the MVS viewer and any camera recorder first (one camera process at a time)." -ForegroundColor Yellow
         Push-Location $Pkg
-        try { & $Py @a; $code = $LASTEXITCODE } finally { Pop-Location }
+        try { & $GamePy @a; $code = $LASTEXITCODE } finally { Pop-Location }
     }
     "autonomous-game" {
         $a = @("dual-dobot-game", "--mode", "hardware", "--output", $Out, "--max-plies", "$MaxPlies")

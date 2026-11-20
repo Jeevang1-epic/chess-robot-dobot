@@ -39,7 +39,7 @@
   "pick_z_mm": -48.0,
   "retry_pick_z_mm": -50.0,
   "piece_top_mm": {
-    "_note": "Real chess pieces with the AprilTag on top: height of the tag surface above the board for each piece type (ruler, mm). All null = the 27 mm tagged cubes (cube_top_mm). Pick heights follow from pick_z_mm (taught on the cubes) and travel is raised so a carried piece clears the tallest piece by piece_clearance_mm.",
+    "_note": "Real chess pieces: height of the top of each piece type above the board (with a tag: the tag surface; ruler, mm). All null = the 27 mm tagged cubes (cube_top_mm). Pick heights follow from pick_z_mm (taught on the cubes) and travel is raised so a carried piece clears the tallest piece by piece_clearance_mm.",
     "pawn": null,
     "knight": null,
     "bishop": null,

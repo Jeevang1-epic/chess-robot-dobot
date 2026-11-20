@@ -107,6 +107,7 @@ def choose_move(engine, board, think_s, plan, log, analyst=None):
 
 class Game(Demo):
     RUN_PREFIX = "robot_game"
+    STATE_SUFFIX = ""                 # saved-game file suffix (the untagged game keeps its own)
 
     def __init__(self, args):
         super().__init__(args)
@@ -504,8 +505,7 @@ class Game(Demo):
             steps = (self.lateral(src, src_c) if attempt == 0 else []) + eff.before_descend() + self.vertical(tz, z) \
                 + eff.grasp() + self.vertical(z, tz) + self.lateral(src_c, mid) + [{"type": "wait", "s": 0.6}]
             self.program(side, steps, execute=True, z_floor=z, name=f"{label}_pick{attempt + 1}")
-            seen = self.vision.pieces(self.vision.grab())
-            if not (tag in seen and math.dist(seen[tag], src_xy) < 10.0): break
+            if not self.piece_still_at(tag, src_xy): break
             self.program(side, self.lateral(mid, src_c), execute=True, name=f"{label}_back")
         else:
             self.program(side, eff.off() + self.lateral(src_c, home) + self.vertical(tz, hz), execute=True,
@@ -516,6 +516,11 @@ class Game(Demo):
         self.program(side, self.lateral(dst_c, home) + self.vertical(tz, hz), execute=True, z_floor=hz, name=f"{label}_home", fast=True)
         self.log("transfer", arm=arm.c["name"], tag=tag, hover_correction_mm=corr.round(2).tolist(), pick_z=round(z, 2),
                  effector=eff.name)
+
+    def piece_still_at(self, tag, src_xy):
+        """After a pick: is the piece still standing at its source (pick missed)?"""
+        seen = self.vision.pieces(self.vision.grab())
+        return tag in seen and math.dist(seen[tag], src_xy) < 10.0
 
     def execute(self, board, move, legs, tags, ply):
         for i, (side, a, b) in enumerate(legs):
@@ -815,7 +820,7 @@ class Game(Demo):
         global STATE_PATH
         a = self.args
         human_color = None if a.mode == "dual" else (chess.BLACK if a.human_color == "black" else chess.WHITE)
-        STATE_PATH = REPO / ".runtime" / f"robot_game_state_{a.mode}.json"
+        STATE_PATH = REPO / ".runtime" / f"robot_game_state_{a.mode}{self.STATE_SUFFIX}.json"
         self.paused = False
         self.log("start", run_dir=str(self.run_dir), mode=a.mode, plan_only=a.plan_only,
                  human=None if human_color is None else a.human_color, white_skill=a.white_skill,
@@ -1055,9 +1060,17 @@ def main() -> int:
                     help="Mounted tool (default: 'end_effector' in the config, normally suction)")
     ap.add_argument("--gripper-test", action="store_true",
                     help="No arm motion: open, close, open and switch off the two-finger gripper on both arms, then stop")
+    ap.add_argument("--no-tags", action="store_true",
+                    help="Pieces without AprilTags: the camera classifies every square (empty / white / black) and the game "
+                         "tracks which piece is where from the moves (table anchor tags 40-43 are still used)")
+    ap.add_argument("--classifier", default=None, help="--no-tags: square classifier (default .runtime/piece_model/latest.pt)")
     args = ap.parse_args()
     try:
-        Game(args).play()
+        if args.no_tags:
+            from .untagged_game import UntaggedGame
+            UntaggedGame(args).play()
+        else:
+            Game(args).play()
     except SafetyFault as exc:
         print(f"\nSTOPPED SAFELY: {exc}", flush=True)
         return 2
