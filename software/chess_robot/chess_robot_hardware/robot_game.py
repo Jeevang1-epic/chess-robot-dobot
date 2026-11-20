@@ -45,6 +45,26 @@ ON_BOARD_MM = 150.0
 CAPTURE_MARGIN_CP = 50      # take a reachable capture that full-strength analysis rates >= 0.5 pawn better
 
 
+PIECE_NAMES = {chess.PAWN: "pawn", chess.KNIGHT: "knight", chess.BISHOP: "bishop", chess.ROOK: "rook",
+               chess.QUEEN: "queen", chess.KING: "king"}
+
+
+def piece_tops(cfg):
+    """{piece type: height of the tag on top of that piece above the board, mm} for real pieces, or None when the
+    tagged cubes are used (all values null). A partly filled table is refused."""
+    t = cfg.get("piece_top_mm") or {}
+    vals = {pt: t.get(name) for pt, name in PIECE_NAMES.items()}
+    if all(v is None for v in vals.values()):
+        return None
+    missing = [PIECE_NAMES[pt] for pt, v in vals.items() if v is None]
+    if missing:
+        raise SafetyFault(f"piece_top_mm incomplete (missing {', '.join(missing)}): measure every piece type or set all to null")
+    bad = [PIECE_NAMES[pt] for pt, v in vals.items() if not 10.0 <= float(v) <= 150.0]
+    if bad:
+        raise SafetyFault(f"piece_top_mm out of range 10-150 mm for {', '.join(bad)}")
+    return {pt: float(v) for pt, v in vals.items()}
+
+
 def start_tags():
     board = chess.Board(); out = {}
     for sq in chess.SQUARES:
@@ -92,10 +112,41 @@ class Game(Demo):
         super().__init__(args)
         self.relay_tag = None
         self.captured = {"right": [], "left": []}     # tags in each arm's slots (slot index = list index)
+        self.tops, self.tag_top = None, {}            # real-piece heights (setup_piece_heights)
         if not getattr(args, "gripper_test", False):  # the bench test only opens/closes the fingers
             self.effector = make_effector(self.cfg, getattr(args, "end_effector", None))
             for arm in self.arms.values():
                 arm.pick_z, arm.reach_extra = self.effector.pick_z, self.effector.reach_extra
+            self.setup_piece_heights()
+
+    def setup_piece_heights(self):
+        """Real pieces of different heights (config piece_top_mm): per-tag height for the camera, per-piece pick
+        height and a travel height at which a carried piece clears the tallest piece on the board."""
+        self.tops = piece_tops(self.cfg); self.tag_top = {}
+        if self.tops is None:
+            return
+        if self.effector.name != "suction":
+            raise SafetyFault("real pieces (piece_top_mm) are supported with the suction cup only")
+        self.tag_top = {t: self.tops[tag_identity(t)[1]] for t in range(100, 132)}
+        zs = [self.pick_z_for(h)[0] for h in self.tops.values()] + [self.travel_z_for(h, 0.0) for h in self.tops.values()]
+        for arm in self.arms.values():
+            arm.extra_z = zs
+
+    def pick_z_for(self, top_mm):
+        """(pick z, retry z) for a piece whose tag top is top_mm above the board: the cup is pressed onto it as far as
+        onto the 27 mm cubes the pick heights were taught on."""
+        dz = float(top_mm) - float(self.cfg["cube_top_mm"])
+        return self.effector.pick_z + dz, self.effector.retry_z + dz
+
+    def travel_z_for(self, top_mm, base_tz):
+        """Lowest travel height at which a carried piece (tag top top_mm) hangs >= piece_clearance_mm above the tallest
+        piece on the board; never lower than base_tz."""
+        if not self.tops:
+            return base_tz
+        # the piece bottom is at board level when the flange is at the pick z, so while carried at flange z it is
+        # (z - pick z) above the board; it must clear the tallest piece by piece_clearance_mm
+        need = max(self.tops.values()) + float(self.cfg.get("piece_clearance_mm", 10.0)) + self.pick_z_for(top_mm)[0]
+        return max(float(base_tz), need)
 
     @staticmethod
     def travel_z(arm):
@@ -428,7 +479,10 @@ class Game(Demo):
 
     # ---------- execution ----------
     def transfer(self, side, src_xy, dst_xy, tag, label):
-        eff = self.effector; arm = self.arms[side]; tz = self.travel_z(arm); H = tz + eff.height_offset
+        eff = self.effector; arm = self.arms[side]
+        top = self.tag_top.get(tag, float(self.cfg["cube_top_mm"]))
+        tz = self.travel_z_for(top, self.travel_z(arm)); H = tz + eff.height_offset
+        pick_z, retry_z = self.pick_z_for(top) if self.tops else (eff.pick_z, eff.retry_z)
         eff.check_travel(tz, self.cfg["cube_top_mm"])
         home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
         src = arm.b2f(*src_xy); dst = arm.b2f(*dst_xy)
@@ -446,7 +500,7 @@ class Game(Demo):
         # pick check point: pulled 60 mm back toward the base (never inside home radius) so the arm does not hide the source
         r_src = float(np.linalg.norm(src_c)); r_chk = max(float(np.linalg.norm(home)) + 5.0, r_src - 60.0)
         mid = src_c * (r_chk / r_src)
-        for attempt, z in enumerate((eff.pick_z, eff.retry_z)):
+        for attempt, z in enumerate((pick_z, retry_z)):
             steps = (self.lateral(src, src_c) if attempt == 0 else []) + eff.before_descend() + self.vertical(tz, z) \
                 + eff.grasp() + self.vertical(z, tz) + self.lateral(src_c, mid) + [{"type": "wait", "s": 0.6}]
             self.program(side, steps, execute=True, z_floor=z, name=f"{label}_pick{attempt + 1}")
@@ -770,6 +824,10 @@ class Game(Demo):
         if a.gripper_test:
             self.gripper_test(); return
         self.log("end_effector", name=self.effector.name, pick_z=round(self.effector.pick_z, 2), retry_z=round(self.effector.retry_z, 2))
+        if self.tops:
+            self.log("real_pieces", **{PIECE_NAMES[pt]: {"top_mm": h, "pick_z": round(self.pick_z_for(h)[0], 1),
+                                                         "travel_z": round(self.travel_z_for(h, 0.0), 1)}
+                                       for pt, h in self.tops.items()})
         if not self.effector.camera_calibration and not a.plan_only and (stale or a.recalibrate or a.calibrate_board):
             raise SafetyFault(f"camera calibration needs the suction cup ({'power cycle of ' + ', '.join(PORT[s] for s in stale) if stale else 'calibration requested'}): "
                               "mount the suction cup, run 'robot-game -CalibrateOnly', then swap to the gripper without switching the arms off")
@@ -777,6 +835,7 @@ class Game(Demo):
         self.cam = LiveCamera(self.cfg, self.run_dir, show_window=not a.no_window, record=not a.plan_only)
         self.cam.start()
         self.vision = LiveVision(self.cfg, self.cam)
+        self.vision.tag_h = dict(self.tag_top)          # real pieces: each tag at its piece's height (empty for cubes)
         self.show(title="Chess Robot - starting", lines=["checking arms and board..."])
         self.correct_camera()
         sf = a.stockfish or find_stockfish()

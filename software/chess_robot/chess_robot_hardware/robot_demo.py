@@ -78,6 +78,7 @@ class Vision:
         intr = json.loads((REPO / cfg["intrinsics_path"]).read_text())
         self.K = np.array(intr["camera_matrix_K"], float); self.dist = np.array(intr["distortion_coeffs"], float).ravel()
         self.T = np.array(cfg["camera_T_board"], float); self.hc = float(cfg["cube_top_mm"])
+        self.tag_h = {}                 # tag id -> height of that tag above the board (real pieces); default cube_top_mm
         p = cv2.aruco.DetectorParameters(); p.adaptiveThreshWinSizeMax = 53; p.minMarkerPerimeterRate = 0.01
         p.polygonalApproxAccuracyRate = 0.08; p.errorCorrectionRate = 1.0
         self.det = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11), p)
@@ -111,7 +112,8 @@ class Vision:
             c, ids, _ = self.det.detectMarkers(im)
             if ids is not None:
                 for cc, i in zip(c, ids.ravel()):
-                    if 100 <= int(i) <= 131: found.setdefault(int(i), self.ray(cc[0].mean(0), self.hc))
+                    if 100 <= int(i) <= 131:
+                        found.setdefault(int(i), self.ray(cc[0].mean(0), self.tag_h.get(int(i), self.hc)))
         return found
 
     def cup(self, frame, pred_uv, gate_px=35):
@@ -131,6 +133,7 @@ class Arm:
         self.home = None
         self.pick_z = float(cfg["pick_z_mm"])    # set by the game for the mounted end effector
         self.reach_extra = 0.0                   # end effector reach beyond the calibrated (suction cup) tool
+        self.extra_z = []                        # further flange heights every square must reach (real-piece picks / travel)
 
     @property
     def tool(self):
@@ -150,9 +153,9 @@ class Arm:
         f = self.b2f(x, y); r = float(np.linalg.norm(f))
         if r > self.cfg["limits"]["max_flange_radius_mm"]: return False, f"flange radius {r:.0f} mm"
         try:
-            for z in (self.pick_z, self.c["transit_z_mm"]):
+            for z in (self.pick_z, self.c["transit_z_mm"], *self.extra_z):
                 j = self.kin.ik_mm(float(f[0]), float(f[1]), z, 0.0)
-            j = self.kin.ik_mm(float(f[0]), float(f[1]), self.pick_z, 0.0)
+            j = self.kin.ik_mm(float(f[0]), float(f[1]), min([self.pick_z, *self.extra_z]), 0.0)
             if j[1] > self.cfg["limits"]["max_j2_deg_at_pick"]: return False, f"J2 {j[1]:.1f} deg at pick height"
         except Exception as exc:
             return False, str(exc)
