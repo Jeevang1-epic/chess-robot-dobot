@@ -22,8 +22,14 @@ def fake_game(tops):
     return g
 
 
+def test_shipped_config_has_the_measured_real_pieces():
+    import chess
+    t = piece_tops(CFG)                                # taught on the real pieces 2026-11-21 (pawn lowest, king highest)
+    assert t is not None
+    assert t[chess.PAWN] < t[chess.ROOK] < t[chess.KNIGHT] <= t[chess.BISHOP] < t[chess.QUEEN] < t[chess.KING]
+
+
 def test_all_null_means_cubes_and_nothing_changes():
-    assert piece_tops(CFG) is None                     # shipped config: cubes
     g = fake_game({k: None for k in TOPS})
     assert g.tops is None and g.tag_top == {}
     assert g.travel_z_for(CFG["cube_top_mm"], 0.0) == 0.0

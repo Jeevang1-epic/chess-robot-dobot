@@ -15,6 +15,12 @@ unchanged; only what the camera checks differs:
                    (pieces are not identified), so start with -NewGame or continue the saved game.
 
 The four table anchor tags (40-43) are still used for the camera pose.
+
+Collect mode (--collect) makes the training data for real pieces: the robots play (or the robot COM6 against a
+human who plays the guide's move, or types another move in the terminal) and every position is photographed and
+labelled from the moves (.runtime/piece_recordings/robot_<time>/, read by
+build_piece_dataset.py like a hand recording). The classifier is only logged there, not trusted: a pick is confirmed
+by the change of the source square in the camera image (before / after), and any fault stops the game.
 """
 from __future__ import annotations
 
@@ -25,12 +31,18 @@ import chess.engine
 import cv2
 import numpy as np
 
-from .piece_vision import CLASSES, CLS, BoardCamera, infer_move, label_vector, occupancy
+from .piece_vision import CLASSES, CLS, BoardCamera, infer_move, label_vector, occupancy, square_centre_px
 from .robot_demo import REPO, SIDE_OF, square_xy, tag_identity
 from .robot_game import SLOTS, Game
 from .safety import SafetyFault
 
 WARP_WH = (1296, 972)        # the classifier was trained on half-resolution frames: classify at that size
+BOARD_STILL_MAX = 1.2        # collect mode: mean grey change of the board between frames ~0.3 s apart below this = nothing moving
+HUMAN_MEAN_DIFF_MIN = 2.0    # collect mode, human move: a square counts as changed at this mean grey change (a black
+                             # queen d8 -> a5, dark square to dark square, stayed below 3.0; still squares 0.3-0.9)
+PICK_MEAN_DIFF_MIN = 3.0     # collect mode: piece gone when the square centre's mean grey level change is at least this
+                             # (measured 2026-11-21: black pawn lifted off dark c7 5.7; untouched squares 0.4-1.7;
+                             # white pawn off light e2 far larger)
 COLOR_CLS = {chess.WHITE: CLS["white"], chess.BLACK: CLS["black"]}
 
 
@@ -48,6 +60,7 @@ def disagree(expected_occ, probs, min_p=0.5):
 class UntaggedGame(Game):
     RUN_PREFIX = "robot_game_notags"
     STATE_SUFFIX = "_notags"
+    collect = False                   # collect mode (set from --collect)
 
     def __init__(self, args):
         super().__init__(args)
@@ -58,6 +71,9 @@ class UntaggedGame(Game):
         from .piece_classifier import PieceClassifier
         self.clf = PieceClassifier(path); self.clf_path = path
         self._bc = None; self._bc_key = None
+        self.collect = bool(getattr(args, "collect", False)); self.rec = None; self._before = None
+        if self.collect and getattr(args, "mode", "dual") == "human" and not getattr(args, "guide", False):
+            raise SafetyFault("--collect with a human needs --guide (you play the suggested move or type another one)")
 
     # ---------- camera: per-square class probabilities ----------
     def board_cam(self):
@@ -111,13 +127,92 @@ class UntaggedGame(Game):
                 return b2, t2, f"resumed saved game + completed move {mv.uci()}"
         return None
 
+    def load_position(self):
+        """Collect mode, new game: the operator has set up the start position (the classifier does not know real pieces
+        yet, so it cannot confirm it); everything else as in the tagged game."""
+        if self.collect and self.args.new_game and not self.args.start_moves:
+            from .robot_game import start_tags
+            board, tags = chess.Board(), start_tags(); self.captured = {"right": [], "left": []}; self.save_state(board, tags)
+            self.log("position", source="collect: start position set up by the operator (not camera-checked)", fen=board.fen())
+            return board, tags
+        if self.collect and not self.args.start_moves:
+            import json
+            from . import robot_game
+            if robot_game.STATE_PATH.exists():          # the saved game, as the operator left it (not camera-checked)
+                st = json.loads(robot_game.STATE_PATH.read_text())
+                board = chess.Board(); [board.push_uci(u) for u in st["moves"]]
+                tags = {int(k): v for k, v in st["tags"].items()}; self.captured = st["captured"]
+                self.log("position", source="collect: saved game resumed (not camera-checked)", fen=board.fen())
+                return board, tags
+        return super().load_position()
+
     def board_from_placement(self, placement, turn):
         raise SafetyFault("without tags the camera cannot tell which piece is which: start with -NewGame (start "
                           "position) or set the board exactly as the saved game and run again")
 
+    # ---------- collect mode: labelled frames of real pieces ----------
+    def small(self, frame):
+        return frame if (frame.shape[1], frame.shape[0]) == WARP_WH else cv2.resize(frame, WARP_WH, interpolation=cv2.INTER_AREA)
+
+    def record(self, board, label, frames=3):
+        """Photograph the position (arms at home) labelled from the moves, in the hand-recording format."""
+        import json
+        if self.rec is None:
+            self.rec = REPO / ".runtime" / "piece_recordings" / f"robot_{self.run_dir.name[-15:]}"; self.rec.mkdir(parents=True)
+            self.rec_meta = {"camera": "hik", "intrinsics_path": self.cfg["intrinsics_path"],
+                             "camera_T_board": np.asarray(self.vision.T).tolist(),
+                             "pose_source": "robot game, camera re-anchored on 40-43", "game_run": self.run_dir.name, "frames": []}
+            self.log("collect_recording", folder=str(self.rec))
+        self.wait_still()
+        pos = len({f["fen"] for f in self.rec_meta["frames"]})
+        for k in range(frames):
+            name = f"{label}_{k}.jpg"
+            cv2.imwrite(str(self.rec / name), self.small(self.vision.grab()), [cv2.IMWRITE_JPEG_QUALITY, 95])
+            self.rec_meta["frames"].append({"file": name, "fen": board.fen(), "position": pos})
+            time.sleep(0.3)
+        (self.rec / "recording.json").write_text(json.dumps(self.rec_meta, indent=1))
+
+    def wait_still(self, still_s=1.0, max_s=8.0):
+        """Wait until nothing moves over the board (no hand / arm in motion) for still_s; returns the last top view."""
+        prev = self.top_grey(); since = time.time(); t_end = time.time() + max_s
+        while time.time() < t_end:
+            time.sleep(0.3); cur = self.top_grey()
+            if float(np.mean(np.abs(cur.astype(np.int16) - prev.astype(np.int16)))) > BOARD_STILL_MAX:
+                since = time.time()
+            elif time.time() - since >= still_s:
+                return cur
+            prev = cur
+        return prev
+
+    def top_grey(self):
+        return cv2.cvtColor(self.board_cam().warp(self.small(self.vision.grab())), cv2.COLOR_BGR2GRAY)
+
+    def square_changed(self, sq, before, after, half=20):
+        """Mean grey-level change of the square centre (40 x 40 px of the 64 px top-down square)."""
+        u, v = (int(round(c)) for c in square_centre_px(sq))
+        a = before[v - half:v + half, u - half:u + half].astype(np.int16); b = after[v - half:v + half, u - half:u + half].astype(np.int16)
+        return float(np.mean(np.abs(a - b)))
+
+    def pause_on_fault(self, exc, where):
+        if not self.collect:
+            return super().pause_on_fault(exc, where)
+        self.log("fault", where=where, reason=str(exc))
+        for side in ("right", "left"):
+            try:
+                self.go_home(side)
+            except Exception as e2:
+                self.log("recover_failed", arm=self.arms[side].c["name"], reason=str(e2))
+        raise SafetyFault(f"collect mode stops at the first problem ({where}): {exc}")
+
     # ---------- checks ----------
     def check(self, board, tags, label, wait_clear_s=10.0):
-        """Every square must match. Disagreeing squares (hand / arm in view) are re-checked until wait_clear_s."""
+        """Every square must match. Disagreeing squares (hand / arm in view) are re-checked until wait_clear_s.
+        Collect mode: the position is recorded and the classifier's opinion only logged."""
+        if self.collect:
+            errors, on = self._check_once(board, tags, label)
+            self.log("classifier_eval", position=label, wrong=len(errors), squares=[e.split(":")[0] for e in errors][:16])
+            self.record(board, label)
+            return [], on
         t_end = time.time() + wait_clear_s
         while True:
             errors, on = self._check_once(board, tags, label)
@@ -135,6 +230,11 @@ class UntaggedGame(Game):
 
     def piece_still_at(self, tag, src_xy):
         sq = min(chess.SQUARES, key=lambda s: float(np.hypot(*(np.asarray(square_xy(s)) - np.asarray(src_xy)))))
+        if self.collect:
+            p_empty = float(self.probs(1)[sq][CLS["empty"]])
+            frac = self.square_changed(sq, self._before, self.top_grey())
+            self.log("pick_check", square=chess.square_name(sq), mean_change=round(frac, 2), classifier_empty=round(p_empty, 2))
+            return frac < PICK_MEAN_DIFF_MIN
         return float(self.probs(1)[sq][CLS["empty"]]) < 0.5
 
     def execute(self, board, move, legs, tags, ply):
@@ -145,7 +245,9 @@ class UntaggedGame(Game):
             if tag is None:
                 raise SafetyFault(f"leg {i + 1}: no piece expected on {chess.square_name(a)}")
             want = COLOR_CLS[tag_identity(tag)[0]]; t_end = time.time() + 8.0
-            while float(self.probs(2)[a][want]) < 0.5:
+            if self.collect:
+                self._before = self.top_grey()                      # arms at home: reference for the pick check
+            while not self.collect and float(self.probs(2)[a][want]) < 0.5:
                 if time.time() > t_end:
                     raise SafetyFault(f"leg {i + 1}: piece on {chess.square_name(a)} not seen")
                 time.sleep(1.0)
@@ -163,6 +265,8 @@ class UntaggedGame(Game):
     def wait_human_move(self, board, tags, engines):
         """The legal move that best explains the camera, stable for 1.5 s. A board that matches no legal move is
         reported (squares named) until it is fixed."""
+        if self.collect:
+            return self.wait_human_move_collect(board, engines)
         side = "White" if board.turn else "Black"
         guide = []
         if self.args.guide:
@@ -202,6 +306,76 @@ class UntaggedGame(Game):
                 self.log("illegal_move", squares=info["disagree"], status=info["status"], runner_up=info.get("runner_up"))
                 print(f"Board does not match a legal move - check squares {sq} (put the piece back or finish the move)", flush=True)
             time.sleep(0.3)
+
+    def wait_human_move_collect(self, board, engines):
+        """Collect mode: the human plays the guide's move (or types another legal move in the terminal). The move is
+        accepted when its from- and to-squares changed in the camera image and the board has been still for 2 s."""
+        import queue
+        side = "White" if board.turn else "Black"
+        expected = engines["guide"].analyse(board, chess.engine.Limit(time=0.5))["pv"][0]
+
+        def announce(mv, typed=False):
+            san = board.san(mv)
+            self.show(title=f"YOUR MOVE ({side}): play {san}", banner=f"Play {san}  ({mv.uci()})", banner_color=(0, 140, 0),
+                      lines=self.status_lines(board, [f"{'YOUR' if typed else 'GUIDE'} move {san}: make it, then hands away"]),
+                      highlight=[(mv.from_square, (0, 255, 0)), (mv.to_square, (0, 255, 0))])
+            extra = ""
+            if board.is_castling(mv):
+                r_from, r_to = self.castling_rook(board, mv)
+                extra = f" CASTLING: move the king AND the rook {chess.square_name(r_from)} -> {chess.square_name(r_to)}."
+            print(f"YOUR MOVE ({side}): play {san} ({mv.uci()}) on the board, then take your hand away.{extra} "
+                  "To play a different move, type it here (e.g. e7e5) + Enter; type 'done' if the move is made but not seen.",
+                  flush=True)
+            self.log("human_turn", side=side, expected=mv.uci(), typed=typed)
+
+        announce(expected)
+        before = self.top_grey(); prev = before; since = time.time()
+        while True:
+            try:
+                c = self.cmds.get_nowait()
+            except queue.Empty:
+                c = None
+            if c and c.strip().lower() == "done":
+                self.log("human_move_confirmed_by_operator", move=expected.uci())
+                after = board.copy(); after.push(expected)
+                self.record(after, f"ply{len(board.move_stack) + 1:02d}_human_{expected.uci()}")
+                return expected
+            if c:
+                mv = None
+                for parse in (board.parse_uci, board.parse_san):
+                    try:
+                        mv = parse(c); break
+                    except ValueError:
+                        pass
+                if mv is not None:
+                    expected = mv; announce(mv, typed=True)
+                elif c.strip().lower() in self.COMMANDS:
+                    self.cmds.put(c); return None
+                else:
+                    print(f"'{c}' is not a legal move here", flush=True)
+            time.sleep(0.3); cur = self.top_grey()
+            if float(np.mean(np.abs(cur.astype(np.int16) - prev.astype(np.int16)))) > BOARD_STILL_MAX:
+                since = time.time()
+            prev = cur
+            if time.time() - since < 2.0:
+                continue
+            squares = [expected.from_square, expected.to_square]
+            if board.is_castling(expected):
+                squares += list(self.castling_rook(board, expected))      # the rook must have moved too
+            ch = [self.square_changed(q, before, cur) for q in squares]
+            if min(ch) >= HUMAN_MEAN_DIFF_MIN:
+                self.log("human_move_seen", move=expected.uci(), changes={chess.square_name(q): round(c, 1) for q, c in zip(squares, ch)})
+                after = board.copy(); after.push(expected)
+                self.record(after, f"ply{len(board.move_stack) + 1:02d}_human_{expected.uci()}")
+                return expected
+
+    @staticmethod
+    def castling_rook(board, mv):
+        """(rook from, rook to) of a castling move."""
+        rank = chess.square_rank(mv.from_square)
+        if board.is_kingside_castling(mv):
+            return chess.square(7, rank), chess.square(5, rank)
+        return chess.square(0, rank), chess.square(3, rank)
 
     def early_human_move(self, board_after, tags_after):
         mv, info = infer_move(board_after, self.probs(4))

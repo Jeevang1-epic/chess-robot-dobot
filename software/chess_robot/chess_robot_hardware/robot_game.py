@@ -129,9 +129,21 @@ class Game(Demo):
         if self.effector.name != "suction":
             raise SafetyFault("real pieces (piece_top_mm) are supported with the suction cup only")
         self.tag_top = {t: self.tops[tag_identity(t)[1]] for t in range(100, 132)}
-        zs = [self.pick_z_for(h)[0] for h in self.tops.values()] + [self.travel_z_for(h, 0.0) for h in self.tops.values()]
+        extra = float((self.cfg.get("reach_depth") or {}).get("max_mm", 0.0))      # deepest reach correction (retry incl.)
+        zs = [self.pick_z_for(h)[1] - extra for h in self.tops.values()] + [self.travel_z_for(h, 0.0) for h in self.tops.values()]
         for arm in self.arms.values():
             arm.extra_z = zs
+
+    def reach_extra_depth(self, tag, flange_r_mm):
+        """Real pieces: how much deeper than the taught pick z to go at this reach. The heights were taught near the
+        base (back-rank pieces at flange r ~150 mm, pawns ~175 mm); further out the arm needs to go a little lower
+        (config reach_depth: mm per mm of extra reach)."""
+        rd = self.cfg.get("reach_depth") or {}
+        if not self.tops or not rd:
+            return 0.0
+        is_pawn = tag is not None and tag_identity(tag)[1] == chess.PAWN
+        ref = float(rd["ref_r_mm"]["pawn" if is_pawn else "other"])
+        return min(float(rd.get("max_mm", 3.0)), max(0.0, float(rd["mm_per_mm"]) * (float(flange_r_mm) - ref)))
 
     def pick_z_for(self, top_mm):
         """(pick z, retry z) for a piece whose tag top is top_mm above the board: the cup is pressed onto it as far as
@@ -148,6 +160,22 @@ class Game(Demo):
         # (z - pick z) above the board; it must clear the tallest piece by piece_clearance_mm
         need = max(self.tops.values()) + float(self.cfg.get("piece_clearance_mm", 10.0)) + self.pick_z_for(top_mm)[0]
         return max(float(base_tz), need)
+
+    LIFT_RADIUS_MM = 115.0   # the arm rises to / comes down from the travel height out here: near the base (park pose)
+                             # J2 would pass its -5 deg limit at the real-piece travel heights (up to z 34 for a king)
+
+    def lift_point(self, arm):
+        """Flange XY where the arm changes height between the park pose and the travel height (same direction as home)."""
+        home = np.array([arm.home["x_mm"], arm.home["y_mm"]], float); r = float(np.linalg.norm(home))
+        return home * (self.LIFT_RADIUS_MM / r) if 1.0 < r < self.LIFT_RADIUS_MM else home.copy()
+
+    def come_home(self, side, at, z, name, pre=()):
+        """From flange XY `at` at height z (>= park height) back to the park pose: out to the lift point, down, in."""
+        arm = self.arms[side]; home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
+        out = self.lift_point(arm)
+        self.program(side, list(pre) + self.lateral(at, out) + self.vertical(z, hz), execute=True, z_floor=min(hz, z), name=name, fast=True)
+        if np.linalg.norm(out - home) > 0.05:
+            self.program(side, self.lateral(out, home), execute=True, z_floor=hz, name=name + "_in", fast=True)
 
     @staticmethod
     def travel_z(arm):
@@ -484,10 +512,15 @@ class Game(Demo):
         top = self.tag_top.get(tag, float(self.cfg["cube_top_mm"]))
         tz = self.travel_z_for(top, self.travel_z(arm)); H = tz + eff.height_offset
         pick_z, retry_z = self.pick_z_for(top) if self.tops else (eff.pick_z, eff.retry_z)
+        place_z = pick_z - self.reach_extra_depth(tag, float(np.linalg.norm(arm.b2f(*dst_xy))))
+        deeper = self.reach_extra_depth(tag, float(np.linalg.norm(arm.b2f(*src_xy))))
+        pick_z, retry_z = pick_z - deeper, retry_z - deeper
         eff.check_travel(tz, self.cfg["cube_top_mm"])
         home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
         src = arm.b2f(*src_xy); dst = arm.b2f(*dst_xy)
-        self.program(side, self.vertical(hz, tz) + self.lateral(home, src) + [{"type": "wait", "s": 0.5}], execute=True, name=f"{label}_to_src", fast=True)
+        out = self.lift_point(arm)
+        self.program(side, self.lateral(home, out) + self.vertical(hz, tz) + self.lateral(out, src) + [{"type": "wait", "s": 0.5}],
+                     execute=True, name=f"{label}_to_src", fast=True)
         corr = np.zeros(2)
         cup = self.vision.cup(self.vision.grab(), self.vision.project(*arm.f2b(*src), H)) if eff.hover_correction else None
         if cup is not None:
@@ -499,7 +532,8 @@ class Game(Demo):
                 corr = np.zeros(2)
         src_c, dst_c = src + corr, dst + corr
         # pick check point: pulled 60 mm back toward the base (never inside home radius) so the arm does not hide the source
-        r_src = float(np.linalg.norm(src_c)); r_chk = max(float(np.linalg.norm(home)) + 5.0, r_src - 60.0)
+        # (and never nearer the base than the lift radius: the arm cannot stay at travel height closer in)
+        r_src = float(np.linalg.norm(src_c)); r_chk = max(float(np.linalg.norm(home)) + 5.0, self.LIFT_RADIUS_MM, r_src - 60.0)
         mid = src_c * (r_chk / r_src)
         for attempt, z in enumerate((pick_z, retry_z)):
             steps = (self.lateral(src, src_c) if attempt == 0 else []) + eff.before_descend() + self.vertical(tz, z) \
@@ -508,13 +542,18 @@ class Game(Demo):
             if not self.piece_still_at(tag, src_xy): break
             self.program(side, self.lateral(mid, src_c), execute=True, name=f"{label}_back")
         else:
-            self.program(side, eff.off() + self.lateral(src_c, home) + self.vertical(tz, hz), execute=True,
-                         z_floor=min(hz, tz), name=f"{label}_abort")
+            # the piece may still hang on the cup (a wrong "missed" verdict): set it down on its own square, then release
+            self.program(side, self.vertical(tz, pick_z) + eff.release() + self.vertical(pick_z, tz), execute=True, z_floor=pick_z,
+                         name=f"{label}_abort_put_back")
+            self.come_home(side, src_c, tz, f"{label}_abort", pre=eff.off())
             raise SafetyFault(f"pick failed ({label}, tag {tag}) after retry")
-        self.program(side, self.lateral(mid, dst_c) + self.vertical(tz, z) + eff.release()
-                     + self.vertical(z, tz) + eff.after_release(), execute=True, z_floor=z, name=f"{label}_place")
-        self.program(side, self.lateral(dst_c, home) + self.vertical(tz, hz), execute=True, z_floor=hz, name=f"{label}_home", fast=True)
+        if not self.tops:
+            place_z = z
+        self.program(side, self.lateral(mid, dst_c) + self.vertical(tz, place_z) + eff.release()
+                     + self.vertical(place_z, tz) + eff.after_release(), execute=True, z_floor=place_z, name=f"{label}_place")
+        self.come_home(side, dst_c, tz, f"{label}_home")
         self.log("transfer", arm=arm.c["name"], tag=tag, hover_correction_mm=corr.round(2).tolist(), pick_z=round(z, 2),
+                 place_z=round(place_z, 2),
                  effector=eff.name)
 
     def piece_still_at(self, tag, src_xy):
@@ -620,7 +659,8 @@ class Game(Demo):
             self.program(side, self.lateral(cur, f) + [{"type": "wait", "s": 0.4}], execute=True, name=f"bcal_{chess.square_name(q)}", fast=True)
             cur = f
             if view is None:                                     # find a wrist angle where the camera sees the cup
-                for dr in (0.0, 120.0, -120.0):
+                j4 = float(self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="bcal_j4")["start_pose"]["j4_deg"])
+                for dr in [d for d in (0.0, 120.0, -120.0, 90.0, -90.0) if abs(j4 + d) <= 135.0]:   # stay inside J4 +-140
                     if dr: self.program(side, [{"type": "wrist", "dj4": dr}, {"type": "wait", "s": 0.4}], execute=True, name="bcal_wrist")
                     if self.vision.cup(self.vision.grab(), self.vision.project(*arm.f2b(*f), H), gate_px=70) is not None:
                         view = dr; break
@@ -683,9 +723,8 @@ class Game(Demo):
         home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
         if np.linalg.norm(cur - home) < 1.0 and abs(z - hz) < 1.0:
             return
-        steps = self.effector.off() + (self.vertical(z, tz) if z < tz else [])
-        self.program(side, steps + self.lateral(cur, home), execute=True, name="recover_lift_across", fast=True)
-        self.program(side, self.vertical(max(z, tz), hz), execute=True, z_floor=hz, name="recover_down")
+        self.program(side, self.effector.off() + (self.vertical(z, tz) if z < tz else []), execute=True, name="recover_lift", fast=True)
+        self.come_home(side, cur, max(z, tz), "recover_home")
         self.log("arm_recovered_home", arm=arm.c["name"])
 
     # ---------- operator commands (terminal) ----------
@@ -1064,6 +1103,9 @@ def main() -> int:
                     help="Pieces without AprilTags: the camera classifies every square (empty / white / black) and the game "
                          "tracks which piece is where from the moves (table anchor tags 40-43 are still used)")
     ap.add_argument("--classifier", default=None, help="--no-tags: square classifier (default .runtime/piece_model/latest.pt)")
+    ap.add_argument("--collect", action="store_true",
+                    help="--no-tags dual game that records labelled real-piece frames for the classifier (classifier only "
+                         "logged; picks confirmed by the camera image change; stops at the first problem)")
     args = ap.parse_args()
     try:
         if args.no_tags:

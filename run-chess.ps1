@@ -12,6 +12,10 @@
                      arms and a synthetic camera. No serial port opened.
     supervised-test  READ-ONLY pose read + plan of one guarded 5 mm step for one arm. Never executes;
                      execution needs the separately approved CLI command printed in the plan.
+    play             You against the robot with REAL pieces (no AprilTags): COM6 plays White, you play Black;
+                     the camera square classifier reads your moves. -Guide shows a suggested move for you,
+                     -NewGame starts from the start position (otherwise the saved game continues),
+                     -RobotSkill 0-20 sets the robot's strength (default 8). Same as: robot-game -NoTags -Human
     autonomous-game  Physical two-arm game. Fails closed and prints the missing items until every
                      calibration / commissioning gate is passed and the physical executor is enabled.
 
@@ -22,11 +26,13 @@
   powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 dry-run -MaxPlies 80
   powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 camera-only
   powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 supervised-test -Arm right
+  powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 play -NewGame
+  powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 play -Guide -NewGame
 #>
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo", "robot-game")]
+    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo", "robot-game", "play")]
     [string]$Mode = "doctor",
     [string]$Python = "",
     [string]$Stockfish = "",
@@ -62,10 +68,15 @@ param(
     [switch]$NoWindow,                   # robot-game: no live camera window (video still recorded)
     [switch]$Gripper,                    # robot-game: two-finger gripper mounted instead of the suction cup
     [switch]$GripperTest,                # robot-game: open/close the gripper on both arms (no arm motion), then stop
-    [switch]$NoTags                      # robot-game: pieces without AprilTags (camera square classifier; GPU environment)
+    [switch]$NoTags,                     # robot-game: pieces without AprilTags (camera square classifier; GPU environment)
+    [switch]$Collect                     # robot-game -NoTags: robots play and record labelled frames to train the classifier
 )
 
 $ErrorActionPreference = "Stop"
+if ($Mode -eq "play") {
+    # human vs robot with real pieces, no AprilTags (the production mode): COM6 = White robot, you = Black
+    $Mode = "robot-game"; $NoTags = [switch]$true; $Human = [switch]$true
+}
 $Repo = $PSScriptRoot
 $Pkg = Join-Path $Repo "software\chess_robot"
 $Runtime = Join-Path $Repo ".runtime"
@@ -248,6 +259,7 @@ switch ($Mode) {
         $GamePy = $Py
         if ($NoTags) {
             $a += "--no-tags"
+            if ($Collect) { $a += "--collect" }
             # the square classifier needs torch + torchvision: the GPU environment, unless -Python was given
             $venvPy = Join-Path $Runtime "so101-venv\Scripts\python.exe"
             if (-not $Python -and (Test-Path $venvPy)) { $GamePy = $venvPy }

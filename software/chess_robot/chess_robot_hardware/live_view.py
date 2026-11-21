@@ -59,7 +59,12 @@ class LiveCamera(threading.Thread):
                                                       (disp.shape[1], disp.shape[0]))
                     self.writer.write(disp)
                 if self.show_window:
-                    cv2.imshow(WINDOW, disp)
+                    try:
+                        cv2.imshow(WINDOW, disp)
+                    except cv2.error as exc:           # OpenCV without GUI (headless build): keep playing, video only
+                        print(f"(no camera window: {str(exc).splitlines()[-1][:120]}; the game video is still recorded)", flush=True)
+                        self.show_window = False
+                        continue
                     k = cv2.waitKey(1) & 0xFF
                     if k in (ord("q"), ord("Q"), 27):
                         self.quit_requested = True

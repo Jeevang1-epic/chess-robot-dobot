@@ -3,8 +3,8 @@
   "calibrated_at_epoch": 1794809460.0,
   "calibrated_at": "2026-11-16 11:41",
   "controller_uptime_at_calibration_s": {
-    "left": 3307.7667541275023,
-    "right": 2637.6280717124937
+    "left": 2703.9088970394137,
+    "right": 2685.0801667671203
   },
   "intrinsics_path": "docs/hardware/evidence/2026-11-12/camera_intrinsics.json",
   "camera_serial": "00DA8639425",
@@ -39,13 +39,13 @@
   "pick_z_mm": -48.0,
   "retry_pick_z_mm": -50.0,
   "piece_top_mm": {
-    "_note": "Real chess pieces: height of the top of each piece type above the board (with a tag: the tag surface; ruler, mm). All null = the 27 mm tagged cubes (cube_top_mm). Pick heights follow from pick_z_mm (taught on the cubes) and travel is raised so a carried piece clears the tallest piece by piece_clearance_mm.",
-    "pawn": null,
-    "knight": null,
-    "bishop": null,
-    "rook": null,
-    "queen": null,
-    "king": null
+    "_note": "Real chess pieces (no tags), 2026-11-21: operator taught the suction pick z on every white piece type with DobotStudio on COM6 (rook a1/h1, knights b1/g1, bishops c1/f1, queen d1, king e1, pawns e2/f2/h2/b2); value = mean taught pick z + 75.13 (pick_z_mm -48 at cube_top_mm 27.13), so the pick z is exactly the taught one (retry 2 mm deeper); the same values serve COM5. Cross-check with the printed models (Staunton_LeRobot_16.3mf: pawn 34, rook 38, knight 42, bishop 42, queen 44, king 46 mm): every type is 3.6-4.0 mm above its model height (pawn 2.6), i.e. a consistent cup reference. Taught z per type: pawn [-38.9, -39.3, -38.1, -37.7]; knight [-28.9, -29.0, -30.6, -29.7]; bishop [-29.3, -29.3, -29.2, -28.9, -29.0, -29.2]; rook [-33.0, -32.6, -34.2]; queen [-27.3, -27.4]; king [-25.7, -25.4]",
+    "pawn": 36.6,
+    "knight": 45.6,
+    "bishop": 46.0,
+    "rook": 41.9,
+    "queen": 47.8,
+    "king": 49.6
   },
   "piece_clearance_mm": 10.0,
   "suction_dwell_s": 2.5,
@@ -73,22 +73,22 @@
       "name": "COM6",
       "color": "white",
       "axis": [
-        -7.08981109274879,
-        -330.1542060537131
+        7.212023320149436,
+        -327.90767399473987
       ],
-      "yaw": 88.36964268335178,
-      "tool": 69.67236392487402,
+      "yaw": 78.40090164664998,
+      "tool": 69.6512466454798,
       "transit_z_mm": 0.0,
-      "sweep_rms_mm": 0.5189560270781438,
-      "board_fit_rms_mm": 1.5405041036463187,
+      "sweep_rms_mm": 0.17595561025191328,
+      "board_fit_rms_mm": 1.6510363841897433,
       "board_fit_points": 10,
       "view_wrist_deg": 0.0,
       "sweep_ref": {
         "axis": [
-          -7.498111092748791,
-          -329.3826060537131
+          8.350807243403711,
+          -328.78057257279215
         ],
-        "yaw": 88.77664268335178,
+        "yaw": 79.11060271366871,
         "tool": 62.43435989876255
       }
     },
@@ -96,22 +96,22 @@
       "name": "COM5",
       "color": "black",
       "axis": [
-        0.8959653131323908,
-        343.7000393177029
+        0.9345518061435344,
+        340.2591073234666
       ],
-      "yaw": -87.81640079743445,
-      "tool": 72.24469712353337,
+      "yaw": -89.79161196394445,
+      "tool": 74.70489786483459,
       "transit_z_mm": 0.0,
-      "sweep_rms_mm": 0.2536483053865417,
-      "board_fit_rms_mm": 1.3310092652357866,
-      "board_fit_points": 10,
+      "sweep_rms_mm": 0.3514450943545656,
+      "board_fit_rms_mm": 0.8080269320520842,
+      "board_fit_points": 7,
       "view_wrist_deg": 0.0,
       "sweep_ref": {
         "axis": [
-          0.5407653131323906,
-          341.4668393177029
+          1.8643602366101653,
+          337.3830354802864
         ],
-        "yaw": -87.36930079743443,
+        "yaw": -89.22744839872288,
         "tool": 65.72525911405734
       }
     }
@@ -353,11 +353,168 @@
       },
       "rms_mm": 0.2536483053865417,
       "rebooted": true
+    },
+    {
+      "time": "2026-11-21T13:15:04",
+      "arm": "COM6",
+      "old": {
+        "axis": [
+          -7.08981109274879,
+          -330.1542060537131
+        ],
+        "yaw": 88.36964268335178,
+        "tool": 69.67236392487402
+      },
+      "new": {
+        "axis": [
+          7.329425330859089,
+          -329.9015890161906
+        ],
+        "yaw": 78.37647425145298,
+        "tool": 69.67236392487402
+      },
+      "rms_mm": 0.605632692401803,
+      "rebooted": true
+    },
+    {
+      "time": "2026-11-21T13:15:16",
+      "arm": "COM5",
+      "old": {
+        "axis": [
+          0.8959653131323908,
+          343.7000393177029
+        ],
+        "yaw": -87.81640079743445,
+        "tool": 72.24469712353337
+      },
+      "new": {
+        "axis": [
+          3.6418170956414526,
+          339.83114304466733
+        ],
+        "yaw": -90.00463927034083,
+        "tool": 72.24469712353337
+      },
+      "rms_mm": 0.2539803062236859,
+      "rebooted": true
+    },
+    {
+      "time": "2026-11-21T13:15:47",
+      "arm": "COM6",
+      "method": "board_fit",
+      "old": {
+        "axis": [
+          7.329425330859089,
+          -329.9015890161906
+        ],
+        "yaw": 78.37647425145298,
+        "tool": 69.67236392487402
+      },
+      "new": {
+        "axis": [
+          7.889050906418745,
+          -328.84021229116325
+        ],
+        "yaw": 78.46774779769262,
+        "tool": 70.77866466937029
+      },
+      "rms_mm": 1.6547395962594196,
+      "points": 10
+    },
+    {
+      "time": "2026-11-21T13:17:20",
+      "arm": "COM6",
+      "old": {
+        "axis": [
+          7.889050906418745,
+          -328.84021229116325
+        ],
+        "yaw": 78.46774779769262,
+        "tool": 70.77866466937029
+      },
+      "new": {
+        "axis": [
+          9.318732818963369,
+          -328.4907958477648
+        ],
+        "yaw": 78.79487625990838,
+        "tool": 70.77866466937029
+      },
+      "rms_mm": 0.17595561025191328,
+      "rebooted": false
+    },
+    {
+      "time": "2026-11-21T13:17:31",
+      "arm": "COM5",
+      "old": {
+        "axis": [
+          3.6418170956414526,
+          339.83114304466733
+        ],
+        "yaw": -90.00463927034083,
+        "tool": 72.24469712353337
+      },
+      "new": {
+        "axis": [
+          2.219560236610165,
+          339.61623548028626
+        ],
+        "yaw": -89.67454839872293,
+        "tool": 72.24469712353337
+      },
+      "rms_mm": 0.3514450943545656,
+      "rebooted": false
+    },
+    {
+      "time": "2026-11-21T13:18:02",
+      "arm": "COM6",
+      "method": "board_fit",
+      "old": {
+        "axis": [
+          9.318732818963369,
+          -328.4907958477648
+        ],
+        "yaw": 78.79487625990838,
+        "tool": 70.77866466937029
+      },
+      "new": {
+        "axis": [
+          7.212023320149436,
+          -327.90767399473987
+        ],
+        "yaw": 78.40090164664998,
+        "tool": 69.6512466454798
+      },
+      "rms_mm": 1.6510363841897433,
+      "points": 10
+    },
+    {
+      "time": "2026-11-21T13:19:00",
+      "arm": "COM5",
+      "method": "board_fit",
+      "old": {
+        "axis": [
+          2.219560236610165,
+          339.61623548028626
+        ],
+        "yaw": -89.67454839872293,
+        "tool": 72.24469712353337
+      },
+      "new": {
+        "axis": [
+          0.9345518061435344,
+          340.2591073234666
+        ],
+        "yaw": -89.79161196394445,
+        "tool": 74.70489786483459
+      },
+      "rms_mm": 0.8080269320520842,
+      "points": 7
     }
   ],
   "calibration_epoch_by_arm": {
-    "right": 1794906448.4013388,
-    "left": 1794906460.3880215
+    "right": 1795247240.1891236,
+    "left": 1795247251.2688544
   },
   "board_anchors_mm": {
     "40": [
@@ -376,5 +533,14 @@
       149.889,
       -150.584
     ]
+  },
+  "reach_depth": {
+    "_note": "2026-11-21 COM6 real pieces: picks at flange r 210-242 mm (f3, d4) missed at the taught z and worked 2 mm deeper; near-base picks and rank-2 pawns worked at the taught z. Pick/place go mm_per_mm x (r - ref) deeper (max max_mm); ref = where each kind was taught.",
+    "mm_per_mm": 0.02,
+    "ref_r_mm": {
+      "pawn": 175.0,
+      "other": 150.0
+    },
+    "max_mm": 3.0
   }
 }
