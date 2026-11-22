@@ -40,10 +40,24 @@ WARP_WH = (1296, 972)        # the classifier was trained on half-resolution fra
 BOARD_STILL_MAX = 1.2        # collect mode: mean grey change of the board between frames ~0.3 s apart below this = nothing moving
 HUMAN_MEAN_DIFF_MIN = 2.0    # collect mode, human move: a square counts as changed at this mean grey change (a black
                              # queen d8 -> a5, dark square to dark square, stayed below 3.0; still squares 0.3-0.9)
+INTRUDER_MIN = 12.0          # a square outside the move changed this much since the last confirmed position: a hand / object
+CLEAR_WAIT_S = 60.0          # waiting longer than this for a clear board pauses the game (a piece was moved by hand)
+STATIC_MAX = 2.0             # a square whose image changed less than this since the last confirmed position is "unchanged"
 PICK_MEAN_DIFF_MIN = 3.0     # collect mode: piece gone when the square centre's mean grey level change is at least this
                              # (measured 2026-11-21: black pawn lifted off dark c7 5.7; untouched squares 0.4-1.7;
                              # white pawn off light e2 far larger)
 COLOR_CLS = {chess.WHITE: CLS["white"], chess.BLACK: CLS["black"]}
+
+
+def move_squares(board, mv):
+    """Squares a move changes on the board: from, to, the rook of a castling, the pawn taken en passant."""
+    out = {mv.from_square, mv.to_square}
+    if board.is_castling(mv):
+        r = chess.square_rank(mv.from_square)
+        out |= {chess.square(7, r), chess.square(5, r)} if board.is_kingside_castling(mv) else {chess.square(0, r), chess.square(3, r)}
+    if board.is_en_passant(mv):
+        out.add(chess.square(chess.square_file(mv.to_square), chess.square_rank(mv.from_square)))
+    return out
 
 
 def tag_colors(tags):
@@ -61,6 +75,9 @@ class UntaggedGame(Game):
     RUN_PREFIX = "robot_game_notags"
     STATE_SUFFIX = "_notags"
     collect = False                   # collect mode (set from --collect)
+    _ref = None                       # top view at the last confirmed position (classifier doubts are judged against it)
+    _move_sq = frozenset()            # squares the robot move being checked changes (never excused)
+    _before = None                    # top view before a pick (pick confirmation by the image change)
 
     def __init__(self, args):
         super().__init__(args)
@@ -187,6 +204,66 @@ class UntaggedGame(Game):
     def top_grey(self):
         return cv2.cvtColor(self.board_cam().warp(self.small(self.vision.grab())), cv2.COLOR_BGR2GRAY)
 
+    def top_or_none(self):
+        """Top view, or None without a usable camera geometry (unit tests with stand-in cameras)."""
+        v = getattr(self, "vision", None)
+        if v is None or not hasattr(v, "T") or not hasattr(v, "grab"):
+            return None
+        return self.top_grey()
+
+    def set_reference(self):
+        """The current view becomes the reference: the board is as the game believes."""
+        self._ref = self.top_or_none()
+
+    def changes_since_reference(self):
+        """(64,) mean grey change of every square centre since the reference, minus the board-wide median (light
+        drift), or None without a reference."""
+        if self._ref is None:
+            return None
+        now = self.top_grey(); c = np.array([self.square_changed(q, self._ref, now) for q in chess.SQUARES])
+        return c - float(np.median(c))
+
+    def wait_board_clear(self, allowed=frozenset()):
+        """Before an arm moves: nothing may move over the board (a hand) and no square outside `allowed` may have
+        changed since the last confirmed position (a hand resting on the board, an object, a nudged piece)."""
+        if self.top_or_none() is None:
+            return
+        t0 = time.time(); told = False; prev = self.top_grey(); still_since = None
+        while True:
+            time.sleep(0.25); cur = self.top_grey()
+            moving = float(np.mean(np.abs(cur.astype(np.int16) - prev.astype(np.int16)))) > BOARD_STILL_MAX; prev = cur
+            c = self.changes_since_reference()
+            intruders = [] if c is None else [q for q in chess.SQUARES if q not in allowed and c[q] >= INTRUDER_MIN]
+            if not moving and not intruders:
+                still_since = still_since or time.time()
+                if time.time() - still_since >= 0.6:
+                    if told:
+                        self.show(banner=None); self.log("board_clear")
+                    return
+                continue
+            still_since = None
+            if not told:
+                where = " ".join(chess.square_name(q) for q in intruders[:6]) or "over the board"
+                print(f"HANDS OFF THE BOARD - the robot waits ({where})", flush=True)
+                self.show(banner="HANDS OFF THE BOARD - robot waiting", banner_color=(0, 0, 255))
+                self.log("waiting_for_clear_board", squares=[chess.square_name(q) for q in intruders][:8], moving=moving); told = True
+            if time.time() - t0 > CLEAR_WAIT_S and intruders and not moving:
+                raise SafetyFault("something changed on the board at " + " ".join(chess.square_name(q) for q in intruders[:6])
+                                  + ": put the pieces back as they were (or remove the object), then type C")
+
+    def split_static(self, errors, protected=frozenset()):
+        """(real, static) disagreements: a square the classifier disagrees on but whose image has not changed since the
+        last confirmed position is a classifier error, not a board change - unless it is one of the protected squares
+        (the move being checked), which must always agree."""
+        c = self.changes_since_reference()
+        if c is None or not errors:
+            return list(errors), []
+        real, static = [], []
+        for e in errors:
+            sq = chess.parse_square(e.split(":")[0])
+            (static if sq not in protected and c[sq] < STATIC_MAX else real).append(e)
+        return real, static
+
     def square_changed(self, sq, before, after, half=20):
         """Mean grey-level change of the square centre (40 x 40 px of the 64 px top-down square)."""
         u, v = (int(round(c)) for c in square_centre_px(sq))
@@ -213,11 +290,39 @@ class UntaggedGame(Game):
             self.log("classifier_eval", position=label, wrong=len(errors), squares=[e.split(":")[0] for e in errors][:16])
             self.record(board, label)
             return [], on
-        t_end = time.time() + wait_clear_s
+        t_end = time.time() + wait_clear_s; told = False
         while True:
             errors, on = self._check_once(board, tags, label)
-            if not errors or time.time() > t_end:
-                return errors, on
+            if label.startswith("start"):
+                static = []                     # a new game: nothing is excused (a leftover piece also looks "unchanged")
+            else:
+                errors, static = self.split_static(errors, self._move_sq)
+            if static:
+                self.log("classifier_doubt_static", squares=[e.split(":")[0] for e in static][:8],
+                         note="classifier disagrees, but nothing changed there since the last confirmed position")
+            if not errors:
+                self.set_reference(); self._move_sq = frozenset()
+                return [], on
+            if time.time() > t_end:
+                if not (label.startswith("start") and hasattr(self, "cmds")):
+                    return errors, on
+                # first check of a game: the operator may confirm a board the camera has doubts about
+                if not told:
+                    sq = " ".join(e.split(":")[0] for e in errors[:8])
+                    print(f"Camera doubts squares {sq}: put those pieces exactly on their squares, or type OK + Enter "
+                          "if the board is right", flush=True)
+                    self.show(banner=f"Check squares {sq} - or type OK", banner_color=(0, 140, 255)); told = True
+                    self.log("board_doubt_at_start", squares=[e.split(":")[0] for e in errors][:8])
+                try:
+                    c = self.cmds.get(timeout=1.0)
+                except Exception:
+                    c = None
+                if c and c.strip().lower() in ("ok", "y", "yes"):
+                    self.log("operator_confirmed_board", squares=[e.split(":")[0] for e in errors][:8])
+                    self.show(banner=None); self.set_reference(); return [], on
+                if c:
+                    self.cmds.put(c); return errors, on
+                continue
             self.log("waiting_for_clear_view", squares=[e.split(":")[0] for e in errors][:8]); time.sleep(1.5)
 
     def _check_once(self, board, tags, label):
@@ -235,9 +340,15 @@ class UntaggedGame(Game):
             frac = self.square_changed(sq, self._before, self.top_grey())
             self.log("pick_check", square=chess.square_name(sq), mean_change=round(frac, 2), classifier_empty=round(p_empty, 2))
             return frac < PICK_MEAN_DIFF_MIN
-        return float(self.probs(1)[sq][CLS["empty"]]) < 0.5
+        p_empty = float(self.probs(1)[sq][CLS["empty"]])
+        now = self.top_or_none() if self._before is not None else None
+        frac = self.square_changed(sq, self._before, now) if now is not None else 0.0
+        self.log("pick_check", square=chess.square_name(sq), mean_change=round(frac, 2), classifier_empty=round(p_empty, 2))
+        # gone when either sees it: a wrong "gone" is caught by the check after the move (the source is a move square)
+        return p_empty < 0.5 and frac < PICK_MEAN_DIFF_MIN
 
     def execute(self, board, move, legs, tags, ply):
+        self._move_sq = frozenset(move_squares(board, move) | {q for _, x, y in legs for q in (x, y) if q != "slot"})
         for i, (side, a, b) in enumerate(legs):
             tag = tags.get(a)
             if b != "slot" and i > 0 and legs[i - 1][2] == a:          # relay second leg: piece now on the relay square
@@ -245,9 +356,14 @@ class UntaggedGame(Game):
             if tag is None:
                 raise SafetyFault(f"leg {i + 1}: no piece expected on {chess.square_name(a)}")
             want = COLOR_CLS[tag_identity(tag)[0]]; t_end = time.time() + 8.0
-            if self.collect:
-                self._before = self.top_grey()                      # arms at home: reference for the pick check
+            if not self.collect:
+                self.wait_board_clear(self._move_sq)
+            self._before = self.top_or_none()                       # arms at home: reference for the pick check
             while not self.collect and float(self.probs(2)[a][want]) < 0.5:
+                c = self.changes_since_reference() if i == 0 else None
+                if c is not None and c[a] < STATIC_MAX:              # nothing changed there: a classifier doubt
+                    self.log("classifier_doubt_static", squares=[chess.square_name(a)], note="source of the robot move")
+                    break
                 if time.time() > t_end:
                     raise SafetyFault(f"leg {i + 1}: piece on {chess.square_name(a)} not seen")
                 time.sleep(1.0)
@@ -294,9 +410,10 @@ class UntaggedGame(Game):
                     illegal = False
                     self.show(banner="Position restored - your move", banner_color=(0, 140, 0)); self.log("illegal_undone")
                 time.sleep(0.3); continue
-            if info["status"] == "ok":
-                self.show(banner=None)
-                return mv
+            accepted = self.judge_human_move(board, mv, info)
+            if accepted is not None:
+                self.show(banner=None); self.set_reference()
+                return accepted
             if time.time() - since < 4.0:                   # unclear (hand in view, piece in the hand): keep looking
                 time.sleep(0.2); continue
             if not illegal:
@@ -306,6 +423,26 @@ class UntaggedGame(Game):
                 self.log("illegal_move", squares=info["disagree"], status=info["status"], runner_up=info.get("runner_up"))
                 print(f"Board does not match a legal move - check squares {sq} (put the piece back or finish the move)", flush=True)
             time.sleep(0.3)
+
+    def judge_human_move(self, board, mv, info):
+        """The human move to accept, or None. A confident classifier answer is taken as it is. When the classifier
+        doubts some squares ("mismatch") the move is still accepted if those squares did not change in the image
+        since the last confirmed position (a classifier error, not a hand or a misplaced piece), none of them belongs
+        to the move, and the move's own squares did change."""
+        if mv is None:
+            return None
+        if info["status"] == "ok":
+            return mv
+        if info["status"] != "mismatch" or info.get("margin", 0.0) < 2.0:
+            return None
+        c = self.changes_since_reference()
+        if c is None:
+            return None
+        squares = move_squares(board, mv); bad = [chess.parse_square(n) for n in info["disagree"]]
+        if bad and all(q not in squares and c[q] < STATIC_MAX for q in bad) and all(c[q] >= STATIC_MAX for q in squares):
+            self.log("classifier_doubt_static", squares=info["disagree"][:8], note=f"human move {mv.uci()} accepted")
+            return mv
+        return None
 
     def wait_human_move_collect(self, board, engines):
         """Collect mode: the human plays the guide's move (or types another legal move in the terminal). The move is
@@ -382,6 +519,12 @@ class UntaggedGame(Game):
         return mv if info["status"] == "ok" else None
 
     def resync(self, board, tags, pending):
+        b, t, ok = self._resync(board, tags, pending)
+        if ok:
+            self.set_reference()
+        return b, t, ok
+
+    def _resync(self, board, tags, pending):
         p = self.probs(4)
         was_wrong, self._mismatch = getattr(self, "_mismatch", None), None
         if not disagree(occupancy(board), p):

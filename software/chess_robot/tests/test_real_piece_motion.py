@@ -33,7 +33,7 @@ def pose(x, y, z, r):
 @pytest.fixture(scope="module")
 def sim():
     g = Game(Namespace(gripper_test=False, end_effector=None))
-    shutil.rmtree(g.run_dir, ignore_errors=True)
+    g.events.close(); shutil.rmtree(g.run_dir)           # no run folder left behind in .runtime
     if g.tops is None:
         pytest.skip("config has no real-piece heights")
     g.log = lambda *a, **k: None

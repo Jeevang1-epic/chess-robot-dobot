@@ -1,0 +1,135 @@
+"""Untagged game at a busy demo: one stubbornly misread square must not freeze the game, but nothing the robot or the
+human actually moved may ever be excused.
+
+The classifier's answer is judged against the image change since the last confirmed position: a disagreement on a
+square that did not change (and is not part of the move) is a classifier error; anything else is real.
+"""
+import queue
+
+import chess
+import numpy as np
+
+from chess_robot_hardware.untagged_game import STATIC_MAX, UntaggedGame, move_squares
+
+
+def game(changes=None):
+    g = UntaggedGame.__new__(UntaggedGame)
+    g.logs = []; g.log = lambda kind, **kw: g.logs.append(kind)
+    g.show = lambda **kw: None
+    g.cmds = queue.Queue()
+    c = np.zeros(64) if changes is None else changes
+    g.changes_since_reference = lambda: c
+    g.set_reference = lambda: g.logs.append("reference")
+    return g
+
+
+def err(*names):
+    return [f"{n}: expected white, camera sees empty" for n in names]
+
+
+def test_move_squares_include_castling_rook_and_en_passant_pawn():
+    b = chess.Board("r3k2r/8/8/3Pp3/8/8/8/R3K2R w KQkq e6 0 1")
+    assert move_squares(b, chess.Move.from_uci("e1g1")) == {chess.E1, chess.G1, chess.H1, chess.F1}
+    assert move_squares(b, chess.Move.from_uci("e1c1")) == {chess.E1, chess.C1, chess.A1, chess.D1}
+    assert move_squares(b, chess.Move.from_uci("d5e6")) == {chess.D5, chess.E6, chess.E5}
+
+
+def test_static_doubt_is_excused_but_never_on_the_move_squares():
+    c = np.zeros(64); c[chess.E4] = 30.0                          # only e4 changed in the image
+    g = game(c)
+    real, static = g.split_static(err("a2", "e4", "e2"), protected=frozenset({chess.E2, chess.E4}))
+    assert [e[:2] for e in static] == ["a2"]                       # unchanged, not part of the move: classifier error
+    assert sorted(e[:2] for e in real) == ["e2", "e4"]             # move squares always count
+
+
+def test_without_a_reference_nothing_is_excused():
+    g = game(); g.changes_since_reference = lambda: None
+    real, static = g.split_static(err("a2"))
+    assert len(real) == 1 and static == []
+
+
+def test_check_after_a_robot_move_passes_with_a_static_doubt_only():
+    g = game(); g._move_sq = frozenset({chess.E2, chess.E4})
+    g._check_once = lambda board, tags, label: (err("h2"), {})
+    errors, _ = g.check(chess.Board(), {}, "ply01", wait_clear_s=0.0)
+    assert errors == [] and "classifier_doubt_static" in g.logs and "reference" in g.logs
+
+
+def test_check_after_a_robot_move_fails_when_the_move_square_disagrees():
+    g = game(); g._move_sq = frozenset({chess.E2, chess.E4})
+    g._check_once = lambda board, tags, label: (err("e4"), {})      # piece not placed / pick missed
+    errors, _ = g.check(chess.Board(), {}, "ply01", wait_clear_s=0.0)
+    assert [e[:2] for e in errors] == ["e4"]
+
+
+def test_start_check_waits_for_the_operator_to_confirm_a_doubtful_board():
+    g = game(); g.changes_since_reference = lambda: None              # first check of a game: no reference yet
+    g._check_once = lambda board, tags, label: (err("b1"), {})
+    g.cmds.put("ok")
+    errors, _ = g.check(chess.Board(), {}, "start_00", wait_clear_s=0.0)
+    assert errors == [] and "operator_confirmed_board" in g.logs
+
+
+def test_start_check_ends_when_the_operator_types_another_command():
+    g = game(); g.changes_since_reference = lambda: None
+    g._check_once = lambda board, tags, label: (err("b1"), {})
+    g.cmds.put("e")
+    errors, _ = g.check(chess.Board(), {}, "start_00", wait_clear_s=0.0)
+    assert errors and g.cmds.get_nowait() == "e"                     # handed back to the game loop
+
+
+def test_human_move_accepted_despite_a_static_doubt_elsewhere():
+    b = chess.Board(); mv = chess.Move.from_uci("e2e4")
+    c = np.zeros(64); c[chess.E2] = c[chess.E4] = 25.0
+    g = game(c)
+    info = {"status": "mismatch", "margin": 6.0, "disagree": ["h7"]}
+    assert g.judge_human_move(b, mv, info) == mv
+
+
+def test_human_move_refused_when_the_doubtful_square_changed_or_the_move_did_not():
+    b = chess.Board(); mv = chess.Move.from_uci("e2e4"); info = {"status": "mismatch", "margin": 6.0, "disagree": ["h7"]}
+    c = np.zeros(64); c[chess.E2] = c[chess.E4] = 25.0; c[chess.H7] = 2 * STATIC_MAX      # hand / piece really at h7
+    assert game(c).judge_human_move(b, mv, info) is None
+    c = np.zeros(64); c[chess.E2] = 25.0                                                  # to-square unchanged
+    assert game(c).judge_human_move(b, mv, info) is None
+
+
+def test_confident_classifier_answer_is_taken_as_before():
+    b = chess.Board(); mv = chess.Move.from_uci("g8f6")
+    assert game().judge_human_move(b, mv, {"status": "ok", "margin": 9.0, "disagree": []}) == mv
+    assert game().judge_human_move(b, mv, {"status": "ambiguous", "margin": 0.5, "disagree": []}) is None
+
+
+def test_robot_waits_while_something_moves_over_the_board(monkeypatch):
+    import chess_robot_hardware.untagged_game as ug
+    monkeypatch.setattr(ug.time, "sleep", lambda s: None)
+    g = game(); still = np.zeros((576, 576), np.uint8); hand = np.full((576, 576), 90, np.uint8)
+    seq = iter([still, hand, still, hand] + [still] * 40); clock = iter(np.arange(0, 100, 0.25))
+    monkeypatch.setattr(ug.time, "time", lambda: next(clock))
+    g.top_or_none = lambda: still; g.top_grey = lambda: next(seq)
+    g.wait_board_clear(frozenset())
+    assert "waiting_for_clear_board" in g.logs and "board_clear" in g.logs
+
+
+def test_lasting_change_outside_the_move_pauses_the_game(monkeypatch):
+    import pytest
+    import chess_robot_hardware.untagged_game as ug
+    from chess_robot_hardware.safety import SafetyFault
+    monkeypatch.setattr(ug.time, "sleep", lambda s: None)
+    clock = iter(np.arange(0, 1000, 1.0)); monkeypatch.setattr(ug.time, "time", lambda: next(clock))
+    c = np.zeros(64); c[chess.C3] = 40.0                       # someone moved / left something on c3
+    g = game(c); img = np.zeros((576, 576), np.uint8); g.top_or_none = lambda: img; g.top_grey = lambda: img
+    with pytest.raises(SafetyFault, match="c3"):
+        g.wait_board_clear(frozenset({chess.E2, chess.E4}))
+    c2 = np.zeros(64); c2[chess.E4] = 40.0                     # change only on the move's own squares: fine
+    g2 = game(c2); g2.top_or_none = lambda: img; g2.top_grey = lambda: img
+    g2.wait_board_clear(frozenset({chess.E2, chess.E4}))
+
+
+def test_start_of_a_new_game_never_excuses_a_doubt():
+    """The previous game's last picture is not a reference for a new game: a leftover piece looks 'unchanged'."""
+    g = game(np.zeros(64))                                     # a reference exists (previous game), nothing changed
+    g._check_once = lambda board, tags, label: (err("d4"), {})
+    g.cmds.put("e")
+    errors, _ = g.check(chess.Board(), {}, "start_00", wait_clear_s=0.0)
+    assert [e[:2] for e in errors] == ["d4"] and "classifier_doubt_static" not in g.logs
