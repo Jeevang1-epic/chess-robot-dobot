@@ -1,0 +1,298 @@
+"""Camera pose from the chessboard itself (venue set-up, camera stand moved or re-mounted).
+
+The table anchor tags 40-43 give a first estimate of where the board is; the printed board then gives the exact
+pose: the inner corners between empty squares are found in the top-down warp (sub-pixel), and the pose is corrected
+until those corners sit exactly on their known board positions. Corners next to a piece are rejected by a pattern
+test (the four quarters around a corner must alternate dark / light), so this works with the pieces on the board.
+
+  small change (stand drift):     in-plane correction (rotation + shift), the stored tilt / height are kept
+  large change (camera re-mounted): full camera pose (solvePnP) from the board corners
+
+Nothing here moves a robot; the caller decides what to do with the result (accept, keep the old pose, stop).
+"""
+from __future__ import annotations
+
+import math
+
+import cv2
+import numpy as np
+
+from .piece_vision import MARGIN_SQ, PX_PER_SQ, SQ_MM, BoardCamera, rigid_fit_2d
+
+ANCHOR_IDS = (40, 41, 42, 43)
+INNER = [(i, j) for i in range(1, 8) for j in range(1, 8)]      # inner corner between files i-1|i and ranks j-1|j
+COARSE_MAX_MM = 30.0       # the coarse pattern search covers this much error of the first estimate (< 1 square)
+COARSE_APPLY_MM = 6.0      # smaller errors are left to the corner fit (pieces bias the coarse search by ~2-4 mm)
+FIT_OK_RMS_MM = 0.8        # accepted corner residual after the correction
+MIN_CORNERS = 10
+EMPTY_BOARD_CORNERS = 30       # a full camera pose from the corners alone needs them all over the board
+EDGE_CONTINUATION_MAX = 0.45   # pattern beyond the found board edge, relative to on the board (shift by whole squares)
+ANCHOR_AGREE_MM = 20.0         # a visible table marker must be this close to its stored position after the fit
+
+
+def corner_mm(i, j):
+    return -4 * SQ_MM + i * SQ_MM, -4 * SQ_MM + j * SQ_MM
+
+
+def corner_warp_px(i, j):
+    """Pixel-index coordinates (pixel centres at integers) of an inner corner in the top-down warp; warp pixel k
+    covers board coordinates [k, k + 1) / px_per_mm, i.e. its centre is k + 0.5."""
+    return (MARGIN_SQ + i) * PX_PER_SQ - 0.5, (MARGIN_SQ + 8 - j) * PX_PER_SQ - 0.5
+
+
+def is_dark(f, r):
+    """a1 is a dark square."""
+    return (f + r) % 2 == 0
+
+
+# ---------- anchors ----------
+def detect_anchors(frame, det, ids=ANCHOR_IDS) -> dict[int, np.ndarray]:
+    """{tag id: centre pixel} of the table anchors. Also searched in a 2x enlarged copy: small or slightly blurred
+    tags at the image edge are often only decoded there (seen 2026-11-21: tag 40 only at 2x)."""
+    g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    found = {}
+    for scale, im in ((1.0, g), (1.0, cv2.createCLAHE(3.0, (8, 8)).apply(g)),
+                      (2.0, cv2.resize(g, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC))):
+        c, got, _ = det.detectMarkers(im)
+        for cc, i in zip(c or [], [] if got is None else got.ravel()):
+            if int(i) in ids and int(i) not in found:
+                found[int(i)] = cc[0].mean(0) / scale
+    return found
+
+
+def pose_from_anchor_centres(K, dist, anchor_px, anchors_mm, T_guess):
+    """Board->camera pose from >= 3 anchor centres (iterative PnP started from T_guess)."""
+    ids = [k for k in anchor_px if str(k) in anchors_mm]
+    obj = np.array([[anchors_mm[str(k)][0] / 1000, anchors_mm[str(k)][1] / 1000, 0.0] for k in ids])
+    img = np.array([anchor_px[k] for k in ids], float)
+    rvec = cv2.Rodrigues(T_guess[:3, :3])[0]; tvec = T_guess[:3, 3].reshape(3, 1).copy()
+    if len(ids) >= 4:
+        ok, rvec, tvec = cv2.solvePnP(obj, img, K, dist, flags=cv2.SOLVEPNP_IPPE)
+    ok, rvec, tvec = cv2.solvePnP(obj, img, K, dist, rvec, tvec, True, flags=cv2.SOLVEPNP_ITERATIVE)
+    T = np.eye(4); T[:3, :3] = cv2.Rodrigues(rvec)[0]; T[:3, 3] = tvec.ravel()
+    return T
+
+
+# ---------- board pattern ----------
+def _grey(frame):
+    return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+
+
+def coarse_shift_mm(cam: BoardCamera, frame, max_mm=COARSE_MAX_MM):
+    """(dx, dy) mm: how far the printed board appears shifted from where the pose puts it (pattern correlation on a
+    4x reduced top-down image), and the correlation score (1 = perfect)."""
+    w = cam.warp(_grey(frame)).astype(np.float32)
+    f = 4; small = cv2.resize(w, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
+    px = PX_PER_SQ / f; n = small.shape[0]
+    yy, xx = np.mgrid[0:n, 0:n] + 0.5
+    best = (-2.0, 0, 0)
+    r = int(math.ceil(max_mm / SQ_MM * px))
+    for du in range(-r, r + 1):
+        for dv in range(-r, r + 1):
+            fu = (xx - du) / px - MARGIN_SQ; fv = 8 - ((yy - dv) / px - MARGIN_SQ)      # file / rank coordinates
+            inside = (fu > 0.15) & (fu < 7.85) & (fv > 0.15) & (fv < 7.85) & (np.abs(fu - np.round(fu)) > 0.15) & (np.abs(fv - np.round(fv)) > 0.15)
+            pat = np.where((np.floor(fu) + np.floor(fv)) % 2 == 0, -1.0, 1.0)          # dark = -1
+            a = small[inside]; b = pat[inside]
+            if a.size < 100:
+                continue
+            a = a - a.mean(); b = b - b.mean()
+            c = float((a * b).sum() / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9))
+            if c > best[0]:
+                best = (c, du, dv)
+    c, du, dv = best
+    return np.array([du * f / PX_PER_SQ * SQ_MM, -dv * f / PX_PER_SQ * SQ_MM]), c
+
+
+def find_corners(cam: BoardCamera, frame, search_px=14):
+    """Inner corners between four empty squares: [(i, j, warp_uv, image_uv)], found sub-pixel in the top-down warp."""
+    w = cam.warp(_grey(frame)); wf = w.astype(np.float32)
+    mx, my = cam._warp_maps()
+    pred = np.array([corner_warp_px(i, j) for i, j in INNER], np.float32).reshape(-1, 1, 2)
+    ref = cv2.cornerSubPix(wf, pred.copy(), (13, 13), (-1, -1), (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 60, 0.01))
+    ref = cv2.cornerSubPix(wf, ref, (7, 7), (-1, -1), (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.01))
+    out = []
+    for (i, j), p0, p in zip(INNER, pred.reshape(-1, 2), ref.reshape(-1, 2)):
+        if np.hypot(*(p - p0)) > search_px:
+            continue
+        u, v = int(round(p[0])), int(round(p[1])); a, b = 5, 21
+        q = {(i - 1, j - 1): w[v + a:v + b, u - b:u - a], (i, j - 1): w[v + a:v + b, u + a:u + b],
+             (i - 1, j): w[v - b:v - a, u - b:u - a], (i, j): w[v - b:v - a, u + a:u + b]}
+        if any(x.size == 0 for x in q.values()):
+            continue
+        dark = [float(x.mean()) for (f, r), x in q.items() if is_dark(f, r)]
+        light = [float(x.mean()) for (f, r), x in q.items() if not is_dark(f, r)]
+        if max(dark) + 20 > min(light) or max(float(x.std()) for x in q.values()) > 22:
+            continue                                   # a piece, a hand or a shadow at this corner
+        iu = cv2.remap(mx, np.array([[p[0]]], np.float32), np.array([[p[1]]], np.float32), cv2.INTER_LINEAR)[0, 0]
+        iv = cv2.remap(my, np.array([[p[0]]], np.float32), np.array([[p[1]]], np.float32), cv2.INTER_LINEAR)[0, 0]
+        out.append((i, j, p.astype(float), np.array([iu, iv], float)))
+    return out
+
+
+def _measured_mm(warp_uv):
+    s = PX_PER_SQ / SQ_MM; half = (4 + MARGIN_SQ) * SQ_MM
+    return np.array([(warp_uv[0] + 0.5) / s - half, half - (warp_uv[1] + 0.5) / s])
+
+
+def _residuals(cam, frames):
+    """Per-corner board-plane error (mm) of the current pose, corners averaged over the frames."""
+    acc = {}
+    for fr in frames:
+        for i, j, wuv, iuv in find_corners(cam, fr):
+            acc.setdefault((i, j), []).append((wuv, iuv))
+    keep = {k: v for k, v in acc.items() if len(v) * 2 >= len(frames)}
+    meas = {k: _measured_mm(np.mean([x[0] for x in v], 0)) for k, v in keep.items()}
+    img = {k: np.mean([x[1] for x in v], 0) for k, v in keep.items()}
+    return meas, img
+
+
+def _weighted_pose(cam, corner_uv, anchor_px, anchors_mm, prior_rvec, sigma_corner_px=0.7, sigma_anchor_mm=4.0, sigma_prior_deg=3.0):
+    """Full camera pose: the board corners fix the board plane precisely, the table markers (spread around the board,
+    placed by hand to a few mm) fix the tilt, a weak prior on the previous orientation avoids the mirrored solution.
+    The board corners alone (a band of 3-5 ranks between the pieces) cannot determine the tilt."""
+    import scipy.optimize as so
+    oc = np.array([[*corner_mm(*k), 0.0] for k in sorted(corner_uv)]) / 1000.0
+    uc = np.array([corner_uv[k] for k in sorted(corner_uv)], float)
+    ids = sorted(anchor_px or {})
+    oa = np.array([[anchors_mm[str(k)][0], anchors_mm[str(k)][1], 0.0] for k in ids]).reshape(-1, 3) / 1000.0
+    ua = np.array([anchor_px[k] for k in ids], float).reshape(-1, 2)
+    px_per_mm = cam.K[0, 0] / (np.linalg.norm(cam.T[:3, 3]) * 1000.0)
+    sa = sigma_anchor_mm * px_per_mm; sr = math.radians(sigma_prior_deg)
+
+    def res(x):
+        rv, tv = x[:3], x[3:]
+        pc = cv2.projectPoints(oc, rv, tv, cam.K, cam.dist)[0].reshape(-1, 2) - uc
+        pa = (cv2.projectPoints(oa, rv, tv, cam.K, cam.dist)[0].reshape(-1, 2) - ua) if len(ids) else np.zeros((0, 2))
+        return np.concatenate([pc.ravel() / sigma_corner_px, pa.ravel() / sa, (rv - prior_rvec) / sr])
+    x0 = np.concatenate([cv2.Rodrigues(cam.T[:3, :3])[0].ravel(), cam.T[:3, 3]])
+    sol = so.least_squares(res, x0, x_scale=np.array([0.01, 0.01, 0.01, 0.01, 0.01, 0.01]))
+    T = np.eye(4); T[:3, :3] = cv2.Rodrigues(sol.x[:3])[0]; T[:3, 3] = sol.x[3:]
+    return T
+
+
+def edge_continuation(cam: BoardCamera, frame):
+    """How strongly the checker pattern seems to continue beyond the board edge (0 = it stops at the edge, ~1 = it
+    continues as on the board). A checkerboard repeats every two squares, so a pose shifted by whole squares fits
+    the inner corners just as well; but then real squares appear outside the predicted board edge."""
+    w = cam.warp(_grey(frame)).astype(np.float32); P = PX_PER_SQ; m = int(MARGIN_SQ * P)
+    inside, outside = [], []
+    for side in ("top", "bottom", "left", "right"):
+        vin, vout = [], []
+        for k in range(1, 7):                        # skip the corner squares (anchor tags sit near the corners)
+            a = m + k * P + 8; b = a + P - 16
+            if side == "top":
+                vin.append(w[m + 8:m + P - 8, a:b].mean()); vout.append(w[6:m - 6, a:b].mean())
+            elif side == "bottom":
+                vin.append(w[m + 7 * P + 8:m + 8 * P - 8, a:b].mean()); vout.append(w[m + 8 * P + 6:2 * m + 8 * P - 6, a:b].mean())
+            elif side == "left":
+                vin.append(w[a:b, m + 8:m + P - 8].mean()); vout.append(w[a:b, 6:m - 6].mean())
+            else:
+                vin.append(w[a:b, m + 7 * P + 8:m + 8 * P - 8].mean()); vout.append(w[a:b, m + 8 * P + 6:2 * m + 8 * P - 6].mean())
+        inside.append(np.mean(np.abs(np.diff(vin)))); outside.append(np.mean(np.abs(np.diff(vout))))
+    # edge ranks / files may hold pieces: use the strongest inside alternation as the reference
+    return float(max(outside) / (max(inside) + 1e-6))
+
+
+def _spread_mm2(pts):
+    """Area (mm^2) of the triangle with the largest area among the points (0 for collinear / fewer than 3)."""
+    import itertools
+    best = 0.0
+    for a, b, c in itertools.combinations([np.asarray(p, float) for p in pts], 3):
+        best = max(best, abs(float(np.cross(b - a, c - a))) / 2.0)
+    return best
+
+
+def anchor_errors_mm(cam: BoardCamera, anchor_px, anchors_mm):
+    """{tag: distance (mm) between where the camera sees the marker and its stored board position}."""
+    return {k: round(float(np.linalg.norm(cam.ray(uv, 0.0) - np.array(anchors_mm[str(k)]))), 1)
+            for k, uv in (anchor_px or {}).items() if str(k) in (anchors_mm or {})}
+
+
+def register(frames, cam: BoardCamera, *, anchor_px=None, anchors_mm=None, full_pose_allowed=True, log=None):
+    """Correct cam.T on the board pattern. Returns a report dict; cam.T is changed only when "ok" is True.
+    anchor_px: {tag: centre pixel} of the table markers in these frames (needed only when the camera's tilt or
+    height changed)."""
+    log = log or (lambda *a, **k: None)
+    T0 = cam.T.copy(); rep = {"ok": False}; prior_rvec = cv2.Rodrigues(T0[:3, :3])[0].ravel()
+    shift, score = coarse_shift_mm(cam, frames[0])
+    rep["coarse_shift_mm"] = [round(float(v), 1) for v in shift]; rep["pattern_score"] = round(score, 3)
+    if score < 0.35:
+        rep["reason"] = f"board pattern not found (score {score:.2f})"; rep["kind"] = "no_board"; return rep
+    if np.linalg.norm(shift) >= COARSE_APPLY_MM:
+        cam.correct_drift(0.0, -shift)
+    def board_rms():
+        meas, img = _residuals(cam, frames); keys = sorted(meas)
+        if not keys:
+            return float("inf"), meas, img, keys
+        e = np.linalg.norm(np.array([meas[k] for k in keys]) - np.array([corner_mm(*k) for k in keys]), axis=1)
+        return float(np.sqrt(np.mean(e ** 2))), meas, img, keys
+
+    # 1) in-plane: rotation + shift of the board, the stored tilt / height kept (camera stand drift)
+    mode = "in-plane"
+    for it in range(8):
+        rms, meas, img, keys = board_rms()
+        if len(keys) < MIN_CORNERS:
+            cam.T = T0; cam._maps = None
+            rep["reason"] = f"only {len(keys)} clean board corners visible (need {MIN_CORNERS})"; rep["kind"] = "no_board"; return rep
+        th, t = rigid_fit_2d(np.array([meas[k] for k in keys]), np.array([corner_mm(*k) for k in keys]))
+        if abs(th) < 1e-5 and np.linalg.norm(t) < 0.03:
+            break
+        cam.correct_drift(th, t)
+    # 2) full camera pose, only when it is well determined: corners all over an (almost) empty board, or >= 3 table
+    #    markers spread around the board (the corner band between the pieces alone cannot fix the tilt)
+    rms, meas, img, keys = board_rms()
+    used = {k: v for k, v in (anchor_px or {}).items() if anchors_mm and str(k) in anchors_mm}
+    rows = len({k[1] for k in keys}); cols = len({k[0] for k in keys})
+    spread = len(keys) >= EMPTY_BOARD_CORNERS and rows >= 6 and cols >= 6     # (nearly) empty board
+    markers = len(used) >= 3 and _spread_mm2([anchors_mm[str(k)] for k in used]) > 150.0 ** 2
+    if full_pose_allowed and (spread or (rms > FIT_OK_RMS_MM and markers)):
+        T_in, rms_in = cam.T.copy(), rms
+        for it in range(6):
+            T = _weighted_pose(cam, {k: img[k] for k in keys}, used, anchors_mm, prior_rvec,
+                               sigma_prior_deg=15.0 if spread else 3.0)
+            moved = np.linalg.norm(T[:3, 3] - cam.T[:3, 3]) * 1000
+            cam.T = T; cam._maps = None
+            rms, meas, img, keys = board_rms()
+            if moved < 0.05 or len(keys) < MIN_CORNERS:
+                break
+        if len(keys) >= MIN_CORNERS and rms < rms_in:
+            mode = "full pose"
+            rep["full_pose_from"] = "board corners" + (f" + {len(used)} markers" if used else "")
+        else:
+            cam.T = T_in; cam._maps = None
+    elif rms > FIT_OK_RMS_MM:
+        cam.T = T0; cam._maps = None
+        rep["reason"] = (f"the camera's tilt or height changed (board fit {rms:.2f} mm after the in-plane correction): with "
+                         f"pieces on the board this needs at least 3 of the table markers 40-43 in view (saw {sorted(used)}), "
+                         "or run the set-up with the EMPTY board")
+        rep["kind"] = "camera_changed"; return rep
+    meas, img = _residuals(cam, frames); keys = sorted(meas)
+    if len(keys) < MIN_CORNERS:
+        cam.T = T0; cam._maps = None
+        rep["reason"] = f"only {len(keys)} clean board corners after the correction"; rep["kind"] = "no_board"; return rep
+    err = np.linalg.norm(np.array([meas[k] for k in keys]) - np.array([corner_mm(*k) for k in keys]), axis=1)
+    rms, worst = float(np.sqrt(np.mean(err ** 2))), float(err.max())
+    rows = len({k[1] for k in keys}); cols = len({k[0] for k in keys})
+    rep.update(mode=mode, corners=len(keys), rows=rows, cols=cols, rms_mm=round(rms, 2), max_mm=round(worst, 2))
+    # how much the pose changed where it matters: the board corners and 80 mm above them (cup height)
+    probe = np.array([[x, y, z] for x in (-122.0, 122.0) for y in (-122.0, 122.0) for z in (0.0, 80.0)])
+    c0 = BoardCamera(cam.K, cam.dist, T0, cam.wh, (cam.wh[0], cam.wh[1])); c0.K = cam.K
+    moved = [float(np.linalg.norm(c0.ray(cam.project([p])[0], p[2]) - p[:2])) for p in probe]
+    rep["change_mm"] = round(max(moved), 1)
+    if anchor_px:
+        rep["anchor_error_mm"] = anchor_errors_mm(cam, anchor_px, anchors_mm)
+    if rms > FIT_OK_RMS_MM or rows < 2 or cols < 4:
+        cam.T = T0; cam._maps = None
+        rep["reason"] = f"board fit not good enough (rms {rms:.2f} mm, {len(keys)} corners in {rows} rows)"; rep["kind"] = "camera_changed"; return rep
+    cont = edge_continuation(cam, frames[0]); rep["edge_continuation"] = round(cont, 2)
+    if cont > EDGE_CONTINUATION_MAX:
+        cam.T = T0; cam._maps = None
+        rep["reason"] = ("the board was matched shifted by whole squares (the pattern continues beyond the found edge): "
+                         "the first estimate was too far off - make the table markers 40-43 visible"); rep["kind"] = "inconsistent"; return rep
+    bad = {k: v for k, v in rep.get("anchor_error_mm", {}).items() if v > ANCHOR_AGREE_MM}
+    if bad:
+        cam.T = T0; cam._maps = None
+        rep["reason"] = (f"table marker(s) {sorted(bad)} are {max(bad.values()):.0f} mm away from where the board says: a marker "
+                         "was moved, or the board was matched shifted / turned - put the markers at their marks"); rep["kind"] = "inconsistent"; return rep
+    rep["ok"] = True
+    return rep

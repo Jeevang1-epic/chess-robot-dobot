@@ -292,32 +292,68 @@ class Game(Demo):
                  j1_offset_deg=round(arm.c["yaw"] - old["yaw"], 2), sweep_radial_mm=radial)
 
     # ---------- camera drift ----------
-    def correct_camera(self, frames=6):
-        """The camera stand drifts a few mm (seen 2026-11-16/17). Re-anchor the camera pose on the table corner
-        markers 40-43 (known board positions) so pieces, squares and arms stay in the same physical frame."""
-        ref = self.cfg.get("board_anchors_mm") or {}
-        seen = {}
-        for _ in range(frames):
-            g = cv2.cvtColor(self.vision.grab(), cv2.COLOR_BGR2GRAY)
-            for im in (g, cv2.createCLAHE(3.0, (8, 8)).apply(g)):
-                c, ids, _ = self.vision.det.detectMarkers(im)
-                for cc, i in zip(c or [], [] if ids is None else ids.ravel()):
-                    if str(int(i)) in ref:
-                        seen.setdefault(str(int(i)), []).append(self.vision.ray(cc[0].mean(0), 0.0))
-        use = sorted(k for k, v in seen.items() if len(v) >= 3)
-        if not use:
-            self.log("camera_anchors_not_seen", note="stored camera pose used; hover correction still applies")
-            return None
-        meas = [np.median(np.array(seen[k]), axis=0) for k in use]
-        th, t = rigid_fit_2d(meas, [ref[k] for k in use])
-        if np.linalg.norm(t) > 40.0 or abs(math.degrees(th)) > 3.0:
-            raise SafetyFault(f"camera moved {np.linalg.norm(t):.0f} mm / {math.degrees(th):.1f} deg: fix the camera mount, then re-register")
-        C = np.eye(4); C[:2, :2] = [[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]]; C[:2, 3] = t / 1000.0
-        T = self.vision.T @ np.linalg.inv(C)
+    def correct_camera(self, frames=6, wait_s=12.0, full_pose=False):
+        """Register the camera on the printed board at every start (camera stand drift, new venue). The table markers
+        40-43 give the first estimate and confirm the result (a checkerboard repeats every two squares, so the board
+        alone cannot exclude a match whole squares off); the inner board corners give the exact pose
+        (board_registration). Returns the registration report; stops when the camera cannot be trusted.
+        full_pose: the camera may have been re-mounted (set-up with the empty board)."""
+        from .board_registration import _spread_mm2, detect_anchors, pose_from_anchor_centres, register
+        from .piece_vision import BoardCamera
+        ref = {str(k): v for k, v in (self.cfg.get("board_anchors_mm") or {}).items()}
+        intr = json.loads((REPO / self.cfg["intrinsics_path"]).read_text())
+        t_end = time.time() + wait_s; waited = False
+        while True:
+            grabbed = [self.vision.grab() for _ in range(frames)]
+            seen = {}
+            for fr in grabbed[:3]:
+                for tag, uv in detect_anchors(fr, self.vision.det).items():
+                    if str(tag) in ref:
+                        seen.setdefault(tag, []).append(uv)
+            anchor_px = {k: np.median(np.array(v), axis=0) for k, v in seen.items() if len(v) >= 2}
+            if anchor_px or time.time() > t_end:
+                break
+            if not waited:
+                print("Waiting for a table marker 40-43 to be visible (hands / cables / arms off the markers)...", flush=True)
+                self.log("camera_markers_not_seen"); waited = True
+            time.sleep(1.0)
+        if not anchor_px:
+            raise SafetyFault("none of the table markers 40-43 is visible: uncover them (hands, cables, an arm) so the "
+                              "camera position can be checked, then start again")
+        wh = (grabbed[0].shape[1], grabbed[0].shape[0])
+        cam = BoardCamera(intr["camera_matrix_K"], intr["distortion_coeffs"], self.vision.T, wh,
+                          tuple(intr.get("resolution_wh", (2592, 1944))))
+        # first estimate: a small move of the stand keeps the precisely calibrated tilt (only the drift is corrected);
+        # a re-mounted camera takes its pose from >= 3 markers (hand-placed: a few mm, refined on the board below)
+        th, t = rigid_fit_2d([cam.ray(uv, 0.0) for uv in anchor_px.values()], [ref[str(k)] for k in anchor_px])
+        if np.linalg.norm(t) <= 40.0 and abs(math.degrees(th)) <= 3.0:
+            cam.correct_drift(th, t); how = f"stored pose re-anchored on markers {sorted(anchor_px)}"
+        elif len(anchor_px) >= 3 and _spread_mm2([ref[str(k)] for k in anchor_px]) > 150.0 ** 2:
+            cam.T = pose_from_anchor_centres(cam.K, cam.dist, anchor_px, ref, cam.T); cam._maps = None
+            how = f"pose from markers {sorted(anchor_px)} (camera moved {np.linalg.norm(t):.0f} mm)"
+        else:
+            raise SafetyFault(f"camera moved {np.linalg.norm(t):.0f} mm / {math.degrees(th):.1f} deg and only markers "
+                              f"{sorted(anchor_px)} are visible: make all 4 markers 40-43 visible and run the set-up")
+        T_markers = cam.T.copy()
+        rep = register(grabbed, cam, anchor_px=anchor_px, anchors_mm=ref, full_pose_allowed=True)
+        rep["first_estimate"] = how
+        self.log("camera_registration", **{k: v for k, v in rep.items()})
+        if rep["ok"]:
+            T = cam.T
+        elif rep.get("kind") == "no_board" and not full_pose:
+            # the board could not be read (pieces / an arm / a hand over it): the markers alone, as before, if the
+            # camera only drifted a little
+            c0 = BoardCamera(intr["camera_matrix_K"], intr["distortion_coeffs"], self.vision.T, wh, tuple(intr.get("resolution_wh", (2592, 1944))))
+            th, t = rigid_fit_2d([c0.ray(uv, 0.0) for uv in anchor_px.values()], [ref[str(k)] for k in anchor_px])
+            if np.linalg.norm(t) > 40.0 or abs(math.degrees(th)) > 3.0:
+                raise SafetyFault(f"the board could not be read ({rep['reason']}) and the camera moved {np.linalg.norm(t):.0f} mm: "
+                                  "clear the view of the board and start again (or run the set-up)")
+            T = T_markers
+            print(f"WARNING: board not read for the camera check ({rep['reason']}); using the table markers only", flush=True)
+        else:
+            raise SafetyFault(f"camera check failed: {rep['reason']}")
         self.vision.T = T; self.cam.geometry.T = T
-        self.log("camera_drift_corrected", anchors=[int(k) for k in use], dx_mm=round(float(t[0]), 1),
-                 dy_mm=round(float(t[1]), 1), rot_deg=round(math.degrees(th), 2))
-        return th, t
+        return rep
 
     # ---------- board state ----------
     def scan(self):
@@ -702,6 +738,167 @@ class Game(Demo):
                  yaw=round(arm.c["yaw"], 2), tool=round(arm.c["tool"], 1), max_point_error_mm=round(float(err.max()), 2)
                  )
 
+    # ---------- venue set-up ----------
+    BASE_DIST_MM = (295.0, 309.0)      # base axis distance from the board centre: all 64 squares, >= 7 shared (sim)
+    BASE_LATERAL_MM = 15.0
+
+    def coverage(self):
+        """{'right': set, 'left': set, 'shared': set, 'unreachable': set} of squares for the current calibration."""
+        r = {s: {q for q in chess.SQUARES if self.can(s, q)} for s in ("right", "left")}
+        return {**r, "shared": r["right"] & r["left"], "unreachable": set(chess.SQUARES) - r["right"] - r["left"]}
+
+    def placement_advice(self):
+        """Lines telling the operator how to move a Dobot base so both arms cover the board with hand-over squares."""
+        out = []
+        for side in ("right", "left"):
+            ax = self.arms[side].c["axis"]; name = self.arms[side].c["name"]
+            dist = -ax[1] if side == "right" else ax[1]; lo, hi = self.BASE_DIST_MM
+            if dist < lo:
+                out.append(f"{name}: base is {dist - 139.5:.0f} mm from the board edge - move it {lo + 7 - dist:.0f} mm AWAY from the board")
+            elif dist > hi:
+                out.append(f"{name}: base is {dist - 139.5:.0f} mm from the board edge - move it {dist - (hi - 7):.0f} mm CLOSER to the board")
+            if abs(ax[0]) > self.BASE_LATERAL_MM:
+                toward = "h-file" if ax[0] < 0 else "a-file"
+                out.append(f"{name}: base is {abs(ax[0]):.0f} mm off the board centre line - slide it {abs(ax[0]):.0f} mm toward the {toward} side")
+        return out
+
+    def light_report(self, frame):
+        """Median grey of the light and dark squares of the board (warp at board level) and a verdict."""
+        from .piece_vision import BoardCamera
+        intr = json.loads((REPO / self.cfg["intrinsics_path"]).read_text())
+        bc = BoardCamera(intr["camera_matrix_K"], intr["distortion_coeffs"], self.vision.T, (frame.shape[1], frame.shape[0]),
+                         tuple(intr.get("resolution_wh", (2592, 1944))))
+        w = cv2.cvtColor(bc.warp(frame), cv2.COLOR_BGR2GRAY).astype(float); P, m = 64, 32; light, dark = [], []
+        for f in range(8):
+            for r in range(8):
+                c = w[m + (7 - r) * P + 16:m + (8 - r) * P - 16, m + f * P + 16:m + (f + 1) * P - 16]
+                (dark if (f + r) % 2 == 0 else light).append(float(np.median(c)))
+        L, D = float(np.median(light)), float(np.median(dark))
+        if L < 60:
+            verdict = "TOO DARK: more light on the board"
+        elif L > 235:
+            verdict = "TOO BRIGHT / glare: less direct light"
+        elif L - D < 40:
+            verdict = "LOW CONTRAST: avoid glare and shadows on the board"
+        else:
+            verdict = "OK"
+        return {"light": L, "dark": D, "verdict": verdict}
+
+    LIGHT_TARGET = 90.0                # light squares, grey 0-255, as in the training images (lab, 10 ms exposure)
+    LIGHT_OK = (70.0, 115.0)
+
+    def set_exposure(self, us):
+        """Exposure of the running camera (Hikrobot MVS); True when the camera accepted it."""
+        handle = getattr(getattr(self.cam, "cap", None), "_cam", None)
+        if handle is None:
+            return False
+        try:
+            return handle.MV_CC_SetFloatValue("ExposureTime", float(us)) == 0
+        except Exception:
+            return False
+
+    def adjust_exposure(self):
+        """Bring the board to the brightness the classifier was trained on (venue light differs from the lab)."""
+        us = float(self.cfg.get("camera_exposure_us", 10000.0))
+        light = self.light_report(self.vision.grab())
+        for _ in range(4):
+            if self.LIGHT_OK[0] <= light["light"] <= self.LIGHT_OK[1] or light["light"] < 1:
+                break
+            new = float(np.clip(us * self.LIGHT_TARGET / light["light"], 1000.0, 60000.0))
+            if abs(new - us) < 100 or not self.set_exposure(new):
+                break
+            us = new; time.sleep(1.0); light = self.light_report(self.vision.grab())
+        if us != float(self.cfg.get("camera_exposure_us", 10000.0)):
+            self.cfg["camera_exposure_us"] = round(us); self.log("exposure_set", exposure_us=round(us), light=round(light["light"]))
+        return us, light
+
+    def venue_setup(self, stale, ups):
+        """Camera registration on the empty board, robot calibration, coverage report (run once after setting up)."""
+        def ask(text):
+            print("\n" + text, flush=True)
+            self.show(title="SET-UP", lines=[text[:58]])
+            return input("Press Enter (or type q to stop): ").strip().lower()
+
+        print("=== Chess robot set-up ===", flush=True)
+        a1 = ask("1/4  Take ALL pieces off the board (empty board). Make the 4 markers 40-43 visible, hands away.\n"
+                 "     (only a Dobot base was moved and the camera was not touched? type s to skip this step)")
+        if a1 == "q":
+            return
+        if a1 == "s":
+            self.correct_camera()                          # the saved camera pose, checked on the board as at every start
+            return self.venue_setup_robots(ups)
+        while True:
+            try:
+                rep = self.correct_camera(full_pose=True)
+                break
+            except SafetyFault as exc:
+                print(f"Camera check failed: {exc}", flush=True)
+                if ask("Fix it (markers visible, board empty, nothing over the board), then try again.") == "q":
+                    return
+        print(f"Camera registered on the board: {rep.get('mode')}, {rep.get('corners')} corners, fit {rep.get('rms_mm')} mm, "
+              f"changed {rep.get('change_mm')} mm", flush=True)
+        if rep.get("mode") != "full pose":
+            print("  (not all of the board was visible: for a re-mounted camera run the set-up with the board EMPTY)", flush=True)
+        from .board_registration import detect_anchors
+        fr = self.vision.grab(); seen = detect_anchors(fr, self.vision.det)
+        geo = self.cam.geometry; anchors = {str(k): v for k, v in (self.cfg.get("board_anchors_mm") or {}).items()}
+        for tag, uv in seen.items():
+            if str(tag) in anchors:
+                anchors[str(tag)] = [round(float(v), 2) for v in geo.ray(uv, 0.0)]
+        missing = sorted(set(anchors) - {str(t) for t in seen})
+        self.cfg.setdefault("history", []).append({
+            "time": datetime.now().isoformat(timespec="seconds"), "method": "venue_setup_camera",
+            "old_camera_T_board": self.cfg["camera_T_board"], "old_board_anchors_mm": self.cfg.get("board_anchors_mm"),
+            "registration": {k: v for k, v in rep.items()}})
+        self.cfg["camera_T_board"] = np.asarray(self.vision.T).tolist(); self.cfg["board_anchors_mm"] = anchors
+        CFG_PATH.write_text(json.dumps(self.cfg, indent=2))
+        print(f"Saved the camera pose and the positions of markers {sorted(str(t) for t in seen)}"
+              + (f" (not seen, kept as before: {missing})" if missing else ""), flush=True)
+        us, light = self.adjust_exposure()
+        CFG_PATH.write_text(json.dumps(self.cfg, indent=2))
+        print(f"Lighting: light squares {light['light']:.0f}, dark squares {light['dark']:.0f} (grey 0-255, target ~{self.LIGHT_TARGET:.0f}) "
+              f"at exposure {us / 1000:.1f} ms: {light['verdict']}", flush=True)
+        if not self.LIGHT_OK[0] <= light["light"] <= self.LIGHT_OK[1]:
+            print("  The light could not be matched to the training images: avoid direct spotlights / glare on the board; the "
+                  "camera may misread pieces - record a few positions (-Collect) and run venue-train", flush=True)
+        if ask("2/4  Put all 32 pieces on their start squares (White on the COM6 side). Hands away.") == "q":
+            return
+        return self.venue_setup_robots(ups)
+
+    def venue_setup_robots(self, ups):
+        """Set-up steps 3-4: both arms calibrated against the camera, coverage report, start position read."""
+        if input("3/4  Both arms will now move (calibration, about 2 minutes). Type GO and press Enter: ").strip().upper() != "GO":
+            return
+        for side in ("right", "left"):
+            self.show(title=f"Calibrating {self.arms[side].c['name']} (camera sweep)")
+            self.recalibrate(side, ups[side], rebooted=True)
+        for side in ("right", "left"):
+            self.calibrate_board(side)
+        cov = self.coverage()
+        print("\n4/4  Result", flush=True)
+        for side in ("right", "left"):
+            a = self.arms[side].c; dist = -a["axis"][1] if side == "right" else a["axis"][1]
+            print(f"  {a['name']}: base {dist - 139.5:.0f} mm from the board edge, {a['axis'][0]:+.0f} mm sideways; "
+                  f"reaches {len(cov[side])} squares; board fit {a.get('board_fit_rms_mm', 0):.1f} mm", flush=True)
+        print(f"  shared squares (hand-over): {len(cov['shared'])}; unreachable: {len(cov['unreachable'])} "
+              f"{' '.join(sorted(chess.square_name(q) for q in cov['unreachable']))}", flush=True)
+        advice = self.placement_advice()
+        for line in advice:
+            print("  MOVE: " + line, flush=True)
+        if advice or cov["unreachable"] or not cov["shared"]:
+            print("  -> move the base(s) as above (the 12 V can stay on), then run the set-up again.", flush=True)
+        else:
+            print("  Placement OK.", flush=True)
+        if hasattr(self, "probs"):
+            errors, _ = self.check(chess.Board(), start_tags(), "setup_start")
+            if errors:
+                print(f"  Camera reads the start position: {len(errors)} squares wrong ({', '.join(e.split(':')[0] for e in errors[:10])}): "
+                      "record a few positions with  play -Guide -Collect  and retrain (venue-train)", flush=True)
+            else:
+                print("  Camera reads the start position: OK (all 64 squares)", flush=True)
+        self.log("setup_done", coverage={k: len(v) for k, v in cov.items()}, advice=advice)
+        print("\nSet-up finished. Start a game with:   .\\run-chess.ps1 play -Guide -NewGame", flush=True)
+
     # ---------- two-finger gripper bench test (no arm motion) ----------
     def gripper_test(self):
         print("Gripper test: each arm opens, closes, opens and switches the gripper off. The arms do not move.", flush=True)
@@ -881,6 +1078,8 @@ class Game(Demo):
         self.vision = LiveVision(self.cfg, self.cam)
         self.vision.tag_h = dict(self.tag_top)          # real pieces: each tag at its piece's height (empty for cubes)
         self.show(title="Chess Robot - starting", lines=["checking arms and board..."])
+        if getattr(a, "setup", False):
+            self.venue_setup(stale, ups); return
         self.correct_camera()
         sf = a.stockfish or find_stockfish()
         engines = {}
@@ -927,11 +1126,21 @@ class Game(Demo):
                 outcome = self.run_game(board, tags, game, node, engines, names, human_color)
                 if outcome != "restart":
                     break
-                print("NEW GAME: put all 32 pieces on their start squares (the robots wait for it)", flush=True)
+                print("NEW GAME: put all 32 pieces on their start squares (the robots wait for it; type OK if the board "
+                      "is set up but not recognised)", flush=True)
                 self.show(title="RESTART - set up the start position", banner="Set up the start position", banner_color=(0, 140, 255))
+                import queue as _queue
                 while True:
                     if self.compare(self.scan_union(), start_tags())[0]:
                         break
+                    try:
+                        c = self.cmds.get_nowait()
+                    except _queue.Empty:
+                        c = None
+                    if c and c.strip().lower() in ("ok", "y", "yes"):
+                        self.log("operator_confirmed_start_position"); break      # the start check below still runs
+                    if c:
+                        self.cmds.put(c)
                     if self.poll_commands() == "end":
                         return
                     time.sleep(1.0)
@@ -1103,6 +1312,8 @@ def main() -> int:
                     help="Pieces without AprilTags: the camera classifies every square (empty / white / black) and the game "
                          "tracks which piece is where from the moves (table anchor tags 40-43 are still used)")
     ap.add_argument("--classifier", default=None, help="--no-tags: square classifier (default .runtime/piece_model/latest.pt)")
+    ap.add_argument("--setup", action="store_true",
+                    help="Venue set-up: camera registration on the empty board, both arms calibrated, coverage report")
     ap.add_argument("--collect", action="store_true",
                     help="--no-tags dual game that records labelled real-piece frames for the classifier (classifier only "
                          "logged; picks confirmed by the camera image change; stops at the first problem)")

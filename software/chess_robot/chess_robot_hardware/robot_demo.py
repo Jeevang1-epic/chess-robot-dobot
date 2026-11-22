@@ -59,7 +59,8 @@ def open_camera_with_retry(cfg, attempts=10):
     last = None
     for attempt in range(attempts):
         try:
-            cap = MvsIndustrialCameraCapture(serial_number=cfg["camera_serial"], exposure_time_us=10000.0)
+            cap = MvsIndustrialCameraCapture(serial_number=cfg["camera_serial"],
+                                             exposure_time_us=float(cfg.get("camera_exposure_us", 10000.0)))
             ok, _ = cap.read()
             if ok:
                 cam = getattr(cap, "_cam", None)

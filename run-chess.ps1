@@ -16,6 +16,11 @@
                      the camera square classifier reads your moves. -Guide shows a suggested move for you,
                      -NewGame starts from the start position (otherwise the saved game continues),
                      -RobotSkill 0-20 sets the robot's strength (default 8). Same as: robot-game -NoTags -Human
+    setup            Run once at a new place (venue) or after moving the camera / a Dobot base: registers the camera
+                     on the EMPTY board, saves it, checks the light, calibrates both arms (they move) and reports
+                     which squares the arms reach and how to move a base if needed.
+    venue-train      Retrain the square classifier on everything recorded so far (incl. new -Collect games),
+                     ~15 minutes on the GPU; the game uses the new model at the next start.
     autonomous-game  Physical two-arm game. Fails closed and prints the missing items until every
                      calibration / commissioning gate is passed and the physical executor is enabled.
 
@@ -28,11 +33,13 @@
   powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 supervised-test -Arm right
   powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 play -NewGame
   powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 play -Guide -NewGame
+  powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 setup
+  powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 venue-train
 #>
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo", "robot-game", "play")]
+    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo", "robot-game", "play", "setup", "venue-train")]
     [string]$Mode = "doctor",
     [string]$Python = "",
     [string]$Stockfish = "",
@@ -76,6 +83,22 @@ $ErrorActionPreference = "Stop"
 if ($Mode -eq "play") {
     # human vs robot with real pieces, no AprilTags (the production mode): COM6 = White robot, you = Black
     $Mode = "robot-game"; $NoTags = [switch]$true; $Human = [switch]$true
+}
+$Setup = $false
+if ($Mode -eq "setup") {
+    $Mode = "robot-game"; $NoTags = [switch]$true; $Human = [switch]$true; $Setup = $true
+}
+if ($Mode -eq "venue-train") {
+    # dataset from every recording (skips the ones already built), then fine-tune the current model on all of it
+    $TrainPy = Join-Path $PSScriptRoot ".runtime\train-venv\Scripts\python.exe"
+    $SysPy = "C:\Python314\python.exe"; if (-not (Test-Path $SysPy)) { $SysPy = $TrainPy }
+    $Tools = Join-Path $PSScriptRoot "software\chess_robot\tools"
+    $Model = Join-Path $PSScriptRoot ".runtime\piece_model\latest.pt"
+    & $SysPy (Join-Path $Tools "build_piece_dataset.py") --skip-existing
+    if ($LASTEXITCODE -ne 0) { throw "dataset build failed" }
+    & $TrainPy (Join-Path $Tools "train_piece_classifier.py") --init $Model --epochs 25 --patience 0 --real-weight 10 `
+        --val-runs robot_20261121_132946 robot_20261121_132728   # held out: real start positions; every newer recording trains
+    exit $LASTEXITCODE
 }
 $Repo = $PSScriptRoot
 $Pkg = Join-Path $Repo "software\chess_robot"
@@ -260,6 +283,7 @@ switch ($Mode) {
         if ($NoTags) {
             $a += "--no-tags"
             if ($Collect) { $a += "--collect" }
+            if ($Setup) { $a += "--setup" }
             # the square classifier needs torch + torchvision: the GPU environment, unless -Python was given
             $venvPy = Join-Path $Runtime "so101-venv\Scripts\python.exe"
             if (-not $Python -and (Test-Path $venvPy)) { $GamePy = $venvPy }
