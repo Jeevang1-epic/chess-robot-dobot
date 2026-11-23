@@ -42,7 +42,8 @@ SLOTS = {"right": [(-185.0, -140.0), (185.0, -140.0), (-185.0, -105.0), (185.0, 
          "left": [(-185.0, 140.0), (185.0, 140.0), (-185.0, 105.0), (185.0, 105.0), (-185.0, 70.0), (185.0, 70.0),
                   (-185.0, 175.0), (185.0, 175.0)]}
 ON_BOARD_MM = 150.0
-CAPTURE_MARGIN_CP = 50      # take a reachable capture that full-strength analysis rates >= 0.5 pawn better
+J1_ZERO_SEARCH_DEG = 45.0   # J1 zero after a power cycle: -10 deg on 2026-11-21, +33 deg on 2026-11-23
+CAPTURE_MARGIN_CP = 50     # take a reachable capture that full-strength analysis rates >= 0.5 pawn better
 
 
 PIECE_NAMES = {chess.PAWN: "pawn", chess.KNIGHT: "knight", chess.BISHOP: "bishop", chess.ROOK: "rook",
@@ -130,6 +131,7 @@ class Game(Demo):
             raise SafetyFault("real pieces (piece_top_mm) are supported with the suction cup only")
         self.tag_top = {t: self.tops[tag_identity(t)[1]] for t in range(100, 132)}
         extra = float((self.cfg.get("reach_depth") or {}).get("max_mm", 0.0))      # deepest reach correction (retry incl.)
+        extra += max([0.0] + [float(v) for k, v in (self.cfg.get("pick_deeper_mm") or {}).items() if not k.startswith("_")])
         zs = [self.pick_z_for(h)[1] - extra for h in self.tops.values()] + [self.travel_z_for(h, 0.0) for h in self.tops.values()]
         for arm in self.arms.values():
             arm.extra_z = zs
@@ -144,6 +146,14 @@ class Game(Demo):
         is_pawn = tag is not None and tag_identity(tag)[1] == chess.PAWN
         ref = float(rd["ref_r_mm"]["pawn" if is_pawn else "other"])
         return min(float(rd.get("max_mm", 3.0)), max(0.0, float(rd["mm_per_mm"]) * (float(flange_r_mm) - ref)))
+
+    def pick_deeper(self, tag):
+        """Extra pick depth for this piece type (config pick_deeper_mm): pressing the cup a little further onto pieces
+        whose taught top was found too high in games. Only the pick goes deeper; carrying and placing use the real
+        height, so the carried piece keeps its full clearance and is not pressed into the board."""
+        if not self.tops or tag is None:
+            return 0.0
+        return float((self.cfg.get("pick_deeper_mm") or {}).get(PIECE_NAMES[tag_identity(tag)[1]], 0.0))
 
     def pick_z_for(self, top_mm):
         """(pick z, retry z) for a piece whose tag top is top_mm above the board: the cup is pressed onto it as far as
@@ -215,7 +225,7 @@ class Game(Demo):
         z = h["z_mm"]; lift = max(0.0, -15.0 - z)                       # sweep with the cup >= ~55 mm above the board
         f0 = np.array([h["x_mm"], h["y_mm"]]); rf0 = float(np.linalg.norm(f0)); u0 = f0 / rf0
         ref = arm.c.get("sweep_ref") or {k: arm.c[k] for k in ("axis", "yaw", "tool")}
-        dmax = 25.0 if rebooted else 4.0; tool = float(ref["tool"]); H = z + lift + H0
+        dmax = J1_ZERO_SEARCH_DEG if rebooted else 4.0; tool = float(ref["tool"]); H = z + lift + H0
         ax0 = np.array(ref["axis"], float); yaw0 = float(ref["yaw"]); fwd = np.array([0.0, 1.0 if side == "right" else -1.0])
 
         def tip(dj, delta, slide, rf):
@@ -298,7 +308,7 @@ class Game(Demo):
         alone cannot exclude a match whole squares off); the inner board corners give the exact pose
         (board_registration). Returns the registration report; stops when the camera cannot be trusted.
         full_pose: the camera may have been re-mounted (set-up with the empty board)."""
-        from .board_registration import _spread_mm2, detect_anchors, pose_from_anchor_centres, register
+        from .board_registration import COARSE_MAX_MM, _spread_mm2, detect_anchors, pose_from_anchor_centres, register
         from .piece_vision import BoardCamera
         ref = {str(k): v for k, v in (self.cfg.get("board_anchors_mm") or {}).items()}
         intr = json.loads((REPO / self.cfg["intrinsics_path"]).read_text())
@@ -326,8 +336,10 @@ class Game(Demo):
         # first estimate: a small move of the stand keeps the precisely calibrated tilt (only the drift is corrected);
         # a re-mounted camera takes its pose from >= 3 markers (hand-placed: a few mm, refined on the board below)
         th, t = rigid_fit_2d([cam.ray(uv, 0.0) for uv in anchor_px.values()], [ref[str(k)] for k in anchor_px])
+        coarse_max = COARSE_MAX_MM
         if np.linalg.norm(t) <= 40.0 and abs(math.degrees(th)) <= 3.0:
             cam.correct_drift(th, t); how = f"stored pose re-anchored on markers {sorted(anchor_px)}"
+            coarse_max = 12.0          # the stored tilt + marker drift is good to a few mm: no whole-square aliasing
         elif len(anchor_px) >= 3 and _spread_mm2([ref[str(k)] for k in anchor_px]) > 150.0 ** 2:
             cam.T = pose_from_anchor_centres(cam.K, cam.dist, anchor_px, ref, cam.T); cam._maps = None
             how = f"pose from markers {sorted(anchor_px)} (camera moved {np.linalg.norm(t):.0f} mm)"
@@ -335,11 +347,20 @@ class Game(Demo):
             raise SafetyFault(f"camera moved {np.linalg.norm(t):.0f} mm / {math.degrees(th):.1f} deg and only markers "
                               f"{sorted(anchor_px)} are visible: make all 4 markers 40-43 visible and run the set-up")
         T_markers = cam.T.copy()
-        rep = register(grabbed, cam, anchor_px=anchor_px, anchors_mm=ref, full_pose_allowed=True)
+        rep = register(grabbed, cam, anchor_px=anchor_px, anchors_mm=ref, full_pose_allowed=True, coarse_max_mm=coarse_max)
         rep["first_estimate"] = how
-        self.log("camera_registration", **{k: v for k, v in rep.items()})
+        # "kind" (why a registration failed) would clash with log()'s own first argument
+        self.log("camera_registration", **{("problem" if k == "kind" else k): v for k, v in rep.items()})
         if rep["ok"]:
             T = cam.T
+            if rep.get("mode") == "full pose" and rep.get("rms_mm", 9.9) <= 0.5:
+                # keep a well-determined pose (board + >= 3 markers): the next start then needs only in-plane drift
+                # (2026-11-23: with marker 40 hidden by a piece, the old stored tilt failed the 2-marker start check)
+                self.cfg["camera_T_board"] = [[float(v) for v in row] for row in T]
+                self.cfg.setdefault("history", []).append({"time": datetime.now().isoformat(timespec="seconds"),
+                                                           "camera_T_board": "game start: full pose saved",
+                                                           "rms_mm": rep["rms_mm"], "change_mm": rep.get("change_mm")})
+                CFG_PATH.write_text(json.dumps(self.cfg, indent=2))
         elif rep.get("kind") == "no_board" and not full_pose:
             # the board could not be read (pieces / an arm / a hand over it): the markers alone, as before, if the
             # camera only drifted a little
@@ -549,7 +570,7 @@ class Game(Demo):
         tz = self.travel_z_for(top, self.travel_z(arm)); H = tz + eff.height_offset
         pick_z, retry_z = self.pick_z_for(top) if self.tops else (eff.pick_z, eff.retry_z)
         place_z = pick_z - self.reach_extra_depth(tag, float(np.linalg.norm(arm.b2f(*dst_xy))))
-        deeper = self.reach_extra_depth(tag, float(np.linalg.norm(arm.b2f(*src_xy))))
+        deeper = self.reach_extra_depth(tag, float(np.linalg.norm(arm.b2f(*src_xy)))) + self.pick_deeper(tag)
         pick_z, retry_z = pick_z - deeper, retry_z - deeper
         eff.check_travel(tz, self.cfg["cube_top_mm"])
         home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
@@ -567,27 +588,23 @@ class Game(Demo):
                          note="larger than the limit: treated as a wrong detection; run -CalibrateBoard if this repeats")
                 corr = np.zeros(2)
         src_c, dst_c = src + corr, dst + corr
-        # pick check point: pulled 60 mm back toward the base (never inside home radius) so the arm does not hide the source
-        # (and never nearer the base than the lift radius: the arm cannot stay at travel height closer in)
-        r_src = float(np.linalg.norm(src_c)); r_chk = max(float(np.linalg.norm(home)) + 5.0, self.LIFT_RADIUS_MM, r_src - 60.0)
-        mid = src_c * (r_chk / r_src)
+        # pick and place in one go (no pull-back to look at the source); the pick is checked from the home pose, where
+        # the arm hides nothing. A missed pick left the piece on its square and the cup released nothing: go again deeper.
         for attempt, z in enumerate((pick_z, retry_z)):
+            pz = place_z if self.tops else z
+            if attempt > 0:
+                self.program(side, self.lateral(home, out) + self.vertical(hz, tz) + self.lateral(out, src_c),
+                             execute=True, name=f"{label}_to_src{attempt + 1}", fast=True)
             steps = (self.lateral(src, src_c) if attempt == 0 else []) + eff.before_descend() + self.vertical(tz, z) \
-                + eff.grasp() + self.vertical(z, tz) + self.lateral(src_c, mid) + [{"type": "wait", "s": 0.6}]
-            self.program(side, steps, execute=True, z_floor=z, name=f"{label}_pick{attempt + 1}")
-            if not self.piece_still_at(tag, src_xy): break
-            self.program(side, self.lateral(mid, src_c), execute=True, name=f"{label}_back")
+                + eff.grasp() + self.vertical(z, tz) + self.lateral(src_c, dst_c) + self.vertical(tz, pz) + eff.release() \
+                + self.vertical(pz, tz) + eff.after_release()
+            self.program(side, steps, execute=True, z_floor=min(z, pz), name=f"{label}_pick_place{attempt + 1}")
+            self.come_home(side, dst_c, tz, f"{label}_home{attempt + 1}")
+            if not self.piece_still_at(tag, src_xy):
+                break
         else:
-            # the piece may still hang on the cup (a wrong "missed" verdict): set it down on its own square, then release
-            self.program(side, self.vertical(tz, pick_z) + eff.release() + self.vertical(pick_z, tz), execute=True, z_floor=pick_z,
-                         name=f"{label}_abort_put_back")
-            self.come_home(side, src_c, tz, f"{label}_abort", pre=eff.off())
-            raise SafetyFault(f"pick failed ({label}, tag {tag}) after retry")
-        if not self.tops:
-            place_z = z
-        self.program(side, self.lateral(mid, dst_c) + self.vertical(tz, place_z) + eff.release()
-                     + self.vertical(place_z, tz) + eff.after_release(), execute=True, z_floor=place_z, name=f"{label}_place")
-        self.come_home(side, dst_c, tz, f"{label}_home")
+            raise SafetyFault(f"pick failed ({label}, tag {tag}) after retry: the piece is still on its square")
+        place_z = pz
         self.log("transfer", arm=arm.c["name"], tag=tag, hover_correction_mm=corr.round(2).tolist(), pick_z=round(z, 2),
                  place_z=round(place_z, 2),
                  effector=eff.name)

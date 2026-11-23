@@ -208,13 +208,16 @@ def anchor_errors_mm(cam: BoardCamera, anchor_px, anchors_mm):
             for k, uv in (anchor_px or {}).items() if str(k) in (anchors_mm or {})}
 
 
-def register(frames, cam: BoardCamera, *, anchor_px=None, anchors_mm=None, full_pose_allowed=True, log=None):
+def register(frames, cam: BoardCamera, *, anchor_px=None, anchors_mm=None, full_pose_allowed=True, log=None,
+             coarse_max_mm=COARSE_MAX_MM):
     """Correct cam.T on the board pattern. Returns a report dict; cam.T is changed only when "ok" is True.
     anchor_px: {tag: centre pixel} of the table markers in these frames (needed only when the camera's tilt or
-    height changed)."""
+    height changed). coarse_max_mm: how far off the first estimate can be; a checkerboard shifted one square
+    diagonally (49 mm) looks the same, so keep this small when the first estimate is good (2026-11-23: with the
+    start position on the board a +-30 mm search locked onto (-30, 30))."""
     log = log or (lambda *a, **k: None)
     T0 = cam.T.copy(); rep = {"ok": False}; prior_rvec = cv2.Rodrigues(T0[:3, :3])[0].ravel()
-    shift, score = coarse_shift_mm(cam, frames[0])
+    shift, score = coarse_shift_mm(cam, frames[0], max_mm=coarse_max_mm)
     rep["coarse_shift_mm"] = [round(float(v), 1) for v in shift]; rep["pattern_score"] = round(score, 3)
     if score < 0.35:
         rep["reason"] = f"board pattern not found (score {score:.2f})"; rep["kind"] = "no_board"; return rep

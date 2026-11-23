@@ -133,3 +133,26 @@ def test_start_of_a_new_game_never_excuses_a_doubt():
     g.cmds.put("e")
     errors, _ = g.check(chess.Board(), {}, "start_00", wait_clear_s=0.0)
     assert [e[:2] for e in errors] == ["d4"] and "classifier_doubt_static" not in g.logs
+
+
+def _probs_for(board):
+    """Confident classifier output for the occupancy of `board`."""
+    from chess_robot_hardware.piece_vision import label_vector, occupancy
+    p = np.full((64, 3), 0.01); p[np.arange(64), label_vector(occupancy(board))] = 0.98
+    return p
+
+
+def test_collect_takes_the_move_the_classifier_sees_not_the_guide():
+    """2026-11-23: the guide said c5c4, the human played cxb4; a shadow on c4 made the old test take c4."""
+    b = chess.Board("rnbqkbnr/pp1ppppp/8/2p5/1P6/8/P1PPPPPP/RNBQKBNR b KQkq - 0 2")
+    real = b.copy(); real.push_uci("c5b4")
+    g = game(); g.probs = lambda frames=2: _probs_for(real)
+    g.square_changed = lambda q, a, c: 6.0 if q in (chess.C5, chess.B4, chess.C4) else 0.5
+    assert g.collect_decide(b, chess.Move.from_uci("c5c4"), None, None) == chess.Move.from_uci("c5b4")
+
+
+def test_collect_waits_when_nothing_was_played_even_if_the_light_changed():
+    b = chess.Board("rnbqkbnr/pp1ppppp/8/2p5/1P6/8/P1PPPPPP/RNBQKBNR b KQkq - 0 2")
+    g = game(); g.probs = lambda frames=2: _probs_for(b)                   # the board still shows the old position
+    g.square_changed = lambda q, a, c: 9.0                                  # whole board brighter (a shadow left)
+    assert g.collect_decide(b, chess.Move.from_uci("c5c4"), None, None) is None

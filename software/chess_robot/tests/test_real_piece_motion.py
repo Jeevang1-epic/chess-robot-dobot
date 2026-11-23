@@ -110,3 +110,18 @@ def test_square_change_is_the_mean_grey_change_of_the_square_centre():
     after[v - 20:v + 20, u - 20:u + 20] = 46                    # black piece lifted off a dark square: small change
     assert g.square_changed(chess.C7, before, after) == pytest.approx(6.0)
     assert g.square_changed(chess.D7, before, after) == 0.0     # neighbour untouched
+
+
+def test_extra_pick_depth_only_deepens_the_pick(sim):
+    """pick_deeper_mm (2026-11-23: bishop / knight / queen picks reached the piece only just): the pick goes deeper,
+    the carry height and the place depth keep the real piece height (clearance over the king unchanged)."""
+    from chess_robot_hardware.robot_demo import tag_identity
+    deeper = sim.cfg["pick_deeper_mm"]
+    for name, d in deeper.items():
+        if name.startswith("_"):
+            continue
+        tag = next(t for t in range(100, 132) if PIECE_NAMES[tag_identity(t)[1]] == name)
+        assert sim.pick_deeper(tag) == d
+        top = sim.tag_top[tag]
+        assert sim.travel_z_for(top, 0.0) - sim.pick_z_for(top)[0] == pytest.approx(max(sim.tops.values()) + sim.cfg["piece_clearance_mm"])
+    assert deeper["bishop"] >= 3.0 and deeper["pawn"] == 0.0

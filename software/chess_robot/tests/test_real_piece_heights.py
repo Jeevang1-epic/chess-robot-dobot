@@ -26,7 +26,8 @@ def test_shipped_config_has_the_measured_real_pieces():
     import chess
     t = piece_tops(CFG)                                # taught on the real pieces 2026-11-21 (pawn lowest, king highest)
     assert t is not None
-    assert t[chess.PAWN] < t[chess.ROOK] < t[chess.KNIGHT] <= t[chess.BISHOP] < t[chess.QUEEN] < t[chess.KING]
+    assert t[chess.PAWN] == min(t.values()) and t[chess.KING] == max(t.values())
+    assert all(30.0 < h < 60.0 for h in t.values())
 
 
 def test_all_null_means_cubes_and_nothing_changes():

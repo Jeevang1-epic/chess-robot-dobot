@@ -466,7 +466,7 @@ class UntaggedGame(Game):
             self.log("human_turn", side=side, expected=mv.uci(), typed=typed)
 
         announce(expected)
-        before = self.top_grey(); prev = before; since = time.time()
+        before = self.top_grey(); prev = before; since = time.time(); asked = False
         while True:
             try:
                 c = self.cmds.get_nowait()
@@ -496,15 +496,42 @@ class UntaggedGame(Game):
             prev = cur
             if time.time() - since < 2.0:
                 continue
-            squares = [expected.from_square, expected.to_square]
-            if board.is_castling(expected):
-                squares += list(self.castling_rook(board, expected))      # the rook must have moved too
-            ch = [self.square_changed(q, before, cur) for q in squares]
-            if min(ch) >= HUMAN_MEAN_DIFF_MIN:
-                self.log("human_move_seen", move=expected.uci(), changes={chess.square_name(q): round(c, 1) for q, c in zip(squares, ch)})
-                after = board.copy(); after.push(expected)
-                self.record(after, f"ply{len(board.move_stack) + 1:02d}_human_{expected.uci()}")
-                return expected
+            mv = self.collect_decide(board, expected, before, cur)
+            if mv is not None:
+                after = board.copy(); after.push(mv)
+                self.record(after, f"ply{len(board.move_stack) + 1:02d}_human_{mv.uci()}")
+                return mv
+            if not asked and time.time() - since > 8.0 and self.something_changed(before, cur):
+                asked = True
+                self.log("human_move_unclear", expected=expected.uci())
+                print("Camera is not sure which move was played: type the move (e.g. c5b4) + Enter, or 'done' if you "
+                      f"played {board.san(expected)}.", flush=True)
+
+    def something_changed(self, before, cur):
+        ch = np.array([self.square_changed(q, before, cur) for q in chess.SQUARES])
+        return float(np.max(ch - np.median(ch))) >= 10.0
+
+    def collect_decide(self, board, expected, before, cur):
+        """Collect mode: which move did the human make (None = not sure yet)? The classifier picks among ALL legal
+        moves (2026-11-23: the human played cxb4 instead of the guide's c4; a shadow made c4 'change' and the old
+        squares-changed test took c4). Without a confident classifier, the guide's move is taken only when its squares
+        changed in the image AND the classifier agrees on each of them. Lighting changes are removed (median)."""
+        probs = self.probs(2)
+        mv, info = infer_move(board, probs)
+        if info["status"] == "ok" and mv is not None:
+            self.log("human_move_seen", move=mv.uci(), source="classifier", margin=info["margin"],
+                     guide=expected.uci())
+            return mv
+        squares = sorted(move_squares(board, expected))
+        all_ch = np.array([self.square_changed(q, before, cur) for q in chess.SQUARES]); med = float(np.median(all_ch))
+        ch = [float(all_ch[q]) - med for q in squares]
+        after = board.copy(); after.push(expected); y = label_vector(occupancy(after))
+        agree = all(float(probs[q][y[q]]) >= 0.5 for q in squares)
+        if min(ch) >= HUMAN_MEAN_DIFF_MIN and agree:
+            self.log("human_move_seen", move=expected.uci(), source="image change + classifier on the move squares",
+                     changes={chess.square_name(q): round(c, 1) for q, c in zip(squares, ch)}, classifier=info["status"])
+            return expected
+        return None
 
     @staticmethod
     def castling_rook(board, mv):
