@@ -53,6 +53,11 @@ class CameraStream(threading.Thread):
             time.sleep(0.02)
         raise SafetyFault("camera returned no frame (check the cable / close other camera programs)")
 
+    def latest(self):
+        """Newest frame without waiting (None before the first one)."""
+        with self.lock:
+            return None if self.frame is None else self.frame.copy()
+
     def release(self):
         self.stop_flag = True
         self.join(timeout=5.0)
