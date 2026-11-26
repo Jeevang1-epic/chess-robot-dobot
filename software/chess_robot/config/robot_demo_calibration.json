@@ -57,6 +57,8 @@
     "king": 0.0
   },
   "piece_clearance_mm": 10.0,
+  "_board_thickness_note": "board_thickness_mm = thickness of the playing board standing on the table, mm (the paper print all pick heights were taught on = 0). Every pick, place and travel height goes up by this much. Measure the board at its edge with a ruler; 0-15 mm accepted.",
+  "board_thickness_mm": 0.0,
   "suction_dwell_s": 1.5,
   "end_effector": "suction",
   "gripper": {

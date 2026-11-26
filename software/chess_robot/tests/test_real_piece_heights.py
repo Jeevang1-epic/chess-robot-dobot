@@ -74,3 +74,27 @@ def test_vision_uses_each_tag_height():
     uv = v.project(100.0, 50.0, 80.0)
     assert np.allclose(v.ray(uv, v.tag_h.get(112, v.hc)), [100.0, 50.0], atol=0.05)
     assert not np.allclose(v.ray(uv, v.hc), [100.0, 50.0], atol=2.0)   # cube height would misplace a king tag
+
+
+def test_shipped_board_thickness_changes_nothing():
+    from chess_robot_hardware.robot_game import board_raise_mm
+    assert board_raise_mm(CFG) == 0.0                 # the paper print the heights were taught on
+    assert board_raise_mm({k: v for k, v in CFG.items() if k != "board_thickness_mm"}) == 0.0
+
+
+def test_thicker_board_lifts_pick_place_and_travel_by_its_thickness():
+    flat = fake_game(TOPS)
+    thick = fake_game(TOPS); thick.cfg["board_thickness_mm"] = 3.0; thick.setup_piece_heights()
+    for h in TOPS.values():
+        assert thick.pick_z_for(h)[0] == pytest.approx(flat.pick_z_for(h)[0] + 3.0)
+        assert thick.pick_z_for(h)[1] == pytest.approx(flat.pick_z_for(h)[1] + 3.0)
+        assert thick.travel_z_for(h, 0.0) == pytest.approx(flat.travel_z_for(h, 0.0) + 3.0)
+    # the reach check covers the raised heights
+    assert thick.arms["right"].extra_z == pytest.approx([z + 3.0 for z in flat.arms["right"].extra_z])
+
+
+@pytest.mark.parametrize("bad", [-1.0, 16.0, "3", True])
+def test_absurd_board_thickness_is_refused(bad):
+    from chess_robot_hardware.robot_game import board_raise_mm
+    with pytest.raises(SafetyFault, match="board_thickness_mm"):
+        board_raise_mm(dict(CFG, board_thickness_mm=bad))

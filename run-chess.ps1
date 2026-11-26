@@ -16,6 +16,7 @@
                      the camera square classifier reads your moves. -Guide shows a suggested move for you,
                      -NewGame starts from the start position (otherwise the saved game continues),
                      -RobotSkill 0-20 sets the robot's strength (default 8). Same as: robot-game -NoTags -Human
+                     -Classifier <model.pt> tries another square classifier (default .runtime\piece_model\latest.pt)
     setup            Run once at a new place (venue) or after moving the camera / a Dobot base: registers the camera
                      on the EMPTY board, saves it, checks the light, calibrates both arms (they move) and reports
                      which squares the arms reach and how to move a base if needed.
@@ -76,7 +77,8 @@ param(
     [switch]$Gripper,                    # robot-game: two-finger gripper mounted instead of the suction cup
     [switch]$GripperTest,                # robot-game: open/close the gripper on both arms (no arm motion), then stop
     [switch]$NoTags,                     # robot-game: pieces without AprilTags (camera square classifier; GPU environment)
-    [switch]$Collect                     # robot-game -NoTags: robots play and record labelled frames to train the classifier
+    [switch]$Collect,                    # robot-game -NoTags: robots play and record labelled frames to train the classifier
+    [string]$Classifier = ""             # play / setup: square classifier model (default .runtime\piece_model\latest.pt)
 )
 
 $ErrorActionPreference = "Stop"
@@ -287,7 +289,12 @@ switch ($Mode) {
             # the square classifier needs torch + torchvision: the GPU environment, unless -Python was given
             $venvPy = Join-Path $Runtime "so101-venv\Scripts\python.exe"
             if (-not $Python -and (Test-Path $venvPy)) { $GamePy = $venvPy }
-            Write-Host "No-tags mode: square classifier $(Join-Path $Runtime 'piece_model\latest.pt'), Python $GamePy" -ForegroundColor Cyan
+            $Clf = Join-Path $Runtime 'piece_model\latest.pt'
+            if ($Classifier) {
+                $Clf = (Resolve-Path $Classifier -ErrorAction Stop).Path
+                $a += @("--classifier", $Clf)
+            }
+            Write-Host "No-tags mode: square classifier $Clf, Python $GamePy" -ForegroundColor Cyan
         }
         Write-Host "Close the MVS viewer and any camera recorder first (one camera process at a time)." -ForegroundColor Yellow
         Push-Location $Pkg

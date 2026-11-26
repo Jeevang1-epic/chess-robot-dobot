@@ -10,8 +10,12 @@ is what a new game looks like. The best epoch (balanced accuracy on validation, 
 training stops early when validation has not improved for --patience epochs (--patience 0: run all epochs). Augmentation runs on the GPU: random rotation /
 shift / scale, flips, brightness / contrast / colour cast, grey-scale and noise (lighting differs at a venue).
 
+--venue-aug adds venue light the lab recordings lack (too dark + sensor noise, lamp reflections, shadows, defocus)
+and also scores validation under it. On a laptop without the GPU: --samples-per-epoch 20000 keeps epochs short.
+
 Output: .runtime/piece_model/<time>/best.pt (+ history.csv, metrics.json); best.pt is also copied to
-.runtime/piece_model/latest.pt, which the game loads by default.
+.runtime/piece_model/latest.pt, which the game loads by default (the replaced one is kept as
+latest_before_<time>.pt). --no-install leaves latest.pt alone (try the result with run-chess.ps1 -Classifier).
 """
 from __future__ import annotations
 
@@ -96,10 +100,50 @@ def stack(runs, names):
     return x, y, real
 
 
-def augment(x):
-    """GPU batch augmentation on a normalised (N, 3, H, W) tensor."""
+def venue_light(x):
+    """Venue lighting the lab recordings never had, on a normalised (N, 3, H, W) tensor, in image units (0-1):
+    too little light for the exposure (darker + more sensor noise), glare / reflections of lamps on the board and
+    the glossy pieces (bright, saturating ellipses and bands), shadows of people across a square, slight defocus.
+    Each effect is applied to a random part of the batch; labels do not change."""
     import torch
     import torch.nn.functional as F
+    n, _, H, W = x.shape; dev = x.device
+    mean = torch.tensor((0.485, 0.456, 0.406), device=dev).view(1, 3, 1, 1)
+    std = torch.tensor((0.229, 0.224, 0.225), device=dev).view(1, 3, 1, 1)
+    x = (x * std + mean).clamp(0, 1)
+
+    def pick(p):
+        return (torch.rand(n, device=dev) < p).view(-1, 1, 1, 1)
+    yy, xx = torch.meshgrid(torch.linspace(0, 1, H, device=dev), torch.linspace(0, 1, W, device=dev), indexing="ij")
+    # too dark: exposure gain 0.25-1, shot noise grows as the light drops
+    gain = torch.exp(torch.empty(n, 1, 1, 1, device=dev).uniform_(math.log(0.25), 0.0))
+    dark = x * gain
+    dark = dark + torch.randn_like(x) * torch.empty(n, 1, 1, 1, device=dev).uniform_(0.0, 0.03) * (dark / 0.5).clamp(min=1e-4).sqrt()
+    x = torch.where(pick(0.35), dark, x)
+    # shadow edge across the crop: one side 30-70 % of the light
+    a = torch.rand(n, 1, 1, device=dev) * 2 * math.pi; lo = 0.3 + 0.4 * torch.rand(n, 1, 1, device=dev)
+    s = ((torch.cos(a) * (xx - 0.5) + torch.sin(a) * (yy - 0.5)) * (2 + 6 * torch.rand(n, 1, 1, device=dev)) + 0.5).clamp(0, 1)
+    x = torch.where(pick(0.25), x * (lo + (1 - lo) * s).unsqueeze(1), x)
+    # glare: 1-2 rotated ellipses (round spots to long bands), 0.2-0.9 bright, clipped like a saturated sensor
+    for _ in range(2):
+        cx, cy = torch.rand(n, 1, 1, device=dev), torch.rand(n, 1, 1, device=dev)
+        sa = 0.03 + 0.2 * torch.rand(n, 1, 1, device=dev); sb = sa * (1 + 5 * torch.rand(n, 1, 1, device=dev))
+        t = torch.rand(n, 1, 1, device=dev) * math.pi; dx, dy = xx - cx, yy - cy
+        u = torch.cos(t) * dx + torch.sin(t) * dy; v = -torch.sin(t) * dx + torch.cos(t) * dy
+        spot = (0.2 + 0.7 * torch.rand(n, 1, 1, device=dev)) * torch.exp(-0.5 * ((u / sb) ** 2 + (v / sa) ** 2))
+        x = torch.where(pick(0.2), x + spot.unsqueeze(1), x)
+    # slight defocus
+    blur = F.avg_pool2d(F.pad(x, (1, 1, 1, 1), mode="replicate"), 3, stride=1)
+    x = torch.where(pick(0.15), blur, x)
+    return (x.clamp(0, 1) - mean) / std
+
+
+def augment(x, venue=False):
+    """GPU batch augmentation on a normalised (N, 3, H, W) tensor (venue=True: also venue_light)."""
+    import torch
+    import torch.nn.functional as F
+    if venue:
+        x = venue_light(x)
     n = x.shape[0]; dev = x.device
     k = torch.randint(0, 4, (n,), device=dev)                       # top-down crops: any 90 deg rotation is plausible
     x = torch.where((k == 1).view(-1, 1, 1, 1), x.rot90(1, (2, 3)), x)
@@ -122,16 +166,24 @@ def augment(x):
     return x + 0.05 * torch.randn_like(x)
 
 
-def evaluate(model, x, y, device, batch):
+def evaluate(model, x, y, device, batch, venue_seed=None):
+    """Loss / accuracy / recall on held-out crops; venue_seed: under venue_light (the same perturbation every call)."""
     import torch
     model.eval(); preds, loss, n = [], 0.0, 0
+    rng_state = torch.random.get_rng_state() if venue_seed is not None else None
+    if venue_seed is not None:
+        torch.manual_seed(venue_seed)
     with torch.no_grad():
         for i in range(0, len(x), batch):
             xb = preprocess(x[i:i + batch], device); yb = torch.as_tensor(y[i:i + batch], device=device)
+            if venue_seed is not None:
+                xb = venue_light(xb)
             with torch.autocast(device_type=device, enabled=device == "cuda"):
                 out = model(xb)
             loss += float(torch.nn.functional.cross_entropy(out.float(), yb, reduction="sum")); n += len(yb)
             preds.append(out.argmax(1).cpu().numpy())
+    if rng_state is not None:
+        torch.random.set_rng_state(rng_state)
     p = np.concatenate(preds); cm = np.zeros((len(CLASSES), len(CLASSES)), int)
     np.add.at(cm, (y, p), 1)
     recall = cm.diagonal() / np.maximum(cm.sum(1), 1)
@@ -153,6 +205,13 @@ def main():
     ap.add_argument("--init", default=None, help="start from this model (fine-tune), e.g. .runtime/piece_model/latest.pt")
     ap.add_argument("--check-gpu", action="store_true", help="print the GPU status and exit")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--venue-aug", action="store_true",
+                    help="also train on simulated venue light (too dark + noise, glare / reflections, shadows, defocus); "
+                         "validation is then also scored under that light")
+    ap.add_argument("--samples-per-epoch", type=int, default=0,
+                    help="random training squares per epoch (0 = all); short epochs for CPU-only training")
+    ap.add_argument("--no-install", action="store_true",
+                    help="keep the result in its own folder only; latest.pt (the model the game uses) is not replaced")
     a = ap.parse_args()
     import torch
     gpu = check_gpu()
@@ -173,15 +232,16 @@ def main():
     cnt = np.bincount(ytr[tr_idx], minlength=len(CLASSES))
     w = torch.tensor(len(tr_idx) / (len(CLASSES) * np.maximum(cnt, 1)), dtype=torch.float32, device=device)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
-    steps = a.epochs * math.ceil(len(tr_idx) / a.batch); sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=steps)
+    per_epoch = min(len(tr_idx), a.samples_per_epoch) if a.samples_per_epoch > 0 else len(tr_idx)
+    steps = a.epochs * math.ceil(per_epoch / a.batch); sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=steps)
     scaler = torch.amp.GradScaler(enabled=device == "cuda")
     out = Path(a.out) / datetime.now().strftime("%Y%m%d_%H%M%S"); out.mkdir(parents=True, exist_ok=True)
     best, best_loss, best_ep, hist, t_start = -1.0, math.inf, 0, [], time.time()
     for ep in range(1, a.epochs + 1):
-        model.train(); t0 = time.time(); perm = np.random.permutation(tr_idx); tl = 0.0
+        model.train(); t0 = time.time(); perm = np.random.permutation(tr_idx)[:per_epoch]; tl = 0.0
         for i in range(0, len(perm), a.batch):
             idx = np.sort(perm[i:i + a.batch])
-            xb = augment(preprocess(xtr[idx], device)); yb = torch.as_tensor(ytr[idx], device=device)
+            xb = augment(preprocess(xtr[idx], device), venue=a.venue_aug); yb = torch.as_tensor(ytr[idx], device=device)
             with torch.autocast(device_type=device, enabled=device == "cuda"):
                 loss = torch.nn.functional.cross_entropy(model(xb), yb, weight=w)
             opt.zero_grad(set_to_none=True); scaler.scale(loss).backward(); scaler.step(opt); scaler.update(); sched.step()
@@ -190,20 +250,32 @@ def main():
         eta = (time.time() - t_start) / ep * (a.epochs - ep) / 60
         row = {"epoch": ep, "train_loss": round(tl / len(perm), 4), "val_loss": round(ev["loss"], 4), "val_acc": round(ev["acc"], 4),
                "val_balanced_acc": round(ev["balanced_acc"], 4), "seconds": round(time.time() - t0, 1)}
+        score, score_loss = ev["balanced_acc"], ev["loss"]
+        if a.venue_aug:      # clean held-out data is usually 100 %: rank epochs by the venue-light copy as well
+            evv = evaluate(model, xva, yva, device, a.batch, venue_seed=1234)
+            row |= {"val_venue_balanced_acc": round(evv["balanced_acc"], 4), "val_venue_loss": round(evv["loss"], 4)}
+            ev["venue"] = evv; score = ev["balanced_acc"] + evv["balanced_acc"]; score_loss = ev["loss"] + evv["loss"]
         hist.append(row); print(json.dumps(row | {"recall": ev["recall"], "eta_min": round(eta, 1)}), flush=True)
         # better = higher balanced accuracy; at equal accuracy (often 1.0 on easy data) the lower validation loss
-        if ev["balanced_acc"] > best + 1e-9 or (ev["balanced_acc"] >= best - 1e-9 and ev["loss"] < best_loss):
-            best, best_loss, best_ep = max(best, ev["balanced_acc"]), ev["loss"], ep
+        if score > best + 1e-9 or (score >= best - 1e-9 and score_loss < best_loss):
+            best, best_loss, best_ep = max(best, score), score_loss, ep
             torch.save({"state_dict": model.state_dict(), "classes": CLASSES, "crop_px": CROP_PX, "arch": "resnet18",
-                        "epoch": ep, "val": ev, "train_runs": train_runs, "val_runs": val_runs,
+                        "epoch": ep, "val": ev, "train_runs": train_runs, "val_runs": val_runs, "venue_aug": a.venue_aug,
                         "created": datetime.now().isoformat(timespec="seconds")}, out / "best.pt")
             (out / "metrics.json").write_text(json.dumps({"best_epoch": ep, **ev}, indent=1))
         elif a.patience > 0 and ep - best_ep >= a.patience:
             print(f"no improvement for {a.patience} epochs: stopping"); break
     with open(out / "history.csv", "w", newline="") as fh:
         wr = csv.DictWriter(fh, fieldnames=list(hist[0])); wr.writeheader(); wr.writerows(hist)
-    shutil.copy(out / "best.pt", Path(a.out) / "latest.pt")
-    print(f"\nbest epoch {best_ep}: balanced accuracy {best:.4f} on held-out runs -> {out / 'best.pt'} (also latest.pt)")
+    if a.no_install:
+        print(f"\nbest epoch {best_ep}: score {best:.4f} on held-out runs -> {out / 'best.pt'} (latest.pt NOT replaced)")
+        return
+    latest = Path(a.out) / "latest.pt"
+    if latest.exists():      # the model the game used until now stays available
+        shutil.copy(latest, Path(a.out) / f"latest_before_{out.name}.pt")
+    shutil.copy(out / "best.pt", latest)
+    print(f"\nbest epoch {best_ep}: score {best:.4f} on held-out runs -> {out / 'best.pt'} (also latest.pt; "
+          f"the previous one is latest_before_{out.name}.pt)")
 
 
 if __name__ == "__main__":

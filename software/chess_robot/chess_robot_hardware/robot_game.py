@@ -66,6 +66,20 @@ def piece_tops(cfg):
     return {pt: float(v) for pt, v in vals.items()}
 
 
+BOARD_RAISE_MAX_MM = 15.0
+
+
+def board_raise_mm(cfg):
+    """How much higher the playing surface is than the one the pick heights were taught on (config
+    board_thickness_mm; the paper print they were taught on = 0). The Dobots stand on the table, so a board N mm thick
+    lifts every piece N mm in robot z: picks, places and travel all go N mm higher. The camera registers on the board
+    surface itself and needs no change."""
+    v = cfg.get("board_thickness_mm") or 0.0
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0.0 <= float(v) <= BOARD_RAISE_MAX_MM:
+        raise SafetyFault(f"board_thickness_mm must be 0-{BOARD_RAISE_MAX_MM:.0f} mm (measured board thickness), got {v!r}")
+    return float(v)
+
+
 def start_tags():
     board = chess.Board(); out = {}
     for sq in chess.SQUARES:
@@ -157,8 +171,8 @@ class Game(Demo):
 
     def pick_z_for(self, top_mm):
         """(pick z, retry z) for a piece whose tag top is top_mm above the board: the cup is pressed onto it as far as
-        onto the 27 mm cubes the pick heights were taught on."""
-        dz = float(top_mm) - float(self.cfg["cube_top_mm"])
+        onto the 27 mm cubes the pick heights were taught on. A thicker board than the taught one lifts it all."""
+        dz = float(top_mm) - float(self.cfg["cube_top_mm"]) + board_raise_mm(self.cfg)
         return self.effector.pick_z + dz, self.effector.retry_z + dz
 
     def travel_z_for(self, top_mm, base_tz):
@@ -1085,7 +1099,7 @@ class Game(Demo):
         if self.tops:
             self.log("real_pieces", **{PIECE_NAMES[pt]: {"top_mm": h, "pick_z": round(self.pick_z_for(h)[0], 1),
                                                          "travel_z": round(self.travel_z_for(h, 0.0), 1)}
-                                       for pt, h in self.tops.items()})
+                                       for pt, h in self.tops.items()}, board_thickness_mm=board_raise_mm(self.cfg))
         if not self.effector.camera_calibration and not a.plan_only and (stale or a.recalibrate or a.calibrate_board):
             raise SafetyFault(f"camera calibration needs the suction cup ({'power cycle of ' + ', '.join(PORT[s] for s in stale) if stale else 'calibration requested'}): "
                               "mount the suction cup, run 'robot-game -CalibrateOnly', then swap to the gripper without switching the arms off")
