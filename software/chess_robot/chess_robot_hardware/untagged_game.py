@@ -519,6 +519,8 @@ class UntaggedGame(Game):
         probs = self.probs(2)
         mv, info = infer_move(board, probs)
         if info["status"] == "ok" and mv is not None:
+            if self.confirmed_move(board, reads=1, frames=2) != mv:     # a second, fresh read must agree
+                return None
             self.log("human_move_seen", move=mv.uci(), source="classifier", margin=info["margin"],
                      guide=expected.uci())
             return mv
@@ -541,9 +543,22 @@ class UntaggedGame(Game):
             return chess.square(7, rank), chess.square(5, rank)
         return chess.square(0, rank), chess.square(3, rank)
 
+    def confirmed_move(self, board, reads=2, gap_s=0.4, frames=4):
+        """The human move the classifier sees confidently in `reads` fresh camera reads in a row, else None. One read
+        can be fooled (a hand, a shadow, a piece still in the air); a wrongly accepted human move makes the robot play
+        twice in a row (2026-11-23, ply 12: a 'human' cxd3 nobody played, then the robot took its own pawn)."""
+        first = None
+        for i in range(reads):
+            if i:
+                time.sleep(gap_s)
+            mv, info = infer_move(board, self.probs(frames))
+            if info["status"] != "ok" or mv is None or (first is not None and mv != first):
+                return None
+            first = mv
+        return first
+
     def early_human_move(self, board_after, tags_after):
-        mv, info = infer_move(board_after, self.probs(4))
-        return mv if info["status"] == "ok" else None
+        return self.confirmed_move(board_after)
 
     def resync(self, board, tags, pending):
         b, t, ok = self._resync(board, tags, pending)
@@ -561,8 +576,8 @@ class UntaggedGame(Game):
             if not disagree(occupancy(b2), p):
                 self.log("resync_move_completed", move=pending.uci()); return b2, t2, True
             if getattr(getattr(self, "args", None), "mode", "dual") == "human":
-                mv, info = infer_move(b2, p)
-                if info["status"] == "ok" and mv is not None:
+                mv = self.confirmed_move(b2)
+                if mv is not None:
                     t3 = self.apply_tags(b2, mv, t2); hs = b2.san(mv); b2.push(mv)
                     self.log("resync_move_completed", move=pending.uci())
                     self.log("human_move", move=hs, uci=mv.uci(), note="made while the robot was checking")

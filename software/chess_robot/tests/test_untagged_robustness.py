@@ -156,3 +156,36 @@ def test_collect_waits_when_nothing_was_played_even_if_the_light_changed():
     g = game(); g.probs = lambda frames=2: _probs_for(b)                   # the board still shows the old position
     g.square_changed = lambda q, a, c: 9.0                                  # whole board brighter (a shadow left)
     assert g.collect_decide(b, chess.Move.from_uci("c5c4"), None, None) is None
+
+
+def _reads(*boards):
+    """probs() that answers with these positions one read after the other (the last one repeats)."""
+    seq = [_probs_for(b) for b in boards]
+    state = {"i": 0}
+
+    def probs(frames=2):
+        p = seq[min(state["i"], len(seq) - 1)]; state["i"] += 1
+        return p
+    return probs
+
+
+def test_one_fooled_camera_read_never_becomes_a_human_move(monkeypatch):
+    """2026-11-23 double robot move: a human move accepted from a single read. Two fresh reads must agree."""
+    import chess_robot_hardware.untagged_game as ug
+    monkeypatch.setattr(ug.time, "sleep", lambda s: None)
+    b = chess.Board(); b.push_uci("e2e4")
+    moved = b.copy(); moved.push_uci("e7e5")
+    g = game(); g.probs = _reads(moved, b)                                   # fooled once, then the real board
+    assert g.early_human_move(b, None) is None
+    g = game(); g.probs = _reads(moved, moved)
+    assert g.early_human_move(b, None) == chess.Move.from_uci("e7e5")
+
+
+def test_collect_needs_a_second_read_before_taking_the_classifier_move(monkeypatch):
+    import chess_robot_hardware.untagged_game as ug
+    monkeypatch.setattr(ug.time, "sleep", lambda s: None)
+    b = chess.Board("rnbqkbnr/pp1ppppp/8/2p5/1P6/8/P1PPPPPP/RNBQKBNR b KQkq - 0 2")
+    real = b.copy(); real.push_uci("c5b4")
+    g = game(); g.probs = _reads(real, b)
+    g.square_changed = lambda q, a, c: 0.5
+    assert g.collect_decide(b, chess.Move.from_uci("c5c4"), None, None) is None
