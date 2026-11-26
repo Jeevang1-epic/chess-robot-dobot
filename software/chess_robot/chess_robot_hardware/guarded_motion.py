@@ -59,10 +59,10 @@ RATIO_PCT = 25.0
 # Hard caps for program-level speed/step overrides (defaults above stay the conservative values).
 CAP_VERTICAL_STEP_MM = 50.0
 CAP_LATERAL_MM = 150.0
-CAP_COORD_SPEED_MM_S = 100.0
-CAP_COORD_ACCEL_MM_S2 = 200.0   # Dobot's own default PTP acceleration is 200 mm/s^2
-CAP_JOINT_SPEED_DEG_S = 60.0
-CAP_RATIO_PCT = 80.0
+CAP_COORD_SPEED_MM_S = 200.0
+CAP_COORD_ACCEL_MM_S2 = 300.0
+CAP_JOINT_SPEED_DEG_S = 120.0
+CAP_RATIO_PCT = 100.0
 # Dobot SetEndEffectorGripper(enable, grip): enable=1 drives the pump, grip=1 closes the fingers, enable=0 = pump off.
 GRIPPER_PARAMS = {"open": (1, 0), "close": (1, 1), "off": (0, 0)}
 
