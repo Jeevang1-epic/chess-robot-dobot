@@ -15,6 +15,7 @@ import chess
 import cv2
 import numpy as np
 
+from .piece_vision import SQ_MM
 from .robot_demo import Vision, open_camera_with_retry, square_xy
 from .safety import SafetyFault
 
@@ -113,7 +114,7 @@ class LiveCamera(threading.Thread):
         with self.lock:
             st = {k: (list(v) if isinstance(v, list) else v) for k, v in self.status.items()}
         for sq, color in st.get("highlight", []):
-            x, y = square_xy(sq); h = 34.875 / 2
+            x, y = square_xy(sq); h = SQ_MM / 2
             pts = np.array([self.geometry.project(x + dx, y + dy, 0.0) for dx, dy in ((-h, -h), (h, -h), (h, h), (-h, h))]) / 2.0
             cv2.polylines(disp, [pts.astype(np.int32)], True, color, 3)
         lines = [st.get("title", "")] + st.get("lines", [])

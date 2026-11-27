@@ -31,7 +31,8 @@ from .guarded_motion import controller_frame_limits, run as run_program
 from .safety import SafetyFault
 
 REPO = Path(__file__).resolve().parents[3]
-CFG_PATH = REPO / "software/chess_robot/config/robot_demo_calibration.json"
+from .board_profile import CFG_PATH, IS_DEFAULT as BOARD_IS_DEFAULT, NAME as BOARD_NAME, SQUARE_MM  # noqa: E402
+# CFG_PATH: config/robot_demo_calibration.json (big board, default) or robot_demo_calibration_small.json
 SIDE_OF = {chess.WHITE: "right", chess.BLACK: "left"}
 PORT = {"right": "COM6", "left": "COM5"}
 BACK = [chess.ROOK, chess.KNIGHT, chess.BISHOP, chess.QUEEN, chess.KING, chess.BISHOP, chess.KNIGHT, chess.ROOK]
@@ -56,7 +57,7 @@ def calibration_epoch(cfg, side):
 
 
 def square_xy(sq: int):
-    return (-122.0625 + chess.square_file(sq) * 34.875, -122.0625 + chess.square_rank(sq) * 34.875)
+    return (-3.5 * SQUARE_MM + chess.square_file(sq) * SQUARE_MM, -3.5 * SQUARE_MM + chess.square_rank(sq) * SQUARE_MM)
 
 
 def open_camera_with_retry(cfg, attempts=10):
@@ -172,7 +173,8 @@ class Demo:
     def __init__(self, args):
         self.args = args
         self.cfg = json.loads(CFG_PATH.read_text())
-        self.run_dir = REPO / ".runtime" / f"{getattr(self, 'RUN_PREFIX', 'robot_demo')}_{datetime.now():%Y%m%d_%H%M%S}"
+        board = "" if BOARD_IS_DEFAULT else f"_{BOARD_NAME}"            # small-board runs are named apart
+        self.run_dir = REPO / ".runtime" / f"{getattr(self, 'RUN_PREFIX', 'robot_demo')}{board}_{datetime.now():%Y%m%d_%H%M%S}"
         (self.run_dir / "snapshots").mkdir(parents=True)
         self.events = open(self.run_dir / "events.jsonl", "a", encoding="utf-8")
         self.arms = {s: Arm(s, self.cfg["arms"][s], self.cfg) for s in ("right", "left")}

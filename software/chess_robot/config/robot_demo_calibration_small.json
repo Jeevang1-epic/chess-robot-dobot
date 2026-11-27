@@ -1,0 +1,261 @@
+{
+  "_comment": "SMALL board (240 mm, 30 mm squares, one Dobot COM6 = White in front of rank 1). Own file: the big board (robot_demo_calibration.json) is never changed by small-board runs. Select with run-chess.ps1 -Board small.",
+  "calibrated_at_epoch": 1794809460.0,
+  "calibrated_at": "2026-11-16 11:41",
+  "controller_uptime_at_calibration_s": {
+    "left": 38297.572214477535,
+    "right": 19321.41021064186
+  },
+  "intrinsics_path": "docs/hardware/evidence/2026-11-12/camera_intrinsics.json",
+  "camera_serial": "00DA8639425",
+  "camera_T_board": [
+    [
+      0.8567816239277869,
+      0.3946595527372836,
+      0.3319172883910556,
+      0.05349415243561669
+    ],
+    [
+      0.4051306082961864,
+      -0.9133720130888814,
+      0.04025861308498074,
+      -0.020952438582602866
+    ],
+    [
+      0.3190524081106831,
+      0.09997701305385884,
+      -0.9424490212948404,
+      1.3674081811324559
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "cube_top_mm": 27.13,
+  "cup_height_offset_mm": 70.2,
+  "pick_z_mm": -48.0,
+  "retry_pick_z_mm": -50.0,
+  "piece_top_mm": {
+    "_note": "Real chess pieces (no tags), 2026-11-21: operator taught the suction pick z on every white piece type with DobotStudio on COM6 (rook a1/h1, knights b1/g1, bishops c1/f1, queen d1, king e1, pawns e2/f2/h2/b2); value = mean taught pick z + 75.13 (pick_z_mm -48 at cube_top_mm 27.13), so the pick z is exactly the taught one (retry 2 mm deeper); the same values serve COM5. Cross-check with the printed models (Staunton_LeRobot_16.3mf: pawn 34, rook 38, knight 42, bishop 42, queen 44, king 46 mm): every type is 3.6-4.0 mm above its model height (pawn 2.6), i.e. a consistent cup reference. Taught z per type: pawn [-38.9, -39.3, -38.1, -37.7]; knight [-28.9, -29.0, -30.6, -29.7]; bishop [-29.3, -29.3, -29.2, -28.9, -29.0, -29.2]; rook [-33.0, -32.6, -34.2]; queen [-27.3, -27.4]; king [-25.7, -25.4]",
+    "pawn": 36.6,
+    "knight": 45.6,
+    "bishop": 46.0,
+    "rook": 41.9,
+    "queen": 47.8,
+    "king": 49.6
+  },
+  "pick_deeper_mm": {
+    "_note": "2026-11-23, from every real-piece pick on 2026-11-21 and 2026-11-23 (pickstats): the cup is pressed this much further than the taught top when PICKING (carry height and place depth keep the real heights). bishop: COM6 f1 failed at -29.1 and the retry -31.1, 2/2 first-try at -32.1; knight: 2 of 11 picks needed the 2 mm retry, operator saw the b1 knight only just reached; queen: 1 of 2 picks needed the 2 mm retry. pawn 27/27, rook 3/3, king 2/2 first try: unchanged",
+    "pawn": 0.0,
+    "knight": 2.0,
+    "bishop": 3.0,
+    "rook": 0.0,
+    "queen": 2.0,
+    "king": 0.0
+  },
+  "piece_clearance_mm": 10.0,
+  "_board_thickness_note": "board_thickness_mm = height of the playing surface against the surface the pick heights were taught on, mm: + for a thicker board, - when the robots stand higher (printed docks). 2026-11-27 new board + docks at 8 cm: the c2 pawn was missed at the taught height and 2 mm deeper (operator: the cup did not reach) -> -3 mm; a miss then tries 2 and 4 mm deeper.",
+  "board_thickness_mm": -0.2,
+  "suction_dwell_s": 1.5,
+  "end_effector": "suction",
+  "gripper": {
+    "_note": "Two-finger pneumatic gripper. Measure length_vs_cup_mm (how much lower the closed fingertips reach below the flange than the suction-cup tip; negative if shorter) and reach_vs_cup_mm (how much further from the base axis the finger centre is than the cup centre) before the first gripper game. Heights are fingertip heights above the board.",
+    "length_vs_cup_mm": null,
+    "reach_vs_cup_mm": null,
+    "grip_height_mm": 12.0,
+    "retry_grip_height_mm": 8.0,
+    "open_dwell_s": 0.8,
+    "close_dwell_s": 1.0,
+    "min_travel_clearance_mm": 10.0
+  },
+  "profile": {
+    "coord_speed_mm_s": 210,
+    "coord_accel_mm_s2": 390,
+    "joint_speed_deg_s": 130,
+    "ratio_pct": 100,
+    "max_vertical_step_mm": 70,
+    "max_lateral_mm": 150
+  },
+  "arms": {
+    "right": {
+      "name": "COM6",
+      "color": "white",
+      "axis": [
+        0.0,
+        -229.0
+      ],
+      "yaw": 90.0,
+      "tool": 60.455541694485994,
+      "transit_z_mm": 0.0,
+      "view_wrist_deg": 0.0
+    },
+    "left": {
+      "name": "COM5",
+      "color": "black",
+      "axis": [
+        16.824902378383435,
+        288.13582308497035
+      ],
+      "yaw": -88.60923884561377,
+      "tool": 55.0636984625786,
+      "transit_z_mm": 0.0,
+      "sweep_rms_mm": 1.3712530414688853,
+      "board_fit_rms_mm": 1.0233961609265902,
+      "board_fit_points": 7,
+      "view_wrist_deg": 0.0,
+      "sweep_ref": {
+        "axis": [
+          7.978262133967379,
+          305.3405487617162
+        ],
+        "yaw": -83.16421229972454,
+        "tool": 65.72525911405734
+      }
+    }
+  },
+  "limits": {
+    "max_flange_radius_mm": 265.0,
+    "max_j2_deg_at_pick": 80.0,
+    "max_hover_correction_mm": 15.0
+  },
+  "fast_profile": {
+    "coord_speed_mm_s": 290,
+    "coord_accel_mm_s2": 590,
+    "joint_speed_deg_s": 190,
+    "ratio_pct": 100
+  },
+  "_speed_note": "small board: big-board speeds -10 (operator 2026-11-27); carry 210 mm/s, empty moves 290 mm/s",
+  "history": [
+    {
+      "time": "2026-11-27T20:35:31",
+      "note": "created from the big-board calibration (camera intrinsics, piece heights, pick offset, exposure, COM6 tool); square 30 mm, one Dobot, own slots / spare queens / speeds; camera + arm + markers to be measured by the set-up on the small board"
+    }
+  ],
+  "calibration_epoch_by_arm": {
+    "right": 1795788804.2696831,
+    "left": 1795788810.522688
+  },
+  "board_anchors_mm": {},
+  "reach_depth": {
+    "_note": "2026-11-21 COM6 real pieces: picks at flange r 210-242 mm (f3, d4) missed at the taught z and worked 2 mm deeper; near-base picks and rank-2 pawns worked at the taught z. Pick/place go mm_per_mm x (r - ref) deeper (max max_mm); ref = where each kind was taught. 2026-11-27: 0.02 -> 0.03: king on a3 (flange r 232 mm) missed at +1.6 mm and worked at the +2 mm retry (+3.6 mm); 0.03 gives 1.8-2.8 mm at r 210-242, as found on 21 Nov.",
+    "mm_per_mm": 0.03,
+    "ref_r_mm": {
+      "pawn": 175.0,
+      "other": 150.0
+    },
+    "max_mm": 3.0
+  },
+  "camera_exposure_us": 14400,
+  "square_mm": 30.0,
+  "single_arm": "right",
+  "cal_squares": {
+    "right": [
+      "b2",
+      "d2",
+      "f2",
+      "h2",
+      "c4",
+      "e4",
+      "g4",
+      "a5",
+      "d6",
+      "f6",
+      "b7",
+      "h7"
+    ],
+    "left": [
+      "b7",
+      "d7",
+      "f7",
+      "h7",
+      "c6",
+      "e6",
+      "g6",
+      "a6",
+      "d5",
+      "f5"
+    ]
+  },
+  "capture_slots_mm": {
+    "right": [
+      [
+        -165.0,
+        -115.0
+      ],
+      [
+        165.0,
+        -115.0
+      ],
+      [
+        -165.0,
+        -80.0
+      ],
+      [
+        165.0,
+        -80.0
+      ],
+      [
+        -165.0,
+        -45.0
+      ],
+      [
+        165.0,
+        -45.0
+      ],
+      [
+        -165.0,
+        -10.0
+      ],
+      [
+        165.0,
+        -10.0
+      ],
+      [
+        -200.0,
+        -115.0
+      ],
+      [
+        200.0,
+        -115.0
+      ],
+      [
+        -200.0,
+        -80.0
+      ],
+      [
+        200.0,
+        -80.0
+      ],
+      [
+        -200.0,
+        -45.0
+      ],
+      [
+        200.0,
+        -45.0
+      ],
+      [
+        -200.0,
+        -10.0
+      ],
+      [
+        200.0,
+        -10.0
+      ]
+    ],
+    "left": []
+  },
+  "spare_queen_xy_mm": {
+    "white": [
+      165.0,
+      25.0
+    ],
+    "black": [
+      -165.0,
+      25.0
+    ]
+  }
+}

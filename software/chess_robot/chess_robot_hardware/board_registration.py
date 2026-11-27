@@ -205,6 +205,9 @@ def _spread_mm2(pts):
     return best
 
 
+START_PLAIN_STD = 15.0      # grey std of a square centre below which it may be empty (top view)
+
+
 def pose_from_start_position(frame, K, dist, max_reproj_px=3.0):
     """Camera pose from the START POSITION alone (no marker needed): ranks 3-6 are empty, so the 7 x 3 inner corners
     between them (rank lines 3|4, 4|5, 5|6) form a clean grid OpenCV's chessboard detector finds from any camera angle.
@@ -221,42 +224,52 @@ def pose_from_start_position(frame, K, dist, max_reproj_px=3.0):
     if c is None:
         return None
     grid = c.reshape(3, 7, 2)                                 # 3 rows of 7
-    K = np.asarray(K, float); dist = np.asarray(dist, float).ravel(); best = None
-    for j0, flip_r, flip_c in [(j, a, b) for j in (3, 2, 4, 1, 5) for a in (False, True) for b in (False, True)]:
-        # the grid is normally rank lines 3|4..5|6 (the empty middle); other bands are tried and judged by the board edge
-        if True:
-            gg = grid[::-1] if flip_r else grid
-            gg = gg[:, ::-1] if flip_c else gg
-            obj = np.array([[*corner_mm(cc + 1, r + j0), 0.0] for r in range(3) for cc in range(7)]) / 1000.0
-            pts = np.ascontiguousarray(gg.reshape(-1, 2))
-            ok, rvec, tvec = cv2.solvePnP(obj, pts, K, dist, flags=cv2.SOLVEPNP_IPPE)
-            if not ok:
-                continue
-            proj, _ = cv2.projectPoints(obj, rvec, tvec, K, dist)
-            err = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - pts) ** 2, axis=1))))
-            R = cv2.Rodrigues(rvec)[0]
-            if err > max_reproj_px or tvec.ravel()[2] <= 0 or R[2, 2] >= 0:
-                continue
-            T = np.eye(4); T[:3, :3] = R; T[:3, 3] = tvec.ravel()
-            cam = BoardCamera(K, dist, T, (g.shape[1], g.shape[0]), (g.shape[1], g.shape[0]))
-            w = cam.warp(g).astype(float); P, m = PX_PER_SQ, int(MARGIN_SQ * PX_PER_SQ)
+    K = np.asarray(K, float); dist = np.asarray(dist, float).ravel(); cands = []
+    for j0, flip_r, flip_c in [(j, fr, fc) for j in (3, 2, 4) for fr in (False, True) for fc in (False, True)]:
+        # normally rank lines 3|4..5|6 (the empty middle); one row either way is tried and judged by where the pieces are
+        gg = grid[::-1] if flip_r else grid
+        gg = gg[:, ::-1] if flip_c else gg
+        obj = np.array([[*corner_mm(cc + 1, r + j0), 0.0] for r in range(3) for cc in range(7)]) / 1000.0
+        pts = np.ascontiguousarray(gg.reshape(-1, 2))
+        ok, rvec, tvec = cv2.solvePnP(obj, pts, K, dist, flags=cv2.SOLVEPNP_IPPE)
+        if not ok:
+            continue
+        proj, _ = cv2.projectPoints(obj, rvec, tvec, K, dist)
+        err = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - pts) ** 2, axis=1))))
+        R = cv2.Rodrigues(rvec)[0]
+        if err > max_reproj_px or tvec.ravel()[2] <= 0 or R[2, 2] >= 0:
+            continue
+        T = np.eye(4); T[:3, :3] = R; T[:3, 3] = tvec.ravel()
+        cam = BoardCamera(K, dist, T, (g.shape[1], g.shape[0]), (g.shape[1], g.shape[0]))
+        w = cam.warp(g).astype(float); P, m = PX_PER_SQ, int(MARGIN_SQ * PX_PER_SQ)
 
-            def band(r0, r1):
-                return float(np.mean(w[m + (8 - r1) * P:m + (8 - r0) * P, m:m + 8 * P]))
-            dark, light = [], []                              # the empty middle must have a1-parity colours
-            for f in range(8):
-                for r in range(2, 6):
-                    sq = w[m + (7 - r) * P + P // 4:m + (8 - r) * P - P // 4, m + f * P + P // 4:m + (f + 1) * P - P // 4]
-                    (dark if is_dark(f, r) else light).append(float(np.median(sq)))
-            if np.median(dark) > np.median(light):
-                continue
-            white_end = band(0, 2) - band(6, 8)               # ranks 1-2 (white pieces) lighter than ranks 7-8
-            if white_end <= 0:
-                continue
-            key = edge_continuation(cam, g)                   # the true board ends at its edges (no pattern beyond)
-            if best is None or key < best[0]:
-                best = (key, T)
-    return None if best is None else best[1]
+        def crop(f, r):
+            return w[m + (7 - r) * P + P // 4:m + (8 - r) * P - P // 4, m + f * P + P // 4:m + (f + 1) * P - P // 4]
+
+        dark = [float(np.median(crop(f, r))) for f in range(8) for r in range(2, 6) if is_dark(f, r)]
+        light = [float(np.median(crop(f, r))) for f in range(8) for r in range(2, 6) if not is_dark(f, r)]
+        if np.median(dark) > np.median(light):          # the empty middle must have a1-parity colours
+            continue
+        thr = (np.median(dark) + np.median(light)) / 2.0
+
+        def plain(r):
+            """Share of squares on rank index r that look empty: one even colour, the colour of the square (a black
+            piece is as even as a dark square - on a light square its colour gives it away)."""
+            return float(np.mean([np.std(crop(f, r)) < START_PLAIN_STD and (np.median(crop(f, r)) < thr) == is_dark(f, r)
+                                  for f in range(8)]))
+        white_end = float(np.mean(w[m + 6 * P:m + 8 * P, m:m + 8 * P]) - np.mean(w[m:m + 2 * P, m:m + 8 * P]))
+        if white_end <= 0:                              # ranks 1-2 (white pieces) lighter than ranks 7-8
+            continue
+        middle = np.mean([plain(r) for r in range(2, 6)])
+        score = middle - (plain(1) + plain(6)) / 2.0     # ranks 3-6 empty, ranks 2 and 7 full of pawns
+        cands.append((score, j0, T))
+    if not cands:
+        return None
+    cands.sort(key=lambda c: -c[0]); best = cands[0]
+    other = max((c[0] for c in cands if c[1] != best[1]), default=-1.0)
+    if best[0] < 0.5 or best[0] - other < 0.2:          # not a start position seen clearly: no guess
+        return None
+    return best[2]
 
 
 def pose_from_empty_board(frame, K, dist, T_prior, max_reproj_px=3.0, wh=None):
@@ -395,7 +408,8 @@ def register(frames, cam: BoardCamera, *, anchor_px=None, anchors_mm=None, full_
     rows = len({k[1] for k in keys}); cols = len({k[0] for k in keys})
     rep.update(mode=mode, corners=len(keys), rows=rows, cols=cols, rms_mm=round(rms, 2), max_mm=round(worst, 2))
     # how much the pose changed where it matters: the board corners and 80 mm above them (cup height)
-    probe = np.array([[x, y, z] for x in (-122.0, 122.0) for y in (-122.0, 122.0) for z in (0.0, 80.0)])
+    e = 3.5 * SQ_MM                                     # corner square centres
+    probe = np.array([[x, y, z] for x in (-e, e) for y in (-e, e) for z in (0.0, 80.0)])
     c0 = BoardCamera(cam.K, cam.dist, T0, cam.wh, (cam.wh[0], cam.wh[1])); c0.K = cam.K
     moved = [float(np.linalg.norm(c0.ray(cam.project([p])[0], p[2]) - p[:2])) for p in probe]
     rep["change_mm"] = round(max(moved), 1)

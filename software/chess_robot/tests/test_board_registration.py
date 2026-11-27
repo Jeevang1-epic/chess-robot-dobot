@@ -202,3 +202,13 @@ def test_start_position_alone_gives_the_pose_without_markers():
     c = cam_for(T0); rep = br.register([frame], c, coarse_max_mm=6.0)
     assert rep["ok"] and rep["corners"] >= 15 and rep["rms_mm"] < 0.8, rep
     assert not br.colours_swapped(c, frame)          # a1 dark: the board frame is the right way round
+    # where the camera really hangs (table markers, same photo): a pose one or two ranks off keeps the colours and
+    # the grid fit - only the position tells (2026-11-27: a band search had put it two ranks off)
+    pos = -T0[:3, :3].T @ T0[:3, 3] * 1000.0
+    assert np.linalg.norm(pos - np.array([-474.0, -178.0, 1272.0])) < 12.0, pos
+
+
+def test_start_position_pose_refuses_a_game_in_progress():
+    frame = cv2.imread(str(CFG_PATH.parents[1] / "tests" / "data" / "new_board_midgame_side_camera.jpg"))
+    cam = cam_for(T_TRUE)
+    assert br.pose_from_start_position(frame, cam.K, cam.dist) is None

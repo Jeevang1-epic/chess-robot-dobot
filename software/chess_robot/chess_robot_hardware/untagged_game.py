@@ -279,7 +279,9 @@ class UntaggedGame(Game):
             return
         import json
         try:
-            d = REPO / ".runtime" / "piece_recordings" / f"auto_{self.run_dir.name[-15:]}"; d.mkdir(parents=True, exist_ok=True)
+            from .board_profile import IS_DEFAULT, NAME
+            d = REPO / ".runtime" / "piece_recordings" / f"auto_{'' if IS_DEFAULT else NAME + '_'}{self.run_dir.name[-15:]}"
+            d.mkdir(parents=True, exist_ok=True)
             meta_p = d / "recording.json"
             meta = json.loads(meta_p.read_text()) if meta_p.exists() else {
                 "camera": "hik", "intrinsics_path": self.cfg["intrinsics_path"], "camera_T_board": np.asarray(self.vision.T).tolist(),

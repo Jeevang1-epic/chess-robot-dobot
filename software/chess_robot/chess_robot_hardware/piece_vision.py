@@ -18,7 +18,7 @@ import numpy as np
 
 CLASSES = ("empty", "white", "black")
 CLS = {name: i for i, name in enumerate(CLASSES)}
-SQ_MM = 34.875
+from .board_profile import SQUARE_MM as SQ_MM   # 34.875 big board (default), 30 small board
 PX_PER_SQ = 64                  # top-down warp resolution
 MARGIN_SQ = 0.5                 # warp margin around the board (squares)
 CROP_PX = 96                    # square crop = 1.5 squares, so tall pieces leaning outward stay inside
@@ -26,7 +26,7 @@ CALIB_WH = (2592, 1944)         # resolution of the stored camera intrinsics
 
 
 def square_xy(sq: int):
-    return (-122.0625 + chess.square_file(sq) * SQ_MM, -122.0625 + chess.square_rank(sq) * SQ_MM)
+    return (-3.5 * SQ_MM + chess.square_file(sq) * SQ_MM, -3.5 * SQ_MM + chess.square_rank(sq) * SQ_MM)
 
 
 def rigid_fit_2d(measured, true):

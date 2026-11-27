@@ -20,6 +20,10 @@
     setup            Run once at a new place (venue) or after moving the camera / a Dobot base: registers the camera
                      on the EMPTY board, saves it, checks the light, calibrates both arms (they move) and reports
                      which squares the arms reach and how to move a base if needed.
+    reach-check      EMPTY board: the arm's cup visits every square at pick height (~3 cm above the board) and
+                     reports per square: reached or which limit stops it, joint angles J1-J3, distance, camera error.
+    -Board small     play / setup / reach-check on the 240 mm board (30 mm squares, one Dobot COM6) with its own
+                     calibration file config\robot_demo_calibration_small.json; default -Board big = the 279 mm board.
     venue-train      Retrain the square classifier on everything recorded so far (incl. new -Collect games),
                      ~15 minutes on the GPU; the game uses the new model at the next start.
     autonomous-game  Physical two-arm game. Fails closed and prints the missing items until every
@@ -35,13 +39,18 @@
   powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 play -NewGame
   powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 play -Guide -NewGame
   powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 setup
+  powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 setup -Board small
+  powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 reach-check -Board small
+  powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 play -Guide -NewGame -RobotSkill 15 -Board small
   powershell -ExecutionPolicy Bypass -File .\run-chess.ps1 venue-train
 #>
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo", "robot-game", "play", "setup", "venue-train")]
+    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo", "robot-game", "play", "setup", "venue-train", "reach-check")]
     [string]$Mode = "doctor",
+    [ValidateSet("big", "small")]
+    [string]$Board = "big",              # play / setup / reach-check: big = 279 mm board (default), small = 240 mm board, one Dobot
     [string]$Python = "",
     [string]$Stockfish = "",
     [string]$Registration = "",          # folder from 'calibrate' (default: newest .runtime\anchor_reg_pieces_*)
@@ -89,6 +98,11 @@ if ($Mode -eq "play") {
 $Setup = $false
 if ($Mode -eq "setup") {
     $Mode = "robot-game"; $NoTags = [switch]$true; $Human = [switch]$true; $Setup = $true
+}
+$ReachCheck = $false
+if ($Mode -eq "reach-check") {
+    # EMPTY board: the cup visits every square at pick height; reach, joint angles and distances per square
+    $Mode = "robot-game"; $NoTags = [switch]$true; $Human = [switch]$true; $ReachCheck = $true
 }
 if ($Mode -eq "venue-train") {
     # dataset from every recording (skips the ones already built), then fine-tune the current model on all of it
@@ -270,6 +284,8 @@ switch ($Mode) {
         $hc = if ($PSBoundParameters.ContainsKey("HumanColor") -and $HumanColor -ne "both") { $HumanColor } else { "black" }
         $a = @("-m", "chess_robot_hardware.robot_game", "--mode", $(if ($Human) { "human" } else { "dual" }), "--max-plies", "$plies", "--white-skill", "$WhiteSkill",
                "--black-skill", "$BlackSkill", "--think-s", "$ThinkTimeS", "--robot-skill", "$RobotSkill", "--human-color", $hc)
+        $a += @("--board", $Board)
+        if ($ReachCheck) { $a += "--reach-check" }
         if ($Guide) { $a += "--guide" }
         if ($NoWindow) { $a += "--no-window" }
         if ($StartMoves) { $a += @("--start-moves", $StartMoves) }

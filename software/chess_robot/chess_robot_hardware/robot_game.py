@@ -32,7 +32,8 @@ from .dual_game import find_stockfish
 from .end_effector import EFFECTORS, GRIPPER_TEST_STEPS, make_effector
 from .guarded_motion import run as run_program
 from .piece_vision import rigid_fit_2d
-from .robot_demo import CFG_PATH, PORT, PROMOTED_TAG_MIN, REPO, SIDE_OF, Arm, Demo, calibration_epoch, square_xy, tag_identity
+from .robot_demo import (BOARD_IS_DEFAULT, BOARD_NAME, CFG_PATH, PORT, SQUARE_MM, PROMOTED_TAG_MIN, REPO, SIDE_OF, Arm, Demo, calibration_epoch,
+                         square_xy, tag_identity)
 from .safety import SafetyFault
 
 OTHER = {"right": "left", "left": "right"}
@@ -41,8 +42,11 @@ SLOTS = {"right": [(-185.0, -140.0), (185.0, -140.0), (-185.0, -105.0), (185.0, 
                    (-185.0, -175.0), (185.0, -175.0), (-220.0, -105.0), (220.0, -105.0), (-220.0, -70.0), (220.0, -70.0)],
          "left": [(-185.0, 140.0), (185.0, 140.0), (-185.0, 105.0), (185.0, 105.0), (-185.0, 70.0), (185.0, 70.0),
                   (-185.0, 175.0), (185.0, 175.0), (-220.0, 105.0), (220.0, 105.0), (-220.0, 70.0), (220.0, 70.0)]}
+_BOARD_CFG = json.loads(CFG_PATH.read_text()) if CFG_PATH.exists() else {}
+if _BOARD_CFG.get("capture_slots_mm"):                 # a board's own slots (small board), else the big-board slots above
+    SLOTS = {side: [tuple(float(v) for v in xy) for xy in pts] for side, pts in _BOARD_CFG["capture_slots_mm"].items()}
 SLOT_CLEAR_OF_MARKER_MM = 40.0   # a captured piece is never put this close to a table marker (2026-11-27: pieces on tags)
-ON_BOARD_MM = 150.0
+ON_BOARD_MM = 4 * SQUARE_MM + 10.5            # 150 mm on the big board
 PROMOTED_TAGS = list(range(PROMOTED_TAG_MIN, PROMOTED_TAG_MIN + 16))   # promoted queens: even = White, odd = Black
 # Spare queen the operator leaves beside the board for the robot's promotion (board mm; config spare_queen_xy_mm
 # overrides): White's beside the h-file just past the middle, reached by COM5 that also reaches rank 8 (bases 8 cm
@@ -141,6 +145,9 @@ class Game(Demo):
         super().__init__(args)
         self.relay_tag = None
         self.disabled = set()     # arms left parked for this game (helper arm the camera could not calibrate)
+        single = self.cfg.get("single_arm")                   # a board played by one Dobot: the other arm takes no part
+        if single in ("right", "left"):
+            self.disabled = {s for s in ("right", "left") if s != single}
         self.captured = {"right": [], "left": []}     # tags in each arm's slots (slot index = list index)
         self.tops, self.tag_top = None, {}            # real-piece heights (setup_piece_heights)
         if not getattr(args, "gripper_test", False):  # the bench test only opens/closes the fingers
@@ -225,13 +232,16 @@ class Game(Demo):
         """Human game (not set-up / calibration runs): the arm that only helps the robot's own arm (hand-overs, far
         squares) and may be left out when it is unusable; None when every arm is required."""
         a = getattr(self, "args", None)
-        if getattr(a, "mode", "dual") != "human" or any(getattr(a, k, False) for k in ("setup", "calibrate_only", "calibrate_board", "recalibrate")):
+        if getattr(a, "mode", "dual") != "human" or any(getattr(a, k, False) for k in ("setup", "calibrate_only", "calibrate_board", "recalibrate",
+                                                                                     "reach_check")):
             return None
         return SIDE_OF[chess.BLACK if getattr(a, "human_color", "black") == "black" else chess.WHITE]
 
     def readonly_checks(self):
         helper = self.helper_side()
         for side, arm in self.arms.items():
+            if side in self.disabled:                          # one-Dobot board: the other arm is not used at all
+                continue
             try:
                 res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="readpose")
             except Exception as exc:                       # e.g. its USB cable is out
@@ -886,7 +896,7 @@ class Game(Demo):
         The tool is rotated about the cup axis (J4) so the servo box does not hide the cup from the camera."""
         arm = self.arms[side]; tz = self.travel_z(arm); H = tz + self.cfg["cup_height_offset_mm"]
         home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
-        squares = [chess.parse_square(s) for s in self.CAL_SQUARES[side]]
+        squares = [chess.parse_square(s) for s in (self.cfg.get("cal_squares") or self.CAL_SQUARES)[side]]
         squares = [q for q in squares if arm.reachable(*square_xy(q))[0]]
         self.show(title=f"Calibrating {arm.c['name']} over {len(squares)} squares (no suction)", banner="ROBOT MOVING - hands off the board")
         pts, cur, view = [], home, None
@@ -939,6 +949,66 @@ class Game(Demo):
                  yaw=round(arm.c["yaw"], 2), tool=round(arm.c["tool"], 1), max_point_error_mm=round(float(err.max()), 2)
                  )
 
+    # ---------- reach check (one-Dobot board) ----------
+    def reach_check(self, side):
+        """EMPTY board: the cup visits every square at the lowest pick height (a pawn's top, so it stays well above the
+        empty board) and the camera checks it is over the square. Per square: reached or the limit that stops it, joint
+        angles J1-J3 read back from the arm, cup distance from the base axis, camera error. Saved in the run folder
+        (reach_check_<arm>.json) and as config "reach_check"; nothing else in the calibration changes."""
+        arm = self.arms[side]; name = arm.c["name"]; tz = self.travel_z(arm); hz = arm.home["z_mm"]
+        home = np.array([arm.home["x_mm"], arm.home["y_mm"]])
+        top = min(self.tops.values()) if self.tops else float(self.cfg["cube_top_mm"])
+        pz = self.pick_z_for(top)[0]; H = pz + float(self.cfg["cup_height_offset_mm"])
+        order = [chess.square(f if r % 2 == 0 else 7 - f, r) for r in range(8) for f in range(8)]     # rank by rank, snake
+        view = float(arm.c.get("view_wrist_deg") or 0.0)
+        self.show(title=f"Reach check {name}: every square, cup {top:.0f} mm above the empty board", banner="ROBOT MOVING - hands off the board")
+        rows, cur = [], home
+        self.program(side, self.vertical(hz, tz), execute=True, name="rc_up")
+        if view:
+            self.program(side, [{"type": "wrist", "dj4": view}], execute=True, name="rc_wrist")
+        try:
+            for q in order:
+                x, y = square_xy(q); f = arm.b2f(x, y); n = chess.square_name(q)
+                row = {"square": n, "cup_radius_mm": round(float(np.hypot(x - arm.c["axis"][0], y - arm.c["axis"][1])), 1),
+                       "flange_radius_mm": round(float(np.hypot(*f)), 1)}
+                ok, why = arm.reachable(x, y)
+                if not ok:
+                    row.update(reached=False, limit=why); rows.append(row); self.log("reach_square", **row); continue
+                try:
+                    self.program(side, self.lateral(cur, f), execute=True, name=f"rc_{n}_over", fast=True); cur = f
+                    self.program(side, self.vertical(tz, pz) + [{"type": "wait", "s": 0.4}], execute=True, name=f"rc_{n}_down")
+                except SafetyFault as exc:
+                    row.update(reached=False, limit=str(exc)[:160]); rows.append(row); self.log("reach_square", **row)
+                    continue
+                sp = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name=f"rc_{n}_pose")["start_pose"]
+                fr = self.vision.grab(); cup = self.vision.cup(fr, self.vision.project(*arm.f2b(*f), H), gate_px=70)
+                err = None if cup is None else round(float(np.hypot(*(self.vision.ray(cup, H) - np.array([x, y])))), 1)
+                row.update(reached=True, j1_deg=round(float(sp["j1_deg"]), 2), j2_deg=round(float(sp["j2_deg"]), 2),
+                           j3_deg=round(float(sp["j3_deg"]), 2), z_mm=round(float(sp["z_mm"]), 1), camera_error_mm=err)
+                rows.append(row); self.log("reach_square", **row)
+                self.program(side, self.vertical(pz, tz), execute=True, name=f"rc_{n}_up")
+        finally:
+            back = [{"type": "wrist", "dj4": -view}] if view else []
+            self.program(side, back + self.lateral(cur, home) + self.vertical(tz, hz), execute=True, z_floor=hz, name="rc_home", fast=True)
+        reached = [r["square"] for r in rows if r.get("reached")]; missed = [r for r in rows if not r.get("reached")]
+        errs = [r["camera_error_mm"] for r in rows if r.get("camera_error_mm") is not None]
+        (self.run_dir / f"reach_check_{name}.json").write_text(json.dumps(rows, indent=1))
+        self.cfg["reach_check"] = {"time": datetime.now().isoformat(timespec="seconds"), "arm": name, "reached": len(reached),
+                                   "missed": {r["square"]: r["limit"] for r in missed},
+                                   "camera_error_mm_max": max(errs) if errs else None}
+        CFG_PATH.write_text(json.dumps(self.cfg, indent=2))
+        print(f"\nReach check {name}: {len(reached)}/64 squares reached at pick height"
+              + (f"; camera error mean {np.mean(errs):.1f} mm, max {max(errs):.1f} mm" if errs else ""), flush=True)
+        print("  square  cup r mm   J1     J2     J3   cam err", flush=True)
+        for r in rows:
+            if r.get("reached"):
+                print(f"  {r['square']:4s}   {r['cup_radius_mm']:6.1f}  {r['j1_deg']:6.1f} {r['j2_deg']:6.1f} {r['j3_deg']:6.1f}   "
+                      f"{'-' if r['camera_error_mm'] is None else r['camera_error_mm']}", flush=True)
+            else:
+                print(f"  {r['square']:4s}   {r['cup_radius_mm']:6.1f}   NOT reached: {r['limit']}", flush=True)
+        self.log("reach_check_done", arm=name, reached=len(reached), missed=[r["square"] for r in missed])
+        return rows
+
     # ---------- venue set-up ----------
     BASE_DIST_MM = (295.0, 309.0)      # base axis distance from the board centre: all 64 squares, >= 7 shared (sim)
     BASE_LATERAL_MM = 15.0
@@ -951,13 +1021,15 @@ class Game(Demo):
     def placement_advice(self):
         """Lines telling the operator how to move a Dobot base so both arms cover the board with hand-over squares."""
         out = []
+        if self.cfg.get("single_arm"):                   # one Dobot: the reach check reports what it covers
+            return out
         for side in ("right", "left"):
             ax = self.arms[side].c["axis"]; name = self.arms[side].c["name"]
             dist = -ax[1] if side == "right" else ax[1]; lo, hi = self.BASE_DIST_MM
             if dist < lo:
-                out.append(f"{name}: base is {dist - 139.5:.0f} mm from the board edge - move it {lo + 7 - dist:.0f} mm AWAY from the board")
+                out.append(f"{name}: base is {dist - 4 * SQUARE_MM:.0f} mm from the board edge - move it {lo + 7 - dist:.0f} mm AWAY from the board")
             elif dist > hi:
-                out.append(f"{name}: base is {dist - 139.5:.0f} mm from the board edge - move it {dist - (hi - 7):.0f} mm CLOSER to the board")
+                out.append(f"{name}: base is {dist - 4 * SQUARE_MM:.0f} mm from the board edge - move it {dist - (hi - 7):.0f} mm CLOSER to the board")
             if abs(ax[0]) > self.BASE_LATERAL_MM:
                 toward = "h-file" if ax[0] < 0 else "a-file"
                 out.append(f"{name}: base is {abs(ax[0]):.0f} mm off the board centre line - slide it {abs(ax[0]):.0f} mm toward the {toward} side")
@@ -1173,7 +1245,7 @@ class Game(Demo):
         """Set-up steps 3-4: both arms calibrated against the camera, coverage report, start position read."""
         if input("3/4  Both arms will now move (calibration, about 2 minutes). Type GO and press Enter: ").strip().upper() != "GO":
             return
-        for side in ("right", "left"):
+        for side in [s for s in ("right", "left") if s not in self.disabled]:
             self.show(title=f"Calibrating {self.arms[side].c['name']} (camera sweep)")
             try:
                 self.recalibrate(side, ups[side], rebooted=True)
@@ -1192,16 +1264,19 @@ class Game(Demo):
                 self.log("board_cal_skipped", arm=self.arms[side].c["name"], reason=str(exc))
         cov = self.coverage()
         print("\n4/4  Result", flush=True)
-        for side in ("right", "left"):
+        for side in [s for s in ("right", "left") if s not in self.disabled]:
             a = self.arms[side].c; dist = -a["axis"][1] if side == "right" else a["axis"][1]
-            print(f"  {a['name']}: base {dist - 139.5:.0f} mm from the board edge, {a['axis'][0]:+.0f} mm sideways; "
+            print(f"  {a['name']}: base {dist - 4 * SQUARE_MM:.0f} mm from the board edge, {a['axis'][0]:+.0f} mm sideways; "
                   f"reaches {len(cov[side])} squares; board fit {a.get('board_fit_rms_mm', 0):.1f} mm", flush=True)
         print(f"  shared squares (hand-over): {len(cov['shared'])}; unreachable: {len(cov['unreachable'])} "
               f"{' '.join(sorted(chess.square_name(q) for q in cov['unreachable']))}", flush=True)
         advice = self.placement_advice()
         for line in advice:
             print("  MOVE: " + line, flush=True)
-        if advice or cov["unreachable"] or not cov["shared"]:
+        if self.cfg.get("single_arm"):
+            print("  One Dobot: next, with the board EMPTY, the reach check (every square at pick height):", flush=True)
+            print("     powershell -ExecutionPolicy Bypass -File .\\run-chess.ps1 reach-check -Board small", flush=True)
+        elif advice or cov["unreachable"] or not cov["shared"]:
             print("  -> move the base(s) as above (the 12 V can stay on), then run the set-up again.", flush=True)
         else:
             print("  Placement OK.", flush=True)
@@ -1382,7 +1457,8 @@ class Game(Demo):
         global STATE_PATH
         a = self.args
         human_color = None if a.mode == "dual" else (chess.BLACK if a.human_color == "black" else chess.WHITE)
-        STATE_PATH = REPO / ".runtime" / f"robot_game_state_{a.mode}{self.STATE_SUFFIX}.json"
+        board = "" if BOARD_IS_DEFAULT else f"_{BOARD_NAME}"                # each board keeps its own saved game
+        STATE_PATH = REPO / ".runtime" / f"robot_game_state_{a.mode}{self.STATE_SUFFIX}{board}.json"
         self.paused = False
         self.log("start", run_dir=str(self.run_dir), mode=a.mode, plan_only=a.plan_only,
                  human=None if human_color is None else a.human_color, white_skill=a.white_skill,
@@ -1407,6 +1483,15 @@ class Game(Demo):
         if getattr(a, "setup", False):
             self.venue_setup(stale, ups); return
         self.correct_camera()
+        if getattr(a, "reach_check", False):
+            if input("Reach check: the board must be EMPTY - the cup visits every square, about 3 cm above it. "
+                     "Type GO and press Enter: ").strip().upper() != "GO":
+                self.log("stopped_by_operator"); return
+            for side in [s for s in ("right", "left") if s not in self.disabled]:
+                if side in stale:
+                    self.recalibrate(side, ups[side], rebooted=True)
+                self.reach_check(side)
+            return
         sf = a.stockfish or find_stockfish()
         engines = {}
         if a.mode == "dual":
@@ -1642,6 +1727,8 @@ def main() -> int:
     ap.add_argument("--start-moves", default="")
     ap.add_argument("--stockfish", default=None)
     ap.add_argument("--plan-only", action="store_true")
+    ap.add_argument("--board", choices=("big", "small"), default=BOARD_NAME,
+                    help="Board: big (279 mm, default) or small (240 mm, one Dobot) - read at start-up (board_profile)")
     ap.add_argument("--new-game", action="store_true", help="Fresh game from the start position (ignores any saved game)")
     ap.add_argument("--turn", choices=("white", "black"), default="white",
                     help="Side to move when playing from an arbitrary position read by the camera")
@@ -1657,6 +1744,8 @@ def main() -> int:
                     help="Pieces without AprilTags: the camera classifies every square (empty / white / black) and the game "
                          "tracks which piece is where from the moves (table anchor tags 40-43 are still used)")
     ap.add_argument("--classifier", default=None, help="--no-tags: square classifier (default .runtime/piece_model/latest.pt)")
+    ap.add_argument("--reach-check", action="store_true",
+                    help="EMPTY board: the cup visits every square at pick height; reports reach, joint angles, distances")
     ap.add_argument("--setup", action="store_true",
                     help="Venue set-up: camera registration on the empty board, both arms calibrated, coverage report")
     ap.add_argument("--collect", action="store_true",
