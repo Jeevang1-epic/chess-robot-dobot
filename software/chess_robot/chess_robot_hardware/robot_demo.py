@@ -206,12 +206,12 @@ class Demo:
                                   "run the camera J1 re-calibration first (base angle is not kept across power cycles)")
         self.log("calibration_valid", uptimes=uptimes)
 
-    def read_uptimes(self):
+    def read_uptimes(self, skip=()):
         from .dobot_adapter import (CMD_GET_DEVICE_TIME, DOBOT_ARM_USB_SERIALS, DobotUSBTransport, ReadOnlySerialGuard,
                                     open_dobot_serial_no_reset, verify_dobot_port_serial)
         import struct
         out = {}
-        for side in ("right", "left"):
+        for side in [s for s in ("right", "left") if s not in skip]:
             verify_dobot_port_serial(PORT[side], expected_serial=DOBOT_ARM_USB_SERIALS[side])
             raw = open_dobot_serial_no_reset(PORT[side])
             try:

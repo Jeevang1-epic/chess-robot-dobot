@@ -122,11 +122,13 @@ def choose_move(engine, board, think_s, plan, log, analyst=None):
 
 class Game(Demo):
     RUN_PREFIX = "robot_game"
+    disabled = frozenset()            # arms left out of this game (disable_helper); every arm takes part by default
     STATE_SUFFIX = ""                 # saved-game file suffix (the untagged game keeps its own)
 
     def __init__(self, args):
         super().__init__(args)
         self.relay_tag = None
+        self.disabled = set()     # arms left parked for this game (helper arm the camera could not calibrate)
         self.captured = {"right": [], "left": []}     # tags in each arm's slots (slot index = list index)
         self.tops, self.tag_top = None, {}            # real-piece heights (setup_piece_heights)
         if not getattr(args, "gripper_test", False):  # the bench test only opens/closes the fingers
@@ -207,16 +209,30 @@ class Game(Demo):
         return max(float(arm.c["transit_z_mm"]), float(arm.home["z_mm"]) if arm.home else -1e9)
 
     # ---------- readiness ----------
+    def helper_side(self):
+        """Human game (not set-up / calibration runs): the arm that only helps the robot's own arm (hand-overs, far
+        squares) and may be left out when it is unusable; None when every arm is required."""
+        a = getattr(self, "args", None)
+        if getattr(a, "mode", "dual") != "human" or any(getattr(a, k, False) for k in ("setup", "calibrate_only", "calibrate_board", "recalibrate")):
+            return None
+        return SIDE_OF[chess.BLACK if getattr(a, "human_color", "black") == "black" else chess.WHITE]
+
     def readonly_checks(self):
+        helper = self.helper_side()
         for side, arm in self.arms.items():
-            res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="readpose")
+            try:
+                res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="readpose")
+            except Exception as exc:                       # e.g. its USB cable is out
+                if side != helper:
+                    raise
+                self.disable_helper(side, exc); continue
             sp = res["start_pose"]; arm.home = sp; r = math.hypot(sp["x_mm"], sp["y_mm"])
             if r > 170 or sp["z_mm"] > arm.c["transit_z_mm"] + 20.0:
                 raise SafetyFault(f"{arm.c['name']} is not parked near its base (flange r={r:.0f} mm, z={sp['z_mm']:.1f}): "
                                   "move it back by hand with 12 V off, then restart")
             self.log("arm_ok", arm=arm.c["name"], eeprom=res.get("eeprom_sn"), bias=res.get("controller_bias_mm"),
                      home=[round(sp[k], 2) for k in ("x_mm", "y_mm", "z_mm", "j1_deg")])
-        ups = self.read_uptimes(); now = time.time(); self.t_uptime_read = now; stale = []
+        ups = self.read_uptimes(skip=self.disabled); now = time.time(); self.t_uptime_read = now; stale = []
         for side, up in ups.items():
             expected = self.cfg["controller_uptime_at_calibration_s"][side] + (now - calibration_epoch(self.cfg, side))
             if up < expected - 120:
@@ -519,9 +535,11 @@ class Game(Demo):
 
     # ---------- move planning ----------
     def can(self, side, sq):
-        return self.arms[side].reachable(*square_xy(sq))[0]
+        return side not in self.disabled and self.arms[side].reachable(*square_xy(sq))[0]
 
     def free_slot(self, side, extra=0):
+        if side in self.disabled:
+            return None
         n = len(self.captured[side]) + extra
         for i, xy in enumerate(SLOTS[side]):
             if i >= n and self.arms[side].reachable(*xy)[0]:
@@ -1008,11 +1026,21 @@ class Game(Demo):
             if not self.paused:
                 return None
 
+    def disable_helper(self, side, why):
+        """Human game: the helper arm (it only hands pieces over / reaches the far side) could not be calibrated, e.g.
+        the camera does not see its park area. The game goes on with the robot's own arm; the helper stays parked and
+        is never moved (its base angle zero is unknown after a power cycle). Moves only it could make are skipped."""
+        self.disabled = set(self.disabled) | {side}; name = self.arms[side].c["name"]
+        self.log("arm_disabled", arm=name, reason=str(why))
+        print(f"WARNING: {name} is not usable ({why}).\n  The game continues with "
+              f"{self.arms[OTHER[side]].c['name']} only; {name} stays parked and does not move. Moves only {name} could "
+              f"reach are not played. To use {name} again: connect it, the camera must see its parked cup, then restart.", flush=True)
+
     def pause_on_fault(self, exc, where):
         self.log("fault_paused", where=where, reason=str(exc))
         print(f"\nPAUSED after a problem ({where}): {exc}\nFix it if needed, then type C to continue (N new game, E end)", flush=True)
         self.show(banner="PAUSED - see terminal; C to continue", banner_color=(0, 0, 255))
-        for side in ("right", "left"):
+        for side in [s for s in ("right", "left") if s not in self.disabled]:
             try:
                 self.go_home(side)
             except Exception as e2:
@@ -1135,9 +1163,15 @@ class Game(Demo):
                 self.show(title="Type GO in the terminal to start", lines=self.status_lines(board))
                 if input("Type GO and press Enter to start (anything else = stop): ").strip().upper() != "GO":
                     self.log("stopped_by_operator"); return
-                for side in (["right", "left"] if a.recalibrate or a.calibrate_board else stale):
+                for side in [s for s in (["right", "left"] if a.recalibrate or a.calibrate_board else stale) if s not in self.disabled]:
                     self.show(title=f"Calibrating {self.arms[side].c['name']} (camera sweep)")
-                    self.recalibrate(side, ups[side], rebooted=side in self.rebooted)
+                    helper = human_color is not None and side != SIDE_OF[not human_color]
+                    try:
+                        self.recalibrate(side, ups[side], rebooted=side in self.rebooted)
+                    except SafetyFault as exc:
+                        if not helper or a.calibrate_only or a.calibrate_board:
+                            raise
+                        self.disable_helper(side, exc)
                 if a.calibrate_board:
                     for side in ("right", "left"):
                         self.calibrate_board(side)
@@ -1243,7 +1277,7 @@ class Game(Demo):
                     self.show(highlight=[(mv.from_square, (255, 200, 0)), (mv.to_square, (255, 200, 0))])
                     self.save_state(board, tags); (self.run_dir / "game.pgn").write_text(str(game) + "\n", encoding="utf-8")
                     continue
-                full = [s for s in ("right", "left") if self.free_slot(s) is None]
+                full = [s for s in ("right", "left") if s not in self.disabled and self.free_slot(s) is None]
                 if full and not a.plan_only:
                     who = " and ".join(self.arms[s].c["name"] for s in full)
                     print(f"Capture area of {who} is full: take the captured pieces away from beside the board, then type C", flush=True)

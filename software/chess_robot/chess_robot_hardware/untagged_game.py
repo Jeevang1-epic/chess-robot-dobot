@@ -31,7 +31,7 @@ import chess.engine
 import cv2
 import numpy as np
 
-from .piece_vision import CLASSES, CLS, BoardCamera, infer_move, label_vector, occupancy, square_centre_px
+from .piece_vision import MARGIN_SQ, PX_PER_SQ, CLASSES, CLS, BoardCamera, infer_move, label_vector, occupancy, square_centre_px
 from .robot_demo import REPO, SIDE_OF, square_xy, tag_identity
 from .robot_game import SLOTS, Game
 from .safety import SafetyFault
@@ -42,11 +42,21 @@ HUMAN_MEAN_DIFF_MIN = 2.0    # collect mode, human move: a square counts as chan
                              # queen d8 -> a5, dark square to dark square, stayed below 3.0; still squares 0.3-0.9)
 INTRUDER_MIN = 12.0          # a square outside the move changed this much since the last confirmed position: a hand / object
 CLEAR_WAIT_S = 60.0          # waiting longer than this for a clear board pauses the game (a piece was moved by hand)
+SHADOW_CHECK_S = 1.0         # changed squares still this long: ask the classifier whether the pieces are still as expected
+CAMERA_RECHECK_S = 8.0       # human turn: a board matching no legal move this long on >= CAMERA_RECHECK_SQUARES squares
+CAMERA_RECHECK_SQUARES = 3   # -> the camera may have been knocked: register it on the board again (once per turn)
+SHADOW_ACCEPT_P = 0.9        # ... and accept the change as shadow / light when every one reads as expected this surely
+                             # (2026-11-27: a shadow over c1-e1 / a2-c2 paused a game for 60 s with nothing moved)
 STATIC_MAX = 2.0             # a square whose image changed less than this since the last confirmed position is "unchanged"
 PICK_MEAN_DIFF_MIN = 3.0     # collect mode: piece gone when the square centre's mean grey level change is at least this
                              # (measured 2026-11-21: black pawn lifted off dark c7 5.7; untouched squares 0.4-1.7;
                              # white pawn off light e2 far larger)
 COLOR_CLS = {chess.WHITE: CLS["white"], chess.BLACK: CLS["black"]}
+
+
+def near(squares):
+    """The squares and every square touching them (a tall piece lifted off a square changes its neighbours' image)."""
+    return {q for s in squares for q in chess.SQUARES if chess.square_distance(q, s) <= 1}
 
 
 def move_squares(board, mv):
@@ -223,15 +233,25 @@ class UntaggedGame(Game):
         now = self.top_grey(); c = np.array([self.square_changed(q, self._ref, now) for q in chess.SQUARES])
         return c - float(np.median(c))
 
-    def wait_board_clear(self, allowed=frozenset()):
+    def pieces_as_expected(self, squares, expected):
+        """True when the classifier reads every one of these squares as the game expects (expected: (64,) class
+        labels) with confidence: the image changed there, but the pieces did not (a shadow, a light switched)."""
+        p = self.probs(2)
+        return all(float(p[q][int(expected[q])]) >= SHADOW_ACCEPT_P for q in squares)
+
+    def wait_board_clear(self, allowed=frozenset(), expected=None):
         """Before an arm moves: nothing may move over the board (a hand) and no square outside `allowed` may have
-        changed since the last confirmed position (a hand resting on the board, an object, a nudged piece)."""
+        changed since the last confirmed position (a hand resting on the board, an object, a nudged piece).
+        With `expected` ((64,) labels of the position): squares that changed but still clearly show the expected
+        pieces after SHADOW_CHECK_S of stillness are a shadow / light change: accepted, the game goes on."""
         if self.top_or_none() is None:
             return
-        t0 = time.time(); told = False; prev = self.top_grey(); still_since = None
+        t0 = time.time(); told = False; prev = self.top_grey(); still_since = None; quiet_since = None
+        m = int(MARGIN_SQ * PX_PER_SQ)                     # motion counts over the squares only, not the table margin
         while True:
             time.sleep(0.25); cur = self.top_grey()
-            moving = float(np.mean(np.abs(cur.astype(np.int16) - prev.astype(np.int16)))) > BOARD_STILL_MAX; prev = cur
+            moving = float(np.mean(np.abs(cur[m:-m, m:-m].astype(np.int16) - prev[m:-m, m:-m].astype(np.int16)))) > BOARD_STILL_MAX
+            prev = cur
             c = self.changes_since_reference()
             intruders = [] if c is None else [q for q in chess.SQUARES if q not in allowed and c[q] >= INTRUDER_MIN]
             if not moving and not intruders:
@@ -247,6 +267,14 @@ class UntaggedGame(Game):
                 print(f"HANDS OFF THE BOARD - the robot waits ({where})", flush=True)
                 self.show(banner="HANDS OFF THE BOARD - robot waiting", banner_color=(0, 0, 255))
                 self.log("waiting_for_clear_board", squares=[chess.square_name(q) for q in intruders][:8], moving=moving); told = True
+            if intruders and not moving and expected is not None:
+                quiet_since = quiet_since or time.time()
+                if time.time() - quiet_since >= SHADOW_CHECK_S and self.pieces_as_expected(intruders, expected):
+                    self.log("light_change_accepted", squares=[chess.square_name(q) for q in intruders][:8])
+                    self.set_reference(); self.show(banner=None)
+                    return
+            else:
+                quiet_since = None
             if time.time() - t0 > CLEAR_WAIT_S and intruders and not moving:
                 raise SafetyFault("something changed on the board at " + " ".join(chess.square_name(q) for q in intruders[:6])
                                   + ": put the pieces back as they were (or remove the object), then type C")
@@ -274,7 +302,7 @@ class UntaggedGame(Game):
         if not self.collect:
             return super().pause_on_fault(exc, where)
         self.log("fault", where=where, reason=str(exc))
-        for side in ("right", "left"):
+        for side in [s for s in ("right", "left") if s not in self.disabled]:
             try:
                 self.go_home(side)
             except Exception as e2:
@@ -357,7 +385,9 @@ class UntaggedGame(Game):
                 raise SafetyFault(f"leg {i + 1}: no piece expected on {chess.square_name(a)}")
             want = COLOR_CLS[tag_identity(tag)[0]]; t_end = time.time() + 8.0
             if not self.collect:
-                self.wait_board_clear(self._move_sq)
+                # squares next to the robot's own earlier legs changed with them (the captured piece leaned into them)
+                done = {q for _, x, y in legs[:i] for q in (x, y) if q != "slot"}
+                self.wait_board_clear(self._move_sq | near(done), expected=label_vector(occupancy(board)))
             self._before = self.top_or_none()                       # arms at home: reference for the pick check
             while not self.collect and float(self.probs(2)[a][want]) < 0.5:
                 c = self.changes_since_reference() if i == 0 else None
@@ -394,6 +424,7 @@ class UntaggedGame(Game):
         self.show(title=f"YOUR MOVE ({side})", lines=self.status_lines(board, guide), banner=None)
         self.log("human_turn", side=side, guide=bool(guide))
         prev, since, illegal = None, time.time(), False
+        illegal_since, rechecked = None, False
         while True:
             c = self.poll_commands() if hasattr(self, "cmds") else None
             if c:
@@ -416,13 +447,30 @@ class UntaggedGame(Game):
                 return accepted
             if time.time() - since < 4.0:                   # unclear (hand in view, piece in the hand): keep looking
                 time.sleep(0.2); continue
+            if illegal and not rechecked and len(info["disagree"]) >= CAMERA_RECHECK_SQUARES \
+                    and time.time() - illegal_since >= CAMERA_RECHECK_S:
+                rechecked = True                            # once per turn: several squares at once = camera knocked?
+                if self.recheck_camera():
+                    prev = None; continue                   # read the board again with the new camera pose
             if not illegal:
-                illegal = True
+                illegal = True; illegal_since = time.time()
                 sq = " ".join(info["disagree"][:6]) or "(two moves look alike)"
                 self.show(banner=f"Board does not match a legal move: {sq}", banner_color=(0, 0, 255))
                 self.log("illegal_move", squares=info["disagree"], status=info["status"], runner_up=info.get("runner_up"))
                 print(f"Board does not match a legal move - check squares {sq} (put the piece back or finish the move)", flush=True)
             time.sleep(0.3)
+
+    def recheck_camera(self):
+        """The board suddenly matches no legal move on several squares: the camera may have been knocked (2026-11-27:
+        the laptop moved and pulled the camera cable; 5 squares read wrong, a legal move was refused). Register it on
+        the board again, as at the start. True when the new pose was taken; the old one is kept when that fails."""
+        try:
+            rep = self.correct_camera(frames=4, wait_s=3.0)
+        except Exception as exc:                            # markers covered, board not readable: keep the old pose
+            self.log("camera_recheck_failed", reason=str(exc)); return False
+        self.log("camera_rechecked", change_mm=rep.get("change_mm"), mode=rep.get("mode"), rms_mm=rep.get("rms_mm"))
+        print(f"Camera re-aligned on the board (moved {rep.get('change_mm')} mm) - reading the board again", flush=True)
+        return True
 
     def judge_human_move(self, board, mv, info):
         """The human move to accept, or None. A confident classifier answer is taken as it is. When the classifier

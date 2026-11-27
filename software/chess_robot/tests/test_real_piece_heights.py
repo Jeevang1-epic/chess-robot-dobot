@@ -98,3 +98,18 @@ def test_absurd_board_thickness_is_refused(bad):
     from chess_robot_hardware.robot_game import board_raise_mm
     with pytest.raises(SafetyFault, match="board_thickness_mm"):
         board_raise_mm(dict(CFG, board_thickness_mm=bad))
+
+
+def test_a_disabled_helper_arm_is_never_planned():
+    from chess_robot_hardware.robot_game import Game
+    g = fake_game(TOPS)
+    g.disabled = set(); g.captured = {"right": [], "left": []}
+    for name in ("can", "free_slot", "disable_helper"):
+        setattr(g, name, getattr(Game, name).__get__(g))
+    g.log = lambda *a, **k: None
+    import chess
+    assert g.can("left", chess.E7) and g.free_slot("left") is not None
+    g.disable_helper("left", "no sweep pose keeps the cup in camera view")
+    assert not any(g.can("left", q) for q in chess.SQUARES)
+    assert g.free_slot("left") is None
+    assert g.can("right", chess.E2)                       # the robot's own arm keeps playing

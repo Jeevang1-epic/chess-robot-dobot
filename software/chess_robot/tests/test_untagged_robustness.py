@@ -189,3 +189,66 @@ def test_collect_needs_a_second_read_before_taking_the_classifier_move(monkeypat
     g = game(); g.probs = _reads(real, b)
     g.square_changed = lambda q, a, c: 0.5
     assert g.collect_decide(b, chess.Move.from_uci("c5c4"), None, None) is None
+
+
+def _shadow_game(monkeypatch, classifier_agrees):
+    import chess_robot_hardware.untagged_game as ug
+    from chess_robot_hardware.piece_vision import label_vector, occupancy
+    monkeypatch.setattr(ug.time, "sleep", lambda s: None)
+    clock = iter(np.arange(0, 1000, 1.0)); monkeypatch.setattr(ug.time, "time", lambda: next(clock))
+    c = np.zeros(64)
+    for q in (chess.C1, chess.D1, chess.E1, chess.A2, chess.B2, chess.C2):
+        c[q] = 20.0                                             # 2026-11-27: shadow over White's queenside
+    g = game(c); img = np.zeros((576, 576), np.uint8); g.top_or_none = lambda: img; g.top_grey = lambda: img
+    expected = label_vector(occupancy(chess.Board()))
+    p = np.eye(3)[expected]
+    if not classifier_agrees:
+        p = p.copy(); p[chess.D1] = [0.8, 0.1, 0.1]              # the queen is really gone from d1
+    g.probs = lambda frames=2: p
+    g.set_reference = lambda: g.logs.append("reference_reset")
+    return g, expected
+
+
+def test_shadow_over_unmoved_pieces_does_not_pause_the_game(monkeypatch):
+    g, expected = _shadow_game(monkeypatch, classifier_agrees=True)
+    g.wait_board_clear(frozenset({chess.B1, chess.C3}), expected=expected)
+    assert "light_change_accepted" in g.logs and "reference_reset" in g.logs
+
+
+def test_a_really_moved_piece_still_pauses_the_game(monkeypatch):
+    import pytest
+    from chess_robot_hardware.safety import SafetyFault
+    g, expected = _shadow_game(monkeypatch, classifier_agrees=False)
+    with pytest.raises(SafetyFault, match="d1"):
+        g.wait_board_clear(frozenset({chess.B1, chess.C3}), expected=expected)
+    assert "light_change_accepted" not in g.logs
+
+
+def test_near_squares_are_the_square_and_its_neighbours():
+    from chess_robot_hardware.untagged_game import near
+    assert near({chess.D4}) == {chess.C3, chess.D3, chess.E3, chess.C4, chess.D4, chess.E4, chess.C5, chess.D5, chess.E5}
+    assert near({chess.A1}) == {chess.A1, chess.B1, chess.A2, chess.B2}
+
+
+def test_movement_on_the_table_margin_does_not_stop_the_robot(monkeypatch):
+    import chess_robot_hardware.untagged_game as ug
+    monkeypatch.setattr(ug.time, "sleep", lambda s: None)
+    clock = iter(np.arange(0, 100, 0.25)); monkeypatch.setattr(ug.time, "time", lambda: next(clock))
+    g = game(); still = np.zeros((576, 576), np.uint8)
+    hand_at_edge = still.copy(); hand_at_edge[:20, :] = 200; hand_at_edge[:, -20:] = 200    # only the margin changes
+    seq = iter([still, hand_at_edge, still, hand_at_edge] * 10)
+    g.top_or_none = lambda: still; g.top_grey = lambda: next(seq)
+    g.wait_board_clear(frozenset())
+    assert "waiting_for_clear_board" not in g.logs
+
+
+def test_camera_recheck_keeps_the_old_pose_when_it_fails():
+    from chess_robot_hardware.safety import SafetyFault
+    g = game()
+
+    def fails(**kw):
+        raise SafetyFault("none of the table markers 40-43 is visible")
+    g.correct_camera = fails
+    assert g.recheck_camera() is False and "camera_recheck_failed" in g.logs
+    g2 = game(); g2.correct_camera = lambda **kw: {"ok": True, "change_mm": 6.6, "mode": "in-plane", "rms_mm": 0.5}
+    assert g2.recheck_camera() is True and "camera_rechecked" in g2.logs
