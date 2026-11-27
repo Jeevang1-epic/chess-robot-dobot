@@ -72,11 +72,11 @@
     "min_travel_clearance_mm": 10.0
   },
   "profile": {
-    "coord_speed_mm_s": 180,
-    "coord_accel_mm_s2": 260,
-    "joint_speed_deg_s": 100,
+    "coord_speed_mm_s": 220,
+    "coord_accel_mm_s2": 400,
+    "joint_speed_deg_s": 140,
     "ratio_pct": 100,
-    "max_vertical_step_mm": 50,
+    "max_vertical_step_mm": 70,
     "max_lateral_mm": 150
   },
   "arms": {
@@ -133,12 +133,12 @@
     "max_hover_correction_mm": 15.0
   },
   "fast_profile": {
-    "coord_speed_mm_s": 200,
-    "coord_accel_mm_s2": 300,
-    "joint_speed_deg_s": 120,
+    "coord_speed_mm_s": 300,
+    "coord_accel_mm_s2": 600,
+    "joint_speed_deg_s": 200,
     "ratio_pct": 100
   },
-  "_speed_note": "max-speed tuned for ROSCon: 180 mm/s x 100% = 180 mm/s (accel 260 mm/s^2, J1 100 deg/s) pick/place with 1.5 s suction dwell; fast_profile 200 mm/s x 100% (accel 300 mm/s^2, J1 120 deg/s) transit/home (was 80 mm/s, 120 mm/s^2, 2.5 s dwell).",
+  "_speed_note": "2026-11-27 step 1 (to be confirmed live; roll back to 180/260/100 + 200/300/120, vertical 50 if pieces swing or picks slip): carrying 220 mm/s, accel 400 mm/s^2, J 140 deg/s, one 70 mm vertical move; empty moves 300 mm/s, accel 600, J 200 deg/s. Moves of 5-12 cm are acceleration-limited. Before: 180 mm/s x 100% = 180 mm/s (accel 260 mm/s^2, J1 100 deg/s) pick/place with 1.5 s suction dwell; fast_profile 200 mm/s x 100% (accel 300 mm/s^2, J1 120 deg/s) transit/home (was 80 mm/s, 120 mm/s^2, 2.5 s dwell).",
   "history": [
     {
       "time": "2026-11-16T12:10:21",

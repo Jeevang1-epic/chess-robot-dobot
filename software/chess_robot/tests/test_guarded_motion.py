@@ -97,9 +97,9 @@ def test_program_profile_defaults_are_conservative_and_caps_enforced():
     fast = program_profile({"max_vertical_step_mm": 50, "max_lateral_mm": 150, "coord_speed_mm_s": 40,
                             "joint_speed_deg_s": 45, "ratio_pct": 50})
     assert fast["coord_speed_mm_s"] == 40 and fast["ratio_pct"] == 50
-    for bad in ({"max_vertical_step_mm": 60}, {"max_lateral_mm": 200}, {"coord_speed_mm_s": 210},
-                {"coord_accel_mm_s2": 350}, {"coord_accel_mm_s2": 0},
-                {"joint_speed_deg_s": 130}, {"ratio_pct": 110}, {"ratio_pct": 0}):
+    for bad in ({"max_vertical_step_mm": 80}, {"max_lateral_mm": 200}, {"coord_speed_mm_s": 410},
+                {"coord_accel_mm_s2": 850}, {"coord_accel_mm_s2": 0},
+                {"joint_speed_deg_s": 250}, {"ratio_pct": 110}, {"ratio_pct": 0}):
         with pytest.raises(SafetyFault):
             program_profile(bad)
 
