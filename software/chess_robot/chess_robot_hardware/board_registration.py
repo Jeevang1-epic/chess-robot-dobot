@@ -28,6 +28,9 @@ MIN_CORNERS = 10
 EMPTY_BOARD_CORNERS = 30       # a full camera pose from the corners alone needs them all over the board
 EDGE_CONTINUATION_MAX = 0.45   # pattern beyond the found board edge, relative to on the board (shift by whole squares)
 ANCHOR_AGREE_MM = 20.0         # a visible table marker must be this close to its stored position after the fit
+MARKER_CONFIRM_MM = 12.0       # visible markers this close: no whole-square shift (that moves them >= 35 mm), so pieces
+                               # beside the board continuing the pattern are not a reason to stop (2026-11-27: captured
+                               # pieces beside the board, edge continuation 0.49, markers 1.7 / 4.2 mm)
 
 
 def corner_mm(i, j):
@@ -202,6 +205,41 @@ def _spread_mm2(pts):
     return best
 
 
+def pose_from_empty_board(frame, K, dist, T_prior, max_reproj_px=3.0):
+    """First estimate on the EMPTY board without any marker (set-up at a new place: board, camera and markers all
+    moved): OpenCV's chessboard detector finds the 7 x 7 inner corners. The grid allows 4 turns of the board (mirror
+    images are dropped: the camera must look at the printed side); the turn closest to T_prior (White still towards
+    COM6) is taken. Returns the 4x4 board->camera pose, or None when the board is not found."""
+    g = _grey(frame)
+    flags = cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_EXHAUSTIVE
+    ok, c = cv2.findChessboardCornersSB(g, (7, 7), flags=flags)
+    if not ok:
+        return None
+    img = c.reshape(7, 7, 2).astype(np.float64)
+    K = np.asarray(K, float); dist = np.asarray(dist, float).ravel()
+    obj = np.array([[corner_mm(cc + 1, r + 1)[0] / 1000.0, corner_mm(cc + 1, r + 1)[1] / 1000.0, 0.0]
+                    for r in range(7) for cc in range(7)])
+    best = None
+    for k in range(4):
+        for mirror in (False, True):
+            grid = np.rot90(img, k)
+            if mirror:
+                grid = grid.transpose(1, 0, 2)
+            pts = np.ascontiguousarray(grid.reshape(-1, 2))
+            ok, rvec, tvec = cv2.solvePnP(obj, pts, K, dist, flags=cv2.SOLVEPNP_IPPE)
+            if not ok:
+                continue
+            proj, _ = cv2.projectPoints(obj, rvec, tvec, K, dist)
+            err = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - pts) ** 2, axis=1))))
+            R = cv2.Rodrigues(rvec)[0]
+            if err > max_reproj_px or tvec.ravel()[2] <= 0 or R[2, 2] >= 0:      # mirror / board seen from below
+                continue
+            turn = math.degrees(math.acos(np.clip((np.trace(np.asarray(T_prior)[:3, :3].T @ R) - 1) / 2, -1, 1)))
+            if best is None or turn < best[0]:
+                T = np.eye(4); T[:3, :3] = R; T[:3, 3] = tvec.ravel(); best = (turn, T)
+    return None if best is None else best[1]
+
+
 def anchor_errors_mm(cam: BoardCamera, anchor_px, anchors_mm):
     """{tag: distance (mm) between where the camera sees the marker and its stored board position}."""
     return {k: round(float(np.linalg.norm(cam.ray(uv, 0.0) - np.array(anchors_mm[str(k)]))), 1)
@@ -209,7 +247,7 @@ def anchor_errors_mm(cam: BoardCamera, anchor_px, anchors_mm):
 
 
 def register(frames, cam: BoardCamera, *, anchor_px=None, anchors_mm=None, full_pose_allowed=True, log=None,
-             coarse_max_mm=COARSE_MAX_MM):
+             coarse_max_mm=COARSE_MAX_MM, markers_may_move=False):
     """Correct cam.T on the board pattern. Returns a report dict; cam.T is changed only when "ok" is True.
     anchor_px: {tag: centre pixel} of the table markers in these frames (needed only when the camera's tilt or
     height changed). coarse_max_mm: how far off the first estimate can be; a checkerboard shifted one square
@@ -288,12 +326,20 @@ def register(frames, cam: BoardCamera, *, anchor_px=None, anchors_mm=None, full_
         cam.T = T0; cam._maps = None
         rep["reason"] = f"board fit not good enough (rms {rms:.2f} mm, {len(keys)} corners in {rows} rows)"; rep["kind"] = "camera_changed"; return rep
     cont = edge_continuation(cam, frames[0]); rep["edge_continuation"] = round(cont, 2)
-    if cont > EDGE_CONTINUATION_MAX:
+    ae = rep.get("anchor_error_mm") or {}
+    markers_confirm = bool(ae) and max(ae.values()) <= MARKER_CONFIRM_MM
+    if cont > EDGE_CONTINUATION_MAX and markers_confirm:
+        rep["edge_note"] = "pattern beyond the board edge (pieces beside the board), position confirmed by the markers"
+    elif cont > EDGE_CONTINUATION_MAX:
         cam.T = T0; cam._maps = None
         rep["reason"] = ("the board was matched shifted by whole squares (the pattern continues beyond the found edge): "
                          "the first estimate was too far off - make the table markers 40-43 visible"); rep["kind"] = "inconsistent"; return rep
     bad = {k: v for k, v in rep.get("anchor_error_mm", {}).items() if v > ANCHOR_AGREE_MM}
-    if bad:
+    if bad and markers_may_move and spread and cont <= EDGE_CONTINUATION_MAX:
+        # set-up at a new place: the empty board alone fixes the pose (corners all over it, clean edges); the markers
+        # were put down anew and are measured again by the caller
+        rep["markers_moved"] = sorted(bad)
+    elif bad:
         cam.T = T0; cam._maps = None
         rep["reason"] = (f"table marker(s) {sorted(bad)} are {max(bad.values()):.0f} mm away from where the board says: a marker "
                          "was moved, or the board was matched shifted / turned - put the markers at their marks"); rep["kind"] = "inconsistent"; return rep

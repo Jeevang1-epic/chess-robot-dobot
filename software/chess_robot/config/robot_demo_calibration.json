@@ -616,8 +616,8 @@
     ]
   },
   "reach_depth": {
-    "_note": "2026-11-21 COM6 real pieces: picks at flange r 210-242 mm (f3, d4) missed at the taught z and worked 2 mm deeper; near-base picks and rank-2 pawns worked at the taught z. Pick/place go mm_per_mm x (r - ref) deeper (max max_mm); ref = where each kind was taught.",
-    "mm_per_mm": 0.02,
+    "_note": "2026-11-21 COM6 real pieces: picks at flange r 210-242 mm (f3, d4) missed at the taught z and worked 2 mm deeper; near-base picks and rank-2 pawns worked at the taught z. Pick/place go mm_per_mm x (r - ref) deeper (max max_mm); ref = where each kind was taught. 2026-11-27: 0.02 -> 0.03: king on a3 (flange r 232 mm) missed at +1.6 mm and worked at the +2 mm retry (+3.6 mm); 0.03 gives 1.8-2.8 mm at r 210-242, as found on 21 Nov.",
+    "mm_per_mm": 0.03,
     "ref_r_mm": {
       "pawn": 175.0,
       "other": 150.0

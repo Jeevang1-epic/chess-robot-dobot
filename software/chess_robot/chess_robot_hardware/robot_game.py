@@ -42,6 +42,8 @@ SLOTS = {"right": [(-185.0, -140.0), (185.0, -140.0), (-185.0, -105.0), (185.0, 
          "left": [(-185.0, 140.0), (185.0, 140.0), (-185.0, 105.0), (185.0, 105.0), (-185.0, 70.0), (185.0, 70.0),
                   (-185.0, 175.0), (185.0, 175.0)]}
 ON_BOARD_MM = 150.0
+CAL_RMS_MAX_MM = 1.5        # camera J1 sweep fit accepted up to this (COM6 0.19-0.27 mm; COM5 1.22 mm on 2026-11-27 at the
+                            # image edge; a wrongly detected cup gives many mm) - picks tolerate a few mm
 J1_ZERO_SEARCH_DEG = 45.0   # J1 zero after a power cycle: -10 deg on 2026-11-21, +33 deg on 2026-11-23
 CAPTURE_MARGIN_CP = 50     # take a reachable capture that full-strength analysis rates >= 0.5 pawn better
 
@@ -316,8 +318,8 @@ class Game(Demo):
             return np.array(o)
         c0 = ax0 + fwd * slide
         sol = so.least_squares(res, [c0[0], c0[1], yaw0 + delta]); rms = float(np.sqrt(np.mean(sol.fun ** 2)))
-        if rms > 1.0:
-            raise SafetyFault(f"{arm.c['name']}: re-calibration rms {rms:.2f} mm > 1.0 mm (stored calibration kept)")
+        if rms > CAL_RMS_MAX_MM:
+            raise SafetyFault(f"{arm.c['name']}: re-calibration rms {rms:.2f} mm > {CAL_RMS_MAX_MM} mm (stored calibration kept)")
         old = {k: arm.c[k] for k in ("axis", "yaw", "tool")}
         fit = {"axis": [float(sol.x[0]), float(sol.x[1])], "yaw": float(sol.x[2]), "tool": tool}
         arm.c.update({"axis": [old["axis"][i] + fit["axis"][i] - float(ref["axis"][i]) for i in (0, 1)],
@@ -373,12 +375,26 @@ class Game(Demo):
         elif len(anchor_px) >= 3 and _spread_mm2([ref[str(k)] for k in anchor_px]) > 150.0 ** 2:
             cam.T = pose_from_anchor_centres(cam.K, cam.dist, anchor_px, ref, cam.T); cam._maps = None
             how = f"pose from markers {sorted(anchor_px)} (camera moved {np.linalg.norm(t):.0f} mm)"
+        elif full_pose:
+            how = None                 # set-up: the empty board itself gives the first estimate (below)
         else:
             raise SafetyFault(f"camera moved {np.linalg.norm(t):.0f} mm / {math.degrees(th):.1f} deg and only markers "
                               f"{sorted(anchor_px)} are visible: make all 4 markers 40-43 visible and run the set-up")
         T_markers = cam.T.copy()
-        rep = register(grabbed, cam, anchor_px=anchor_px, anchors_mm=ref, full_pose_allowed=True, coarse_max_mm=coarse_max)
-        rep["first_estimate"] = how
+        rep = {"ok": False, "reason": "no first estimate from the markers"}
+        if how is not None:
+            rep = register(grabbed, cam, anchor_px=anchor_px, anchors_mm=ref, full_pose_allowed=True, coarse_max_mm=coarse_max,
+                           markers_may_move=full_pose)
+            rep["first_estimate"] = how
+        if full_pose and not rep["ok"]:
+            # set-up at a new place (board, camera and markers all moved): find the empty board without the markers
+            from .board_registration import pose_from_empty_board
+            T_board = pose_from_empty_board(grabbed[0], cam.K, cam.dist, self.vision.T)
+            if T_board is not None:
+                cam.T = T_board; cam._maps = None
+                rep = register(grabbed, cam, anchor_px=anchor_px, anchors_mm=ref, full_pose_allowed=True, coarse_max_mm=12.0,
+                               markers_may_move=True)
+                rep["first_estimate"] = "empty board (chessboard detector)"
         # "kind" (why a registration failed) would clash with log()'s own first argument
         self.log("camera_registration", **{("problem" if k == "kind" else k): v for k, v in rep.items()})
         if rep["ok"]:
@@ -920,8 +936,15 @@ class Game(Demo):
             return
         for side in ("right", "left"):
             self.show(title=f"Calibrating {self.arms[side].c['name']} (camera sweep)")
-            self.recalibrate(side, ups[side], rebooted=True)
-        for side in ("right", "left"):
+            try:
+                self.recalibrate(side, ups[side], rebooted=True)
+            except SafetyFault as exc:
+                if side == "right":
+                    raise                                   # the robot's own arm (White) is required
+                print(f"  {self.arms[side].c['name']} NOT calibrated: {exc}\n  -> the camera must see its parked suction cup "
+                      "(move the camera / arm), then run the set-up again. Continuing with COM6.", flush=True)
+                self.disabled = set(self.disabled) | {side}; self.log("setup_arm_failed", arm=self.arms[side].c["name"], reason=str(exc))
+        for side in [s for s in ("right", "left") if s not in self.disabled]:
             self.calibrate_board(side)
         cov = self.coverage()
         print("\n4/4  Result", flush=True)

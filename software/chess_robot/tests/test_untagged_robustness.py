@@ -252,3 +252,17 @@ def test_camera_recheck_keeps_the_old_pose_when_it_fails():
     assert g.recheck_camera() is False and "camera_recheck_failed" in g.logs
     g2 = game(); g2.correct_camera = lambda **kw: {"ok": True, "change_mm": 6.6, "mode": "in-plane", "rms_mm": 0.5}
     assert g2.recheck_camera() is True and "camera_rechecked" in g2.logs
+
+
+def test_lasting_board_mismatch_while_paused_rechecks_the_camera_once(monkeypatch):
+    import chess_robot_hardware.untagged_game as ug
+    from chess_robot_hardware.piece_vision import label_vector, occupancy
+    b = chess.Board()
+    p = np.eye(3)[label_vector(occupancy(b))].copy()
+    for q in (chess.D3, chess.F3, chess.H3, chess.G6):       # 2026-11-27: empty squares read as occupied
+        p[q] = [0.1, 0.8, 0.1]
+    g = game(); g.probs = lambda frames=4: p; g._mismatch = None
+    calls = []; g.recheck_camera = lambda: calls.append(1) or True
+    clock = iter([0.0, 3.0, 9.0, 12.0, 20.0]); monkeypatch.setattr(ug.time, "time", lambda: next(clock))
+    results = [g._resync(b, {}, None)[2] for _ in range(5)]
+    assert results == [False] * 5 and len(calls) == 1          # re-aligned once (after 8 s), never on every round

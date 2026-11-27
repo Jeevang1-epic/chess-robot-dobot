@@ -123,3 +123,26 @@ def test_too_few_visible_corners_is_refused():
     everything = set(chess.SQUARES) - {chess.D4, chess.E4, chess.D5, chess.E5}
     rep = br.register([render(T_TRUE, everything)], cam_for(T_TRUE))
     assert not rep["ok"]
+
+
+def test_empty_board_alone_gives_the_pose_at_a_new_place():
+    """Set-up at a new place: camera moved 60 mm and turned 8 deg, markers not where they were. The empty board alone
+    (chessboard detector + the stored pose for which way round the board is) gives a first estimate the corner fit
+    refines; a board turned 180 deg (same pattern) is not taken because the stored pose says where White is."""
+    T_new = tilt(inplane(T_TRUE, 60.0, -40.0, 8.0), 2.0, 1)
+    frame = render(T_new, ())
+    cam = cam_for(T_TRUE)
+    T0 = br.pose_from_empty_board(frame, cam.K, cam.dist, T_TRUE)
+    assert T0 is not None and error_mm(T0, T_new) < 5.0
+    cam = cam_for(T0)
+    rep = br.register([frame], cam)
+    assert rep["ok"] and error_mm(cam.T, T_new) < 1.0, rep
+
+
+def test_markers_put_down_anew_are_accepted_only_in_the_set_up():
+    frame = render(T_TRUE, ())
+    anchors_mm = {str(k): v for k, v in CFG["board_anchors_mm"].items()}
+    px = {int(k): cam_for(T_TRUE).project([(v[0] + 25.0, v[1] + 25.0, 0.0)])[0] for k, v in anchors_mm.items()}
+    assert not br.register([frame], cam_for(T_TRUE), anchor_px=px, anchors_mm=anchors_mm)["ok"]
+    rep = br.register([frame], cam_for(T_TRUE), anchor_px=px, anchors_mm=anchors_mm, markers_may_move=True)
+    assert rep["ok"] and rep.get("markers_moved"), rep

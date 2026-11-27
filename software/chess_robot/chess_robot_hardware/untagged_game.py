@@ -162,6 +162,8 @@ class UntaggedGame(Game):
             board, tags = chess.Board(), start_tags(); self.captured = {"right": [], "left": []}; self.save_state(board, tags)
             self.log("position", source="collect: start position set up by the operator (not camera-checked)", fen=board.fen())
             return board, tags
+        if not self.collect:
+            self.wait_saved_position()
         if self.collect and not self.args.start_moves:
             import json
             from . import robot_game
@@ -172,6 +174,38 @@ class UntaggedGame(Game):
                 self.log("position", source="collect: saved game resumed (not camera-checked)", fen=board.fen())
                 return board, tags
         return super().load_position()
+
+    RESUME_WAIT_S = 45.0
+
+    def wait_saved_position(self):
+        """Resuming a saved game: wait (up to RESUME_WAIT_S, naming the squares) until the camera sees the saved
+        position or it plus one legal move, instead of stopping at the first look (2026-11-27: a hand or shadow at
+        that moment stopped a resume although the board was right)."""
+        import copy
+        import json
+        from . import robot_game
+        a = self.args
+        if a.new_game or a.start_moves or not robot_game.STATE_PATH.exists():
+            return
+        st = json.loads(robot_game.STATE_PATH.read_text()); t_end = time.time() + self.RESUME_WAIT_S; last = None
+        keep = copy.deepcopy(getattr(self, "captured", None))
+        try:
+            while True:
+                placement = self.scan_union()
+                if self.resume_match(copy.deepcopy(st), placement) is not None:
+                    return
+                wrong = self.compare(placement, {int(k): v for k, v in st["tags"].items()})[1]
+                if wrong != last:
+                    last = wrong; self.log("resume_waiting", squares=wrong[:12])
+                    print(f"Board differs from the saved game at {' '.join(wrong[:10])} - set those squares as in the "
+                          f"saved game, hands off (waiting up to {self.RESUME_WAIT_S:.0f} s; -NewGame starts a new game)", flush=True)
+                    self.show(banner="Set the board as the saved game", banner_color=(0, 140, 255))
+                if time.time() > t_end:
+                    return
+                time.sleep(1.5)
+        finally:
+            if keep is not None:
+                self.captured = keep
 
     def board_from_placement(self, placement, turn):
         raise SafetyFault("without tags the camera cannot tell which piece is which: start with -NewGame (start "
@@ -630,7 +664,14 @@ class UntaggedGame(Game):
                     self.log("resync_move_completed", move=pending.uci())
                     self.log("human_move", move=hs, uci=mv.uci(), note="made while the robot was checking")
                     return b2, t3, True
-        diff = disagree(occupancy(board), p)
+        diff = disagree(occupancy(board), p); now = time.time()
+        if was_wrong is None:                               # a new mismatch: maybe the camera was just knocked
+            self._mismatch_since, self._mismatch_rechecked = now, False
+        if (len(diff) >= CAMERA_RECHECK_SQUARES and not getattr(self, "_mismatch_rechecked", True)
+                and now - getattr(self, "_mismatch_since", now) >= CAMERA_RECHECK_S):
+            self._mismatch_rechecked = True                 # 2026-11-27: d3 f3 h3 g6 'occupied' after the area was cleared
+            if self.recheck_camera():
+                self._mismatch = diff; return board, tags, False     # the next round reads with the new pose
         if diff != was_wrong:
             print(f"Board does not match the game: check squares {' '.join(diff)} "
                   "(it continues by itself once they are right; P pause, N new game, E end)", flush=True)
