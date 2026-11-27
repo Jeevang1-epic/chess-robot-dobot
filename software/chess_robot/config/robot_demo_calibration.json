@@ -4,28 +4,28 @@
   "calibrated_at": "2026-11-16 11:41",
   "controller_uptime_at_calibration_s": {
     "left": 1047.269590560913,
-    "right": 734.4152023639679
+    "right": 10069.686671585083
   },
   "intrinsics_path": "docs/hardware/evidence/2026-11-12/camera_intrinsics.json",
   "camera_serial": "00DA8639425",
   "camera_T_board": [
     [
-      0.9232261604701395,
-      0.1405851794672579,
-      0.3576160845623751,
-      -0.04006397788741971
+      -0.2059380229822826,
+      0.9645704522865374,
+      0.164904133562179,
+      0.07377402911365913
     ],
     [
-      0.14148871237199362,
-      -0.9896541754001812,
-      0.023781450424701693,
-      -0.020078071753668693
+      0.9784943471521107,
+      0.20095271805614523,
+      0.046549089112589336,
+      -0.014537888347503629
     ],
     [
-      0.3572595707533672,
-      0.028642982162236125,
-      -0.9335658405693589,
-      1.3659326735258328
+      0.01176194208084319,
+      0.1709439898960816,
+      -0.9852105404617306,
+      1.2542943585471116
     ],
     [
       0.0,
@@ -57,8 +57,8 @@
     "king": 0.0
   },
   "piece_clearance_mm": 10.0,
-  "_board_thickness_note": "board_thickness_mm = thickness of the playing board standing on the table, mm (the paper print all pick heights were taught on = 0). Every pick, place and travel height goes up by this much. Measure the board at its edge with a ruler; 0-15 mm accepted.",
-  "board_thickness_mm": 0.0,
+  "_board_thickness_note": "board_thickness_mm = height of the playing surface against the surface the pick heights were taught on, mm: + for a thicker board, - when the robots stand higher (printed docks). 2026-11-27 new board + docks at 8 cm: the c2 pawn was missed at the taught height and 2 mm deeper (operator: the cup did not reach) -> -3 mm; a miss then tries 2 and 4 mm deeper.",
+  "board_thickness_mm": -3.0,
   "suction_dwell_s": 1.5,
   "end_effector": "suction",
   "gripper": {
@@ -84,22 +84,22 @@
       "name": "COM6",
       "color": "white",
       "axis": [
-        7.882825149883982,
-        -323.72250534672804
+        -7.34675354713565,
+        -297.4706951175984
       ],
-      "yaw": 79.2097834639637,
+      "yaw": 93.53408115357725,
       "tool": 69.6512466454798,
       "transit_z_mm": 0.0,
-      "sweep_rms_mm": 0.19452296945382316,
+      "sweep_rms_mm": 0.6100934119260056,
       "board_fit_rms_mm": 1.6510363841897433,
       "board_fit_points": 10,
       "view_wrist_deg": 0.0,
       "sweep_ref": {
         "axis": [
-          9.021609073138258,
-          -324.59540392478044
+          -6.207969623881374,
+          -298.3435936956508
         ],
-        "yaw": 79.91948453098244,
+        "yaw": 94.24378222059597,
         "tool": 62.43435989876255
       }
     },
@@ -591,28 +591,296 @@
       },
       "rms_mm": 0.19452296945382316,
       "rebooted": true
+    },
+    {
+      "time": "2026-11-27T16:02:21",
+      "camera_T_board": "game start: full pose saved",
+      "rms_mm": 0.26,
+      "change_mm": 0.6
+    },
+    {
+      "time": "2026-11-27T16:02:21",
+      "method": "venue_setup_camera",
+      "old_camera_T_board": [
+        [
+          0.9457566277900495,
+          0.29733864996617926,
+          0.13089739580100088,
+          0.07507894468338154
+        ],
+        [
+          0.2960406201806954,
+          -0.9547127883550861,
+          0.029722768280993836,
+          0.021139648214816273
+        ],
+        [
+          0.13380714552752118,
+          0.010640441134948483,
+          -0.9909502655624198,
+          1.2343081886181901
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "old_board_anchors_mm": {
+        "40": [
+          150.009,
+          161.691
+        ],
+        "41": [
+          -148.194,
+          152.836
+        ],
+        "42": [
+          -152.278,
+          -152.588
+        ],
+        "43": [
+          149.889,
+          -150.584
+        ]
+      },
+      "registration": {
+        "ok": true,
+        "coarse_shift_mm": [
+          -2.2,
+          -4.4
+        ],
+        "pattern_score": 0.966,
+        "full_pose_from": "board corners",
+        "mode": "full pose",
+        "corners": 46,
+        "rows": 7,
+        "cols": 7,
+        "rms_mm": 0.26,
+        "max_mm": 0.5,
+        "change_mm": 0.6,
+        "edge_continuation": 0.14,
+        "first_estimate": "empty board (chessboard detector)"
+      }
+    },
+    {
+      "time": "2026-11-27T16:04:28",
+      "camera_T_board": "game start: full pose saved",
+      "rms_mm": 0.29,
+      "change_mm": 0.5
+    },
+    {
+      "time": "2026-11-27T16:04:28",
+      "method": "venue_setup_camera",
+      "old_camera_T_board": [
+        [
+          0.9717855678064241,
+          0.17803828882661416,
+          0.1547099800104618,
+          0.0873550098615455
+        ],
+        [
+          0.17167257396396335,
+          -0.9836902234472803,
+          0.05368492938271646,
+          -0.023111467839070313
+        ],
+        [
+          0.16174466776909188,
+          -0.025610779096521596,
+          -0.9865002536453477,
+          1.2508772582057617
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "old_board_anchors_mm": {},
+      "registration": {
+        "ok": true,
+        "coarse_shift_mm": [
+          2.2,
+          -4.4
+        ],
+        "pattern_score": 0.962,
+        "full_pose_from": "board corners",
+        "mode": "full pose",
+        "corners": 48,
+        "rows": 7,
+        "cols": 7,
+        "rms_mm": 0.29,
+        "max_mm": 0.56,
+        "change_mm": 0.5,
+        "edge_continuation": 0.15,
+        "first_estimate": "empty board (chessboard detector)"
+      }
+    },
+    {
+      "time": "2026-11-27T16:36:29",
+      "camera_T_board": "game start: full pose saved",
+      "rms_mm": 0.24,
+      "change_mm": 0.4
+    },
+    {
+      "time": "2026-11-27T16:36:29",
+      "method": "venue_setup_camera",
+      "old_camera_T_board": [
+        [
+          0.20668357077497257,
+          -0.9644215227896988,
+          0.16484243371081558,
+          0.07408242932325626
+        ],
+        [
+          -0.9783505289529684,
+          -0.20189355179541146,
+          0.045488858425775436,
+          -0.012790782163035842
+        ],
+        [
+          -0.01058980968447519,
+          -0.17067548190478754,
+          -0.9852703871564471,
+          1.2541815871386133
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "old_board_anchors_mm": {},
+      "registration": {
+        "ok": true,
+        "coarse_shift_mm": [
+          4.4,
+          -2.2
+        ],
+        "pattern_score": 0.964,
+        "full_pose_from": "board corners",
+        "mode": "full pose",
+        "corners": 48,
+        "rows": 7,
+        "cols": 7,
+        "rms_mm": 0.24,
+        "max_mm": 0.47,
+        "change_mm": 0.4,
+        "edge_continuation": 0.13,
+        "first_estimate": "empty board (chessboard detector)"
+      }
+    },
+    {
+      "time": "2026-11-27T16:42:47",
+      "camera_T_board": "game start: full pose saved",
+      "rms_mm": 0.24,
+      "change_mm": 0.4
+    },
+    {
+      "time": "2026-11-27T16:42:47",
+      "method": "venue_setup_camera",
+      "old_camera_T_board": [
+        [
+          0.2059380229822826,
+          -0.9645704522865374,
+          0.164904133562179,
+          0.07377402911365913
+        ],
+        [
+          -0.9784943471521107,
+          -0.20095271805614523,
+          0.046549089112589336,
+          -0.014537888347503629
+        ],
+        [
+          -0.01176194208084319,
+          -0.1709439898960816,
+          -0.9852105404617306,
+          1.2542943585471116
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "old_board_anchors_mm": {},
+      "registration": {
+        "ok": true,
+        "coarse_shift_mm": [
+          4.4,
+          -2.2
+        ],
+        "pattern_score": 0.964,
+        "full_pose_from": "board corners",
+        "mode": "full pose",
+        "corners": 48,
+        "rows": 7,
+        "cols": 7,
+        "rms_mm": 0.24,
+        "max_mm": 0.46,
+        "change_mm": 0.4,
+        "edge_continuation": 0.13,
+        "first_estimate": "empty board (chessboard detector)"
+      }
+    },
+    {
+      "time": "2026-11-27T17:09:12",
+      "arm": "COM6",
+      "old": {
+        "axis": [
+          7.882825149883982,
+          -323.72250534672804
+        ],
+        "yaw": 79.2097834639637,
+        "tool": 69.6512466454798
+      },
+      "new": {
+        "axis": [
+          -7.34675354713565,
+          -297.4706951175984
+        ],
+        "yaw": 93.53408115357725,
+        "tool": 69.6512466454798
+      },
+      "rms_mm": 0.6100934119260056,
+      "rebooted": true
+    },
+    {
+      "time": "2026-11-27T17:14:26",
+      "camera_exposure_us": 18000,
+      "note": "new board: start position read at 7.8/12/15/18/22/26/30/36 ms -> 3/1/0/0/0/0/2/3 wrong; 18 ms weakest 0.99"
+    },
+    {
+      "time": "2026-11-27T17:17:46",
+      "board_thickness_mm": -3.0
     }
   ],
   "calibration_epoch_by_arm": {
-    "right": 1795751397.8740315,
+    "right": 1795779552.4773006,
     "left": 1795403789.6785762
   },
   "board_anchors_mm": {
-    "40": [
-      150.009,
-      161.691
-    ],
-    "41": [
-      -148.194,
-      152.836
-    ],
     "42": [
-      -152.278,
-      -152.588
+      -156.73,
+      -160.32
     ],
     "43": [
-      149.889,
-      -150.584
+      161.91,
+      -157.08
+    ],
+    "40": [
+      157.63,
+      160.44
+    ],
+    "41": [
+      -159.57,
+      156.35
     ]
   },
   "reach_depth": {
@@ -623,5 +891,6 @@
       "other": 150.0
     },
     "max_mm": 3.0
-  }
+  },
+  "camera_exposure_us": 18000
 }
