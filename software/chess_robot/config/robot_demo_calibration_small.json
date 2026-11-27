@@ -4,28 +4,28 @@
   "calibrated_at": "2026-11-16 11:41",
   "controller_uptime_at_calibration_s": {
     "left": 38297.572214477535,
-    "right": 19321.41021064186
+    "right": 25652.898535913468
   },
   "intrinsics_path": "docs/hardware/evidence/2026-11-12/camera_intrinsics.json",
   "camera_serial": "00DA8639425",
   "camera_T_board": [
     [
-      0.8567816239277869,
-      0.3946595527372836,
-      0.3319172883910556,
-      0.05349415243561669
+      0.9126277470598971,
+      0.30224872161940575,
+      0.2752386338721561,
+      -0.021091660647224984
     ],
     [
-      0.4051306082961864,
-      -0.9133720130888814,
-      0.04025861308498074,
-      -0.020952438582602866
+      0.2846913929084266,
+      -0.9531056902272625,
+      0.10266622648307172,
+      -0.0031478731643886635
     ],
     [
-      0.3190524081106831,
-      0.09997701305385884,
-      -0.9424490212948404,
-      1.3674081811324559
+      0.2933622438219269,
+      -0.015337976915110352,
+      -0.955878308344695,
+      1.2317538014975666
     ],
     [
       0.0,
@@ -84,13 +84,22 @@
       "name": "COM6",
       "color": "white",
       "axis": [
-        0.0,
-        -229.0
+        21.83504892499792,
+        -265.6957222523427
       ],
-      "yaw": 90.0,
+      "yaw": 92.16460564319686,
       "tool": 60.455541694485994,
       "transit_z_mm": 0.0,
-      "view_wrist_deg": 0.0
+      "view_wrist_deg": 0.0,
+      "sweep_rms_mm": 1.3035229190464388,
+      "sweep_ref": {
+        "axis": [
+          21.835048924997924,
+          -265.69572225234265
+        ],
+        "yaw": 92.16460564319685,
+        "tool": 60.455541694485994
+      }
     },
     "left": {
       "name": "COM5",
@@ -132,13 +141,103 @@
     {
       "time": "2026-11-27T20:35:31",
       "note": "created from the big-board calibration (camera intrinsics, piece heights, pick offset, exposure, COM6 tool); square 30 mm, one Dobot, own slots / spare queens / speeds; camera + arm + markers to be measured by the set-up on the small board"
+    },
+    {
+      "time": "2026-11-27T21:15:46",
+      "method": "empty small board, full pose",
+      "rms_mm": 0.57,
+      "corners": 45,
+      "markers": {
+        "42": [
+          -152.23,
+          -149.01
+        ],
+        "41": [
+          -151.27,
+          142.64
+        ],
+        "40": [
+          148.78,
+          147.84
+        ],
+        "43": [
+          148.84,
+          -153.99
+        ]
+      },
+      "camera_xyz_mm": [
+        -341.2,
+        22.3,
+        1183.5
+      ]
+    },
+    {
+      "time": "2026-11-27T21:18:57",
+      "arm": "COM6",
+      "old": {
+        "axis": [
+          0.0,
+          -229.0
+        ],
+        "yaw": 90.0,
+        "tool": 60.455541694485994
+      },
+      "new": {
+        "axis": [
+          22.30622893199144,
+          -265.19771628455004
+        ],
+        "yaw": 102.0680944535863,
+        "tool": 60.455541694485994
+      },
+      "rms_mm": 1.4267666052360635,
+      "rebooted": true
+    },
+    {
+      "time": "2026-11-27T21:28:55",
+      "arm": "COM6",
+      "old": {
+        "axis": [
+          22.30622893199144,
+          -265.19771628455004
+        ],
+        "yaw": 102.0680944535863,
+        "tool": 60.455541694485994
+      },
+      "new": {
+        "axis": [
+          21.83504892499792,
+          -265.6957222523427
+        ],
+        "yaw": 92.16460564319686,
+        "tool": 60.455541694485994
+      },
+      "rms_mm": 1.3035229190464388,
+      "rebooted": true
     }
   ],
   "calibration_epoch_by_arm": {
-    "right": 1795788804.2696831,
+    "right": 1795795135.6011555,
     "left": 1795788810.522688
   },
-  "board_anchors_mm": {},
+  "board_anchors_mm": {
+    "42": [
+      -152.23,
+      -149.01
+    ],
+    "41": [
+      -151.27,
+      142.64
+    ],
+    "40": [
+      148.78,
+      147.84
+    ],
+    "43": [
+      148.84,
+      -153.99
+    ]
+  },
   "reach_depth": {
     "_note": "2026-11-21 COM6 real pieces: picks at flange r 210-242 mm (f3, d4) missed at the taught z and worked 2 mm deeper; near-base picks and rank-2 pawns worked at the taught z. Pick/place go mm_per_mm x (r - ref) deeper (max max_mm); ref = where each kind was taught. 2026-11-27: 0.02 -> 0.03: king on a3 (flange r 232 mm) missed at +1.6 mm and worked at the +2 mm retry (+3.6 mm); 0.03 gives 1.8-2.8 mm at r 210-242, as found on 21 Nov.",
     "mm_per_mm": 0.03,
@@ -148,7 +247,7 @@
     },
     "max_mm": 3.0
   },
-  "camera_exposure_us": 14400,
+  "camera_exposure_us": 18432,
   "square_mm": 30.0,
   "single_arm": "right",
   "cal_squares": {
@@ -257,5 +356,31 @@
       -165.0,
       25.0
     ]
+  },
+  "reach_check": {
+    "time": "2026-11-27T21:31:03",
+    "arm": "COM6",
+    "reached": 46,
+    "missed": {
+      "b6": "J2 82.2 deg at pick height",
+      "a6": "flange radius 275 mm",
+      "a7": "flange radius 303 mm",
+      "b7": "flange radius 294 mm",
+      "c7": "flange radius 287 mm",
+      "d7": "flange radius 282 mm",
+      "e7": "flange radius 280 mm",
+      "f7": "flange radius 281 mm",
+      "g7": "flange radius 284 mm",
+      "h7": "flange radius 290 mm",
+      "h8": "flange radius 319 mm",
+      "g8": "flange radius 314 mm",
+      "f8": "flange radius 311 mm",
+      "e8": "flange radius 310 mm",
+      "d8": "flange radius 312 mm",
+      "c8": "flange radius 316 mm",
+      "b8": "flange radius 323 mm",
+      "a8": "flange radius 331 mm"
+    },
+    "camera_error_mm_max": 15.5
   }
 }

@@ -205,6 +205,22 @@ def _spread_mm2(pts):
     return best
 
 
+def _robust_pnp(obj, pts, K, dist):
+    """(ok, rvec, tvec, median px error) of a flat grid; corners the detector put far off (2026-11-27 small board: 2 of
+    49 at 23 / 39 px next to the parked arm) are dropped and the pose refitted from the rest (>= 80 %)."""
+    ok, rvec, tvec = cv2.solvePnP(obj, pts, K, dist, flags=cv2.SOLVEPNP_IPPE)
+    if not ok:
+        return False, None, None, 1e9
+    r = np.hypot(*(cv2.projectPoints(obj, rvec, tvec, K, dist)[0].reshape(-1, 2) - pts).T)
+    keep = r <= max(8.0, 3.0 * float(np.median(r)))
+    if keep.sum() < len(r) and keep.sum() >= max(4, int(0.8 * len(r))):
+        ok, rvec, tvec = cv2.solvePnP(obj[keep], pts[keep], K, dist, flags=cv2.SOLVEPNP_IPPE)
+        if not ok:
+            return False, None, None, 1e9
+        r = np.hypot(*(cv2.projectPoints(obj[keep], rvec, tvec, K, dist)[0].reshape(-1, 2) - pts[keep]).T)
+    return True, rvec, tvec, float(np.median(r))
+
+
 START_PLAIN_STD = 15.0      # grey std of a square centre below which it may be empty (top view)
 
 
@@ -216,6 +232,7 @@ def pose_from_start_position(frame, K, dist, max_reproj_px=3.0):
     play on. Returns the 4x4 board->camera pose or None."""
     g = _grey(frame); c = None
     for scale, flags in ((1.0, cv2.CALIB_CB_NORMALIZE_IMAGE), (0.5, cv2.CALIB_CB_NORMALIZE_IMAGE),
+                         (1.0, cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_EXHAUSTIVE),
                          (0.5, cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_EXHAUSTIVE)):
         im = g if scale == 1.0 else cv2.resize(g, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
         ok, found = cv2.findChessboardCornersSB(im, (7, 3), flags=flags)
@@ -231,11 +248,9 @@ def pose_from_start_position(frame, K, dist, max_reproj_px=3.0):
         gg = gg[:, ::-1] if flip_c else gg
         obj = np.array([[*corner_mm(cc + 1, r + j0), 0.0] for r in range(3) for cc in range(7)]) / 1000.0
         pts = np.ascontiguousarray(gg.reshape(-1, 2))
-        ok, rvec, tvec = cv2.solvePnP(obj, pts, K, dist, flags=cv2.SOLVEPNP_IPPE)
+        ok, rvec, tvec, err = _robust_pnp(obj, pts, K, dist)
         if not ok:
             continue
-        proj, _ = cv2.projectPoints(obj, rvec, tvec, K, dist)
-        err = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - pts) ** 2, axis=1))))
         R = cv2.Rodrigues(rvec)[0]
         if err > max_reproj_px or tvec.ravel()[2] <= 0 or R[2, 2] >= 0:
             continue
@@ -281,13 +296,14 @@ def pose_from_empty_board(frame, K, dist, T_prior, max_reproj_px=3.0, wh=None):
     # 2026-11-27 new board (black frame round the squares, fold line): the plain detector found it at every scale,
     # the exhaustive one only at a third of the resolution - so plain first, then smaller images, exhaustive last
     for scale, flags in ((1.0, cv2.CALIB_CB_NORMALIZE_IMAGE), (0.5, cv2.CALIB_CB_NORMALIZE_IMAGE),
+                         (1.0, cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_EXHAUSTIVE),      # small board 2026-11-27
                          (0.35, cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_EXHAUSTIVE)):
         im = g if scale == 1.0 else cv2.resize(g, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
         ok, found = cv2.findChessboardCornersSB(im, (7, 7), flags=flags)
         if ok:
             c = (found.reshape(-1, 2).astype(np.float64) + 0.5) / scale - 0.5; break
     if c is None:
-        return None
+        return pose_from_partial_board(frame, K, dist, T_prior, wh or (g.shape[1], g.shape[0]), max_reproj_px)
     img = c.reshape(7, 7, 2)
     K = np.asarray(K, float); dist = np.asarray(dist, float).ravel()
     obj = np.array([[corner_mm(cc + 1, r + 1)[0] / 1000.0, corner_mm(cc + 1, r + 1)[1] / 1000.0, 0.0]
@@ -299,11 +315,9 @@ def pose_from_empty_board(frame, K, dist, T_prior, max_reproj_px=3.0, wh=None):
             if mirror:
                 grid = grid.transpose(1, 0, 2)
             pts = np.ascontiguousarray(grid.reshape(-1, 2))
-            ok, rvec, tvec = cv2.solvePnP(obj, pts, K, dist, flags=cv2.SOLVEPNP_IPPE)
+            ok, rvec, tvec, err = _robust_pnp(obj, pts, K, dist)
             if not ok:
                 continue
-            proj, _ = cv2.projectPoints(obj, rvec, tvec, K, dist)
-            err = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - pts) ** 2, axis=1))))
             R = cv2.Rodrigues(rvec)[0]
             if err > max_reproj_px or tvec.ravel()[2] <= 0 or R[2, 2] >= 0:      # mirror / board seen from below
                 continue
@@ -319,6 +333,52 @@ def pose_from_empty_board(frame, K, dist, T_prior, max_reproj_px=3.0, wh=None):
             if not colours_swapped(BoardCamera(K, dist, T, wh, wh), frame):
                 return T
     return cands[0][1]
+
+
+def pose_from_partial_board(frame, K, dist, T_prior, wh, max_reproj_px=3.0):
+    """Empty board partly covered (2026-11-27 small board: the parked Dobot arm hides corners near rank 1): the largest
+    clean sub-grid OpenCV finds (7x6 ... 5x5 inner corners) at every place it could sit on the 7x7 grid and every turn;
+    kept are fits with a1 dark, and of those the one whose pattern ends at the board edge (edge_continuation), then
+    the turn nearest T_prior (which end is White is checked later on the white pieces)."""
+    g = _grey(frame); found_grid = None
+    for shape in ((7, 6), (6, 7), (7, 5), (5, 7), (6, 6), (6, 5), (5, 6), (5, 5)):
+        for scale, fl in ((1.0, 0), (0.5, 0), (1.0, cv2.CALIB_CB_EXHAUSTIVE)):
+            im = g if scale == 1.0 else cv2.resize(g, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            ok, found = cv2.findChessboardCornersSB(im, shape, flags=cv2.CALIB_CB_NORMALIZE_IMAGE | fl)
+            if ok:
+                found_grid = ((found.reshape(-1, 2).astype(np.float64) + 0.5) / scale - 0.5).reshape(shape[1], shape[0], 2); break
+        if found_grid is not None:
+            break
+    if found_grid is None:
+        return None
+    K = np.asarray(K, float); dist = np.asarray(dist, float).ravel(); cands = []
+    for k in range(4):
+        for mirror in (False, True):
+            grid = np.rot90(found_grid, k)
+            if mirror:
+                grid = grid.transpose(1, 0, 2)
+            nr, nc = grid.shape[:2]
+            pts = np.ascontiguousarray(grid.reshape(-1, 2))
+            for ro in range(7 - nr + 1):
+                for co in range(7 - nc + 1):
+                    obj = np.array([[corner_mm(cc + 1 + co, r + 1 + ro)[0] / 1000.0, corner_mm(cc + 1 + co, r + 1 + ro)[1] / 1000.0, 0.0]
+                                    for r in range(nr) for cc in range(nc)])
+                    ok, rvec, tvec, err = _robust_pnp(obj, pts, K, dist)
+                    if not ok:
+                        continue
+                    R = cv2.Rodrigues(rvec)[0]
+                    if err > max_reproj_px or tvec.ravel()[2] <= 0 or R[2, 2] >= 0:
+                        continue
+                    T = np.eye(4); T[:3, :3] = R; T[:3, 3] = tvec.ravel()
+                    cam = BoardCamera(K, dist, T, wh, wh)
+                    if colours_swapped(cam, frame):
+                        continue
+                    turn = math.degrees(math.acos(np.clip((np.trace(np.asarray(T_prior)[:3, :3].T @ R) - 1) / 2, -1, 1)))
+                    cands.append((round(edge_continuation(cam, g), 2), turn, T))
+    if not cands:
+        return None
+    cands.sort(key=lambda c: (c[0], c[1]))
+    return cands[0][2]
 
 
 def colours_swapped(cam: BoardCamera, frame):

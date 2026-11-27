@@ -583,11 +583,19 @@ class Game(Demo):
                 ok, wrong, hidden = self.compare(self.scan_union(), start_tags())
                 if ok:
                     break
-                if not tuned and time.time() - t0 > 4.0 and hasattr(self, "probs") and len(wrong) <= 6:
+                if not tuned and time.time() - t0 > 4.0 and hasattr(self, "probs") and len(wrong) <= 16:
                     # the start position is known: find the exposure that reads it (a new place / camera angle;
                     # 2026-11-27: black on the new board's very dark squares needed 18 ms instead of 7.8)
                     tuned = True; print(f"Camera unsure about {' '.join(wrong)}: trying other exposures...", flush=True)
                     self.tune_exposure_by_pieces(); continue
+                if tuned and hasattr(self, "probs") and time.time() - t0 > 12.0 and len(wrong) <= 16:
+                    # a new board / camera angle the classifier does not know yet: the operator confirms the start
+                    # position (2026-11-27 small board: 8-13 squares of Black's back ranks doubted from the side)
+                    ans = input(f"Camera unsure about {len(wrong)} squares ({' '.join(wrong[:12])}). Is the board in the "
+                                "start position? Type OK + Enter to start, Enter to keep checking: ").strip().lower()
+                    if ans in ("ok", "y", "yes", "start"):
+                        self.log("operator_confirmed_start", squares=wrong); break
+                    t0 = time.time()
                 msg = (f"Put these pieces on their start squares: {' '.join(wrong)}" if wrong
                        else f"{hidden} pieces not visible - clear the view of the board")
                 if msg != last:
@@ -976,20 +984,25 @@ class Game(Demo):
                     row.update(reached=False, limit=why); rows.append(row); self.log("reach_square", **row); continue
                 try:
                     self.program(side, self.lateral(cur, f), execute=True, name=f"rc_{n}_over", fast=True); cur = f
-                    self.program(side, self.vertical(tz, pz) + [{"type": "wait", "s": 0.4}], execute=True, name=f"rc_{n}_down")
+                    self.program(side, self.vertical(tz, pz) + [{"type": "wait", "s": 0.4}], execute=True, z_floor=pz - 0.5,
+                                 name=f"rc_{n}_down")
                 except SafetyFault as exc:
                     row.update(reached=False, limit=str(exc)[:160]); rows.append(row); self.log("reach_square", **row)
                     continue
                 sp = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name=f"rc_{n}_pose")["start_pose"]
                 fr = self.vision.grab(); cup = self.vision.cup(fr, self.vision.project(*arm.f2b(*f), H), gate_px=70)
-                err = None if cup is None else round(float(np.hypot(*(self.vision.ray(cup, H) - np.array([x, y])))), 1)
+                seen_xy = None if cup is None else self.vision.ray(cup, H)
+                err = None if cup is None else round(float(np.hypot(*(seen_xy - np.array([x, y])))), 1)
                 row.update(reached=True, j1_deg=round(float(sp["j1_deg"]), 2), j2_deg=round(float(sp["j2_deg"]), 2),
-                           j3_deg=round(float(sp["j3_deg"]), 2), z_mm=round(float(sp["z_mm"]), 1), camera_error_mm=err)
+                           j3_deg=round(float(sp["j3_deg"]), 2), z_mm=round(float(sp["z_mm"]), 1), camera_error_mm=err,
+                           flange_xy=[round(float(sp["x_mm"]), 2), round(float(sp["y_mm"]), 2)],
+                           cup_seen_xy_mm=None if seen_xy is None else [round(float(v), 2) for v in seen_xy])
                 rows.append(row); self.log("reach_square", **row)
-                self.program(side, self.vertical(pz, tz), execute=True, name=f"rc_{n}_up")
+                self.program(side, self.vertical(pz, tz), execute=True, z_floor=pz - 0.5, name=f"rc_{n}_up")
         finally:
             back = [{"type": "wrist", "dj4": -view}] if view else []
             self.program(side, back + self.lateral(cur, home) + self.vertical(tz, hz), execute=True, z_floor=hz, name="rc_home", fast=True)
+        self.refit_from_reach(side, rows)
         reached = [r["square"] for r in rows if r.get("reached")]; missed = [r for r in rows if not r.get("reached")]
         errs = [r["camera_error_mm"] for r in rows if r.get("camera_error_mm") is not None]
         (self.run_dir / f"reach_check_{name}.json").write_text(json.dumps(rows, indent=1))
@@ -1008,6 +1021,52 @@ class Game(Demo):
                 print(f"  {r['square']:4s}   {r['cup_radius_mm']:6.1f}   NOT reached: {r['limit']}", flush=True)
         self.log("reach_check_done", arm=name, reached=len(reached), missed=[r["square"] for r in missed])
         return rows
+
+    def refit_from_reach(self, side, rows, max_rms_mm=2.0):
+        """Whole-board calibration from the reach check: base axis, yaw and cup offset fitted to where the camera saw
+        the cup over every square (flange position read back from the arm), as calibrate_board does with 10 squares.
+        Saved only when it fits clearly better than the current calibration."""
+        arm = self.arms[side]; name = arm.c["name"]
+        P = [(np.array(r["flange_xy"], float), np.array(r["cup_seen_xy_mm"], float)) for r in rows
+             if r.get("reached") and r.get("cup_seen_xy_mm") and r.get("flange_xy")]
+        if len(P) < 6:
+            print(f"  {name}: cup seen at only {len(P)} squares - calibration not refitted", flush=True); return None
+
+        def resid(p, pts):
+            cx, cy, psi, tool = p; o = []
+            for f, m in pts:
+                a = math.atan2(f[1], f[0]) + math.radians(psi); r = float(np.hypot(*f)) + tool
+                o += [cx + r * math.cos(a) - m[0], cy + r * math.sin(a) - m[1]]
+            return np.array(o)
+        tool = float(arm.c["tool"]) if 50.0 < float(arm.c["tool"]) < 75.0 else 60.0    # the cup offset is fixed hardware
+        p0 = [arm.c["axis"][0], arm.c["axis"][1], arm.c["yaw"], tool]
+        e0 = np.hypot(*resid(p0, P).reshape(-1, 2).T)
+
+        def r3(q, pts):                                          # base position + turn only, robust to wrong detections
+            return resid([q[0], q[1], q[2], tool], pts)
+        pts = list(P)
+        sol = so.least_squares(r3, p0[:3], args=(pts,), loss="soft_l1", f_scale=3.0)
+        err = np.hypot(*r3(sol.x, pts).reshape(-1, 2).T)
+        keep = err <= max(4.0, 2.5 * float(np.median(err)))       # drop wrong cup detections, refit on the rest
+        pts = [q for q, k in zip(pts, keep) if k]
+        sol = so.least_squares(r3, sol.x, args=(pts,)); err = np.hypot(*r3(sol.x, pts).reshape(-1, 2).T)
+        sol.x = np.array([*sol.x, tool])
+        rms0, rms = float(np.sqrt(np.mean(e0 ** 2))), float(np.sqrt(np.mean(err ** 2)))
+        self.log("reach_refit", arm=name, points=len(pts), rms_before_mm=round(rms0, 2), rms_after_mm=round(rms, 2),
+                 axis=[round(float(v), 1) for v in sol.x[:2]], yaw=round(float(sol.x[2]), 2), tool=round(float(sol.x[3]), 1))
+        print(f"  {name}: whole-board fit from {len(pts)} squares: error {rms0:.1f} mm -> {rms:.1f} mm "
+              f"(axis {sol.x[0]:.1f}, {sol.x[1]:.1f}; yaw {sol.x[2]:.2f}; cup offset {sol.x[3]:.1f} mm)", flush=True)
+        if rms <= max_rms_mm and rms < rms0 and len(pts) >= 6:
+            old = {k: arm.c[k] for k in ("axis", "yaw", "tool")}
+            arm.c.update({"axis": [float(sol.x[0]), float(sol.x[1])], "yaw": float(sol.x[2]), "tool": float(sol.x[3]),
+                          "board_fit_rms_mm": rms, "board_fit_points": len(pts)})
+            self.cfg.setdefault("history", []).append({"time": datetime.now().isoformat(timespec="seconds"), "arm": name,
+                                                       "method": "reach_check_fit", "old": old, "rms_mm": rms, "points": len(pts)})
+            CFG_PATH.write_text(json.dumps(self.cfg, indent=2))
+            print(f"  {name}: calibration saved from the whole-board fit", flush=True)
+            return sol.x
+        print(f"  {name}: whole-board fit not used (rms {rms:.1f} mm)", flush=True)
+        return None
 
     # ---------- venue set-up ----------
     BASE_DIST_MM = (295.0, 309.0)      # base axis distance from the board centre: all 64 squares, >= 7 shared (sim)
@@ -1488,8 +1547,13 @@ class Game(Demo):
                      "Type GO and press Enter: ").strip().upper() != "GO":
                 self.log("stopped_by_operator"); return
             for side in [s for s in ("right", "left") if s not in self.disabled]:
-                if side in stale:
+                if side in stale or a.recalibrate:
                     self.recalibrate(side, ups[side], rebooted=True)
+                if a.calibrate_board:                       # fine-tune over the squares first (empty board: safe)
+                    try:
+                        self.calibrate_board(side)
+                    except SafetyFault as exc:
+                        print(f"  fine-tune over the squares skipped ({exc}); the calibration turn is used", flush=True)
                 self.reach_check(side)
             return
         sf = a.stockfish or find_stockfish()
