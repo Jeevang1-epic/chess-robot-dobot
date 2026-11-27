@@ -340,3 +340,52 @@ def test_resume_never_guesses_between_moves_that_need_hidden_squares():
 def json_copy(st):
     import json
     return json.loads(json.dumps(st))
+
+
+
+SIDE_CAMERA_T = [[0.856782, 0.394660, 0.331917, 0.053494],
+          [0.405131, -0.913372, 0.040259, -0.020952],
+          [0.319052, 0.099977, -0.942449, 1.367408],
+          [0.000000, 0.000000, 0.000000, 1.000000]]   # 2026-11-27 side camera (fixed copy, not the live config)
+
+
+def _hiding_game():
+    import chess_robot_hardware.untagged_game as ug
+    g = ug.UntaggedGame.__new__(ug.UntaggedGame)
+
+    class V:
+        T = np.array(SIDE_CAMERA_T)
+    g.vision = V(); g.log = lambda *a, **k: None
+    return g
+
+
+def test_neighbour_colour_misread_is_explained_by_the_side_view():
+    """2026-11-27 20:39: after 5. Bc4 (white bishop next to the black knight on d4) the camera read d4 'white'; the
+    re-sync then waited for good ('board mismatch c4 d4 b5'). A square hidden behind pieces of the colour it reads is
+    explained; the move itself and a wrong move are not."""
+    from chess_robot_hardware.piece_vision import CLS, occupancy
+    g = _hiding_game()
+    b = chess.Board(); [b.push_san(m) for m in "e4 e5 Nf3 Nc6 Bb5 Nf6 Nc3 Nd4".split()]
+    after = b.copy(); after.push_san("Bc4")
+    seen = dict(occupancy(after)); seen[chess.D4] = CLS["white"]                # what the camera read
+    p = np.zeros((64, 3)); p[:, CLS["empty"]] = 1.0
+    for sq, c in seen.items():
+        p[sq] = 0.0; p[sq, c] = 1.0
+    assert g.unexplained(after, p) == []
+    assert set(g.unexplained(b, p)) >= {"b5", "c4"}                            # the move is not hidden away
+    wrong = b.copy(); wrong.push_san("Ba4")
+    assert "a4" in g.unexplained(wrong, p)
+
+
+def test_human_move_is_read_although_a_square_stays_hidden():
+    """After 5. Bc4 the knight on d4 keeps reading 'white'; Black's next move must still be read, not 'mismatch'."""
+    from chess_robot_hardware.piece_vision import CLS, occupancy
+    g = _hiding_game()
+    b = chess.Board(); [b.push_san(m) for m in "e4 e5 Nf3 Nc6 Bb5 Nf6 Nc3 Nd4 Bc4".split()]
+    after = b.copy(); after.push_san("d6")                                       # the human plays d6
+    seen = dict(occupancy(after)); seen[chess.D4] = CLS["white"]
+    p = np.full((64, 3), 0.0); p[:, CLS["empty"]] = 1.0
+    for sq, c in seen.items():
+        p[sq] = 0.0; p[sq, c] = 1.0
+    mv, info = g.infer(b, p)
+    assert mv == chess.Move.from_uci("d7d6") and info["status"] == "ok", info

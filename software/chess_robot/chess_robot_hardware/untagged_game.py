@@ -241,8 +241,9 @@ class UntaggedGame(Game):
         picture; the pick check at such a square still catches a piece that is really missing."""
         exp = tag_colors(expected_tags); out = dict(placement); filled = []
         for sq, cls in exp.items():
-            if sq not in out and self.occluded_share(sq, set(exp))[0] >= OCCLUDED_MIN:
-                out[sq] = cls; filled.append(sq)
+            seen = CLASSES[out[sq]] if sq in out else "empty"
+            if out.get(sq) != cls and self.hiding(sq, exp, seen)[0] >= OCCLUDED_MIN:
+                out[sq] = cls; filled.append(sq)                 # hidden: read empty, or the colour of the pieces hiding it
         return out, filled
 
     def board_from_placement(self, placement, turn):
@@ -412,17 +413,35 @@ class UntaggedGame(Game):
         m = self.lean_mask(nb); u, v = (int(round(c)) for c in square_centre_px(sq))
         return float(np.mean(m[v - half:v + half, u - half:u + half] > 0)), m
 
-    def split_occluded(self, errors, expected_occ, protected=frozenset()):
-        """(real, doubted): the camera reads 'empty' where the game has a piece, on a square mostly hidden behind
-        neighbouring pieces whose visible rest did not change since the last confirmed position - the piece is there,
-        the camera just cannot see it from this side (2026-11-27: bishop placed on c5 hid the white pawn on d5)."""
+    @staticmethod
+    def parse_error(e):
+        """'d4: expected black, camera sees white' -> (square, 'black', 'white')."""
+        name, rest = e.split(":", 1)
+        return chess.parse_square(name.strip()), rest.split("expected ", 1)[1].split(",", 1)[0].strip(), rest.rsplit("camera sees ", 1)[1].strip()
+
+    def hiding(self, sq, expected, seen):
+        """(share, mask): how much of the square hides behind the neighbouring pieces (expected: {square: class}) that
+        can make the camera read `seen` there - any piece when it reads 'empty' (the square is covered), only pieces of
+        that colour when it reads a colour (their picture lies over it). (0, None) when nothing can explain it."""
+        nb = [q for q, c in expected.items() if q != sq and (seen == "empty" or CLASSES[int(c)] == seen)]
+        return self.occluded_share(sq, nb)
+
+    def split_occluded(self, errors, expected, protected=frozenset()):
+        """(real, doubted): the camera reads a square differently from the game, on a square mostly hidden behind
+        neighbouring pieces that explain the reading and whose visible rest did not change since the last confirmed
+        position - the piece is there (or the square is empty), the camera just cannot see it from this side
+        (2026-11-27 side camera: bishop placed on c5 hid the white pawn on d5 - 'empty'; white bishop placed on c4 made
+        the black knight on d4 read 'white')."""
         real, doubted = [], []
         ref = getattr(self, "_ref", None); now = self.top_or_none() if ref is not None else None
         for e in errors:
-            sq = chess.parse_square(e.split(":")[0])
-            if sq in protected or not e.endswith("camera sees empty") or sq not in expected_occ:
+            try:
+                sq, exp, seen = self.parse_error(e)
+            except (IndexError, ValueError):
                 real.append(e); continue
-            share, m = self.occluded_share(sq, expected_occ)
+            if sq in protected or exp == seen:
+                real.append(e); continue
+            share, m = self.hiding(sq, expected, seen)
             if share < OCCLUDED_MIN:
                 real.append(e); continue
             if ref is not None and now is not None:
@@ -435,19 +454,23 @@ class UntaggedGame(Game):
             doubted.append(e)
         return real, doubted
 
-    def hidden_arrivals(self, errors, expected_occ):
-        """The errors that are the move's own destination read 'empty' while hidden behind neighbouring pieces
-        (share >= HIDDEN_DEST_MIN) and whose visible rest changed since the last confirmed position (2026-11-27: black
-        bishop placed on e3, dark on a dark square, behind White's d3 bishop and e2 queen from the side camera)."""
+    def hidden_arrivals(self, errors, expected):
+        """The errors that are the move's own destination read 'empty' (or the colour of the pieces hiding it) while
+        hidden behind neighbouring pieces (share >= HIDDEN_DEST_MIN) and whose visible rest changed since the last
+        confirmed position (2026-11-27: black bishop placed on e3, dark on a dark square, behind White's d3 bishop and
+        e2 queen from the side camera)."""
         ref = getattr(self, "_ref", None); now = self.top_or_none() if ref is not None else None
         if ref is None or now is None:
             return []
         out = []
         for e in errors:
-            sq = chess.parse_square(e.split(":")[0])
-            if sq not in self._move_sq or not e.endswith("camera sees empty") or sq not in expected_occ:
+            try:
+                sq, exp, seen = self.parse_error(e)
+            except (IndexError, ValueError):
                 continue
-            share, m = self.occluded_share(sq, expected_occ)
+            if sq not in self._move_sq or exp == "empty" or exp == seen:
+                continue
+            share, m = self.hiding(sq, expected, seen)
             if share < HIDDEN_DEST_MIN:
                 continue
             u, v = (int(round(c)) for c in square_centre_px(sq)); h = PX_PER_SQ // 2 - 4
@@ -455,6 +478,18 @@ class UntaggedGame(Game):
             d = np.abs(ref[v - h:v + h, u - h:u + h].astype(np.int16) - now[v - h:v + h, u - h:u + h].astype(np.int16))
             if vis.mean() < 0.1 or float(np.mean(d[vis] > 12)) >= 0.3:
                 out.append(e)
+        return out
+
+    def unexplained(self, board, p):
+        """Squares where the camera disagrees with this position and that are NOT explained by a piece hidden behind
+        its neighbours from this camera side (used to re-sync after a pause: the same hidden square stopped the game
+        for good on 2026-11-27 - 'board mismatch c4 d4 b5' after 5. Bc4 with the knight on d4)."""
+        exp = occupancy(board); seen_cls = np.asarray(p).argmax(1); out = []
+        for name in disagree(exp, p):
+            sq = chess.parse_square(name); e_name = CLASSES[exp.get(sq, CLS["empty"])]; s_name = CLASSES[int(seen_cls[sq])]
+            if e_name != s_name and self.hiding(sq, exp, s_name)[0] >= OCCLUDED_MIN:
+                continue
+            out.append(name)
         return out
 
     def square_changed(self, sq, before, after, half=20):
@@ -490,7 +525,7 @@ class UntaggedGame(Game):
                 static = []                     # a new game: nothing is excused (a leftover piece also looks "unchanged")
             else:
                 errors, static = self.split_static(errors, self._move_sq)
-                exp_occ = set(tag_colors(tags))
+                exp_occ = tag_colors(tags)
                 errors, hidden = self.split_occluded(errors, exp_occ, protected=self._move_sq)
                 if hidden:
                     self.log("classifier_doubt_occluded", squares=[e.split(":")[0] for e in hidden][:8],
@@ -621,7 +656,7 @@ class UntaggedGame(Game):
             c = self.poll_commands() if hasattr(self, "cmds") else None
             if c:
                 self.cmds.put(c); return None
-            mv, info = infer_move(board, self.probs(2))
+            mv, info = self.infer(board, self.probs(2))
             key = (info["status"], mv, tuple(info["disagree"]))
             if key != prev:
                 prev, since = key, time.time()
@@ -757,7 +792,7 @@ class UntaggedGame(Game):
         squares-changed test took c4). Without a confident classifier, the guide's move is taken only when its squares
         changed in the image AND the classifier agrees on each of them. Lighting changes are removed (median)."""
         probs = self.probs(2)
-        mv, info = infer_move(board, probs)
+        mv, info = self.infer(board, probs)
         if info["status"] == "ok" and mv is not None:
             if self.confirmed_move(board, reads=1, frames=2) != mv:     # a second, fresh read must agree
                 return None
@@ -783,6 +818,18 @@ class UntaggedGame(Game):
             return chess.square(7, rank), chess.square(5, rank)
         return chess.square(0, rank), chess.square(3, rank)
 
+    def infer(self, board, probs):
+        """infer_move, but a square the camera misreads because it hides behind neighbouring pieces (side camera) does
+        not turn the reading into a 'mismatch' (2026-11-27: after 5. Bc4 the knight on d4 read 'white' for good)."""
+        mv, info = infer_move(board, probs)
+        if info["status"] == "mismatch" and hasattr(getattr(self, "vision", None), "T"):
+            b = board.copy()
+            if mv is not None:
+                b.push(mv)
+            if not self.unexplained(b, probs):
+                info = dict(info, status="ok" if info["margin"] >= 2.0 else "ambiguous", hidden=info["disagree"], disagree=[])
+        return mv, info
+
     def confirmed_move(self, board, reads=2, gap_s=0.4, frames=4):
         """The human move the classifier sees confidently in `reads` fresh camera reads in a row, else None. One read
         can be fooled (a hand, a shadow, a piece still in the air); a wrongly accepted human move makes the robot play
@@ -791,7 +838,7 @@ class UntaggedGame(Game):
         for i in range(reads):
             if i:
                 time.sleep(gap_s)
-            mv, info = infer_move(board, self.probs(frames))
+            mv, info = self.infer(board, self.probs(frames))
             if info["status"] != "ok" or mv is None or (first is not None and mv != first):
                 return None
             first = mv
@@ -809,11 +856,11 @@ class UntaggedGame(Game):
     def _resync(self, board, tags, pending):
         p = self.probs(4)
         was_wrong, self._mismatch = getattr(self, "_mismatch", None), None
-        if not disagree(occupancy(board), p):
+        if not self.unexplained(board, p):
             return board, tags, True
         if pending is not None:
             b2 = board.copy(); b2.push(pending); t2 = self.apply_tags(board, pending, tags)
-            if not disagree(occupancy(b2), p):
+            if not self.unexplained(b2, p):
                 self.log("resync_move_completed", move=pending.uci()); return b2, t2, True
             if getattr(getattr(self, "args", None), "mode", "dual") == "human":
                 mv = self.confirmed_move(b2)
