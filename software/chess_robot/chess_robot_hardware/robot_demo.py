@@ -42,7 +42,12 @@ def tag_identity(tag: int):
     if 108 <= tag <= 115: return chess.WHITE, BACK[tag - 108]
     if 116 <= tag <= 123: return chess.BLACK, chess.PAWN
     if 124 <= tag <= 131: return chess.BLACK, BACK[tag - 124]
+    if PROMOTED_TAG_MIN <= tag < PROMOTED_TAG_MIN + 16:   # queens pawns were promoted to (no printed tag): even White
+        return (chess.WHITE if tag % 2 == 0 else chess.BLACK), chess.QUEEN
     return None
+
+
+PROMOTED_TAG_MIN = 132
 
 
 def calibration_epoch(cfg, side):

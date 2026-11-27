@@ -31,7 +31,7 @@ import chess.engine
 import cv2
 import numpy as np
 
-from .piece_vision import MARGIN_SQ, PX_PER_SQ, CLASSES, CLS, BoardCamera, infer_move, label_vector, occupancy, square_centre_px
+from .piece_vision import MARGIN_SQ, PX_PER_SQ, SQ_MM, CLASSES, CLS, BoardCamera, infer_move, label_vector, occupancy, square_centre_px
 from .robot_demo import REPO, SIDE_OF, square_xy, tag_identity
 from .robot_game import SLOTS, Game
 from .safety import SafetyFault
@@ -84,6 +84,7 @@ def disagree(expected_occ, probs, min_p=0.5):
 class UntaggedGame(Game):
     RUN_PREFIX = "robot_game_notags"
     STATE_SUFFIX = "_notags"
+    SPARE_QUEENS = True               # promotion: the robot puts the spare queen from beside the board
     collect = False                   # collect mode (set from --collect)
     _ref = None                       # top view at the last confirmed position (classifier doubts are judged against it)
     _move_sq = frozenset()            # squares the robot move being checked changes (never excused)
@@ -396,6 +397,9 @@ class UntaggedGame(Game):
         return errors, on
 
     def piece_still_at(self, tag, src_xy):
+        if max(abs(float(v)) for v in src_xy) > 4 * SQ_MM:        # off the board (spare queen): the camera cannot judge
+            self.log("pick_check_skipped", xy=[round(float(v), 1) for v in src_xy], note="off the board; checked on the target")
+            return False
         sq = min(chess.SQUARES, key=lambda s: float(np.hypot(*(np.asarray(square_xy(s)) - np.asarray(src_xy)))))
         if self.collect:
             p_empty = float(self.probs(1)[sq][CLS["empty"]])
@@ -410,8 +414,17 @@ class UntaggedGame(Game):
         return p_empty < 0.5 and frac < PICK_MEAN_DIFF_MIN
 
     def execute(self, board, move, legs, tags, ply):
-        self._move_sq = frozenset(move_squares(board, move) | {q for _, x, y in legs for q in (x, y) if q != "slot"})
+        self._move_sq = frozenset(move_squares(board, move) | {q for _, x, y in legs for q in (x, y) if isinstance(q, int)})
         for i, (side, a, b) in enumerate(legs):
+            if a == "spare":                                   # promotion: the spare queen from beside the board
+                tag = self.promoted_tag(tags, self.captured, board.turn)
+                if not self.collect:
+                    done = {q for _, x, y in legs[:i] for q in (x, y) if isinstance(q, int)}
+                    self.wait_board_clear(self._move_sq | near(done), expected=label_vector(occupancy(board)))
+                self._before = self.top_or_none()
+                self.transfer(side, self.spare_xy(board.turn), square_xy(b), tag, f"ply{ply:02d}_promotion")
+                tags = dict(tags); tags[b] = tag; self.log("promotion_queen_placed", square=chess.square_name(b), tag=tag)
+                continue
             tag = tags.get(a)
             if b != "slot" and i > 0 and legs[i - 1][2] == a:          # relay second leg: piece now on the relay square
                 tag = self.relay_tag
@@ -420,7 +433,7 @@ class UntaggedGame(Game):
             want = COLOR_CLS[tag_identity(tag)[0]]; t_end = time.time() + 8.0
             if not self.collect:
                 # squares next to the robot's own earlier legs changed with them (the captured piece leaned into them)
-                done = {q for _, x, y in legs[:i] for q in (x, y) if q != "slot"}
+                done = {q for _, x, y in legs[:i] for q in (x, y) if isinstance(q, int)}
                 self.wait_board_clear(self._move_sq | near(done), expected=label_vector(occupancy(board)))
             self._before = self.top_or_none()                       # arms at home: reference for the pick check
             while not self.collect and float(self.probs(2)[a][want]) < 0.5:

@@ -32,7 +32,7 @@ from .dual_game import find_stockfish
 from .end_effector import EFFECTORS, GRIPPER_TEST_STEPS, make_effector
 from .guarded_motion import run as run_program
 from .piece_vision import rigid_fit_2d
-from .robot_demo import CFG_PATH, PORT, REPO, SIDE_OF, Arm, Demo, calibration_epoch, square_xy, tag_identity
+from .robot_demo import CFG_PATH, PORT, PROMOTED_TAG_MIN, REPO, SIDE_OF, Arm, Demo, calibration_epoch, square_xy, tag_identity
 from .safety import SafetyFault
 
 OTHER = {"right": "left", "left": "right"}
@@ -42,6 +42,11 @@ SLOTS = {"right": [(-185.0, -140.0), (185.0, -140.0), (-185.0, -105.0), (185.0, 
          "left": [(-185.0, 140.0), (185.0, 140.0), (-185.0, 105.0), (185.0, 105.0), (-185.0, 70.0), (185.0, 70.0),
                   (-185.0, 175.0), (185.0, 175.0)]}
 ON_BOARD_MM = 150.0
+PROMOTED_TAGS = list(range(PROMOTED_TAG_MIN, PROMOTED_TAG_MIN + 16))   # promoted queens: even = White, odd = Black
+# Spare queen the operator leaves beside the board for the robot's promotion (board mm; config spare_queen_xy_mm
+# overrides): White's beside the h-file just past the middle, reached by COM5 that also reaches rank 8 (bases 8 cm
+# from the squares); Black's mirrored for COM6. Clear of the capture slots.
+SPARE_QUEEN_XY = {"white": (185.0, 35.0), "black": (-185.0, -35.0)}
 CAL_RMS_MAX_MM = 1.5        # camera J1 sweep fit accepted up to this (COM6 0.19-0.27 mm; COM5 1.22 mm on 2026-11-27 at the
                             # image edge; a wrongly detected cup gives many mm) - picks tolerate a few mm
 J1_ZERO_SEARCH_DEG = 45.0   # J1 zero after a power cycle: -10 deg on 2026-11-21, +33 deg on 2026-11-23
@@ -147,7 +152,7 @@ class Game(Demo):
             return
         if self.effector.name != "suction":
             raise SafetyFault("real pieces (piece_top_mm) are supported with the suction cup only")
-        self.tag_top = {t: self.tops[tag_identity(t)[1]] for t in range(100, 132)}
+        self.tag_top = {t: self.tops[tag_identity(t)[1]] for t in list(range(100, 132)) + PROMOTED_TAGS}
         extra = float((self.cfg.get("reach_depth") or {}).get("max_mm", 0.0))      # deepest reach correction (retry incl.)
         extra += max([0.0] + [float(v) for k, v in (self.cfg.get("pick_deeper_mm") or {}).items() if not k.startswith("_")])
         zs = [self.pick_z_for(h)[1] - extra for h in self.tops.values()] + [self.travel_z_for(h, 0.0) for h in self.tops.values()]
@@ -562,9 +567,52 @@ class Game(Demo):
                 return i
         return None
 
+    SPARE_QUEENS = False      # the untagged game places a spare queen for a promotion; the tag game cannot see one
+
+    def spare_xy(self, color):
+        name = "white" if color == chess.WHITE else "black"
+        xy = (self.cfg.get("spare_queen_xy_mm") or {}).get(name, SPARE_QUEEN_XY[name])
+        return (float(xy[0]), float(xy[1]))
+
+    @staticmethod
+    def promoted_tag(tags, captured, color):
+        """Id for the queen a pawn of this colour becomes: the first promoted id of that colour not on the board and
+        not among the captured pieces (one per promotion, so its queen height follows it)."""
+        used = set(tags.values()) | {t for v in captured.values() for t in v}
+        return next(t for t in PROMOTED_TAGS if t not in used and tag_identity(t)[0] == color)
+
+    def spare_available(self, tags, color):
+        """The robot's one spare queen of this colour is still beside the board (no queen of that colour promoted
+        yet; in a human game only the robot's colour is ever promoted by a robot)."""
+        used = set(tags.values()) | {t for v in self.captured.values() for t in v}
+        return not any(t in used and tag_identity(t)[0] == color for t in PROMOTED_TAGS)
+
+    def plan_promotion(self, board, move, tags=None):
+        """Robot promotion: (capture removed,) the pawn taken off to a slot, the spare queen put on the promotion square
+        by an arm that reaches both. Only to a queen; one spare queen per colour."""
+        if not self.SPARE_QUEENS:
+            return None, "promotion needs a spare queen (pauses the game)"
+        if move.promotion != chess.QUEEN:
+            return None, "promotion only to a queen (the spare queen)"
+        if tags is not None and not self.spare_available(tags, board.turn):
+            return None, "promotion: the spare queen was already used"
+        mover = SIDE_OF[board.turn]; s, t = move.from_square, move.to_square
+        spot = self.spare_xy(board.turn); legs = []; use = {"right": 0, "left": 0}
+        for sq in ([t] if board.piece_at(t) else []) + [s]:     # captured piece, then the pawn itself
+            side = next((sd for sd in (mover, OTHER[mover]) if self.can(sd, sq) and self.free_slot(sd, use[sd]) is not None), None)
+            if side is None:
+                return None, f"promotion: no arm/slot to clear {chess.square_name(sq)}"
+            legs.append((side, sq, "slot")); use[side] += 1
+        placer = next((sd for sd in (mover, OTHER[mover]) if sd not in self.disabled and self.arms[sd].reachable(*spot)[0]
+                       and self.can(sd, t)), None)
+        if placer is None:
+            return None, "promotion: no arm reaches both the spare queen and the promotion square"
+        legs.append((placer, "spare", t))
+        return legs, "ok"
+
     def plan_move(self, board, move):
         if move.promotion:
-            return None, "promotion needs a spare queen (pauses the game)"
+            return self.plan_promotion(board, move, getattr(self, "_tags_now", None))
         mover = SIDE_OF[board.turn]; other = OTHER[mover]; s, t = move.from_square, move.to_square
         occupied = {sq for sq in chess.SQUARES if board.piece_at(sq)}
         mid = np.add(square_xy(s), square_xy(t)) / 2
@@ -602,6 +650,8 @@ class Game(Demo):
         if board.is_en_passant(move): tags.pop(t - 8 if board.turn == chess.WHITE else t + 8, None)
         else: tags.pop(t, None)
         tags[t] = tags.pop(move.from_square)
+        if move.promotion:                                  # the pawn is off the board: a queen stands there now
+            tags[t] = self.promoted_tag(tags, getattr(self, "captured", None) or {}, board.turn)
         if board.is_castling(move):
             rank = 0 if board.turn == chess.WHITE else 7
             rf, rt = (chess.square(7, rank), chess.square(5, rank)) if chess.square_file(t) == 6 else (chess.square(0, rank), chess.square(3, rank))
@@ -1314,6 +1364,7 @@ class Game(Demo):
                 side = "White" if board.turn else "Black"
                 self.show(title=f"{names[board.turn]} thinking...", banner=None,
                           lines=self.status_lines(board, [f"{board.legal_moves.count()} legal moves"]))
+                self._tags_now = tags                               # plan_move: is the spare queen still there?
                 mv, legs, rejected = self.choose(engines[board.turn], board, a.think_s, engines.get("analysis"))
                 if mv is None:
                     self.show(banner="No reachable move - N new game / E end", banner_color=(0, 0, 255))
@@ -1323,7 +1374,8 @@ class Game(Demo):
                     print("No legal move is reachable by the arms (bases too far apart for this position). "
                           "Type N for a new game or E to end.", flush=True)
                     self.paused = True; continue
-                desc = [(self.arms[s].c["name"], chess.square_name(x), b if b == "slot" else chess.square_name(b)) for s, x, b in legs]
+                desc = [(self.arms[s].c["name"], x if isinstance(x, str) else chess.square_name(x),
+                         b if isinstance(b, str) else chess.square_name(b)) for s, x, b in legs]
                 san = board.san(mv)
                 self.log("move_chosen", ply=ply, side=side, move=san, legs=desc, skipped=len(rejected), out_of_reach=rejected[:3])
                 if rejected:

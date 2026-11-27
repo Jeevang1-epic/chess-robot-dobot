@@ -15,7 +15,9 @@ def test_tag_identity_matches_allocation():
     assert tag_identity(111) == (chess.WHITE, chess.QUEEN) and tag_identity(112) == (chess.WHITE, chess.KING)
     assert tag_identity(120) == (chess.BLACK, chess.PAWN)
     assert tag_identity(124) == (chess.BLACK, chess.ROOK) and tag_identity(128) == (chess.BLACK, chess.KING)
-    assert tag_identity(40) is None and tag_identity(132) is None
+    assert tag_identity(40) is None and tag_identity(148) is None
+    # 132-147: queens promoted from pawns (no printed tag; the camera reads only 100-131)
+    assert tag_identity(132) == (chess.WHITE, chess.QUEEN) and tag_identity(133) == (chess.BLACK, chess.QUEEN)
 
 
 def test_square_xy_board_frame():
