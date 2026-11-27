@@ -308,3 +308,35 @@ def test_a_nudged_piece_is_not_taken_for_a_pick():
     assert g.piece_still_at(125, sxy(chess.B8)) is True
     p[chess.B8] = [0.9, 0.0, 0.1]                                      # really gone
     assert g.piece_still_at(125, sxy(chess.B8)) is False
+
+
+def _resume_game(hidden_everywhere):
+    from chess_robot_hardware.untagged_game import tag_colors
+    g = UntaggedGame.__new__(UntaggedGame); g.log = lambda *a, **k: None
+
+    def fill(placement, tags):                     # stand-in camera: every expected square may be "hidden"
+        if not hidden_everywhere:
+            return dict(placement), []
+        exp = tag_colors(tags); out = dict(placement); filled = [q for q in exp if q not in out]
+        out.update({q: exp[q] for q in filled}); return out, filled
+    g.fill_hidden = fill
+    return g
+
+
+def test_resume_never_guesses_between_moves_that_need_hidden_squares():
+    """2026-11-27: Bxe3 was played, e3 hidden from the side camera; filling hidden squares let Be7 match as well and
+    the resume took the wrong one. Fewest fills wins; a tie is not guessed."""
+    from chess_robot_hardware.robot_game import start_tags
+    from chess_robot_hardware.untagged_game import tag_colors
+    tags = start_tags(); st = {"moves": [], "tags": {str(k): v for k, v in tags.items()}, "captured": {"right": [], "left": []}}
+    seen = tag_colors(tags); seen.pop(chess.E2)                   # e2 pawn gone, its new square unseen (hidden)
+    g = _resume_game(True)
+    assert g.resume_match(json_copy(st), seen) is None             # e2e3 / e2e4 / saved game all need one fill: no guess
+    seen2 = tag_colors(tags); seen2.pop(chess.E2); seen2[chess.E4] = seen2[chess.D2]    # the pawn is seen on e4
+    r = g.resume_match(json_copy(st), seen2)
+    assert r is not None and r[2].endswith("e2e4")
+
+
+def json_copy(st):
+    import json
+    return json.loads(json.dumps(st))

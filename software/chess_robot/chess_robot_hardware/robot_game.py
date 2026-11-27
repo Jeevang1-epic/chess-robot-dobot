@@ -447,6 +447,19 @@ class Game(Demo):
             rep = register(grabbed, cam, anchor_px=anchor_px, anchors_mm=ref, full_pose_allowed=True, coarse_max_mm=coarse_max,
                            markers_may_move=full_pose)
             rep["first_estimate"] = how
+        if not rep["ok"] and not full_pose and getattr(getattr(self, "args", None), "new_game", False):
+            # a new game stands on the board: its empty middle gives the pose without any marker (camera anywhere)
+            from .board_registration import pose_from_start_position
+            T_start = pose_from_start_position(grabbed[0], cam.K, cam.dist)
+            if T_start is not None:
+                cam.T = T_start; cam._maps = None
+                rep2 = register(grabbed, cam, anchor_px=anchor_px, anchors_mm=ref, full_pose_allowed=True, coarse_max_mm=6.0,
+                                markers_may_move=True)
+                if not rep2["ok"] and rep2.get("kind") == "inconsistent":
+                    rep2 = register(grabbed, cam, full_pose_allowed=True, coarse_max_mm=6.0)    # markers moved: board only
+                rep2["first_estimate"] = "start position (middle of the board)"
+                if rep2["ok"]:
+                    rep = rep2; self.remeasure_markers(grabbed[0], cam)
         if full_pose and not rep["ok"]:
             # set-up at a new place (board, camera and markers all moved): find the empty board without the markers
             from .board_registration import colours_swapped, pose_from_empty_board
@@ -465,7 +478,7 @@ class Game(Demo):
         self.log("camera_registration", **{("problem" if k == "kind" else k): v for k, v in rep.items()})
         if rep["ok"]:
             T = cam.T
-            well_fixed = rep.get("mode") == "full pose" or str(rep.get("first_estimate", how)).startswith(("pose from markers", "empty board"))
+            well_fixed = rep.get("mode") == "full pose" or str(rep.get("first_estimate", how)).startswith(("pose from markers", "empty board", "start position"))
             if well_fixed and rep.get("rms_mm", 9.9) <= 0.5:
                 # also a pose from >= 3 markers refined on the board (camera moved): the next start then begins here and
                 # copes with covered markers (2026-11-27: only 2 visible after the camera move -> start refused)
@@ -1092,6 +1105,16 @@ class Game(Demo):
 
     CAMERA_OVER_ARM_MM = 180.0
 
+    def remeasure_markers(self, frame, cam):
+        """After the camera was fixed on the board itself: put the table markers seen at their measured places (they or
+        the board may have been moved), so the next start trusts them again."""
+        from .board_registration import ANCHOR_IDS, detect_anchors
+        seen = detect_anchors(frame, self.vision.det); anchors = dict(self.cfg.get("board_anchors_mm") or {})
+        for tag, uv in seen.items():
+            if tag in ANCHOR_IDS:
+                anchors[str(tag)] = [round(float(v), 2) for v in cam.ray(uv, 0.0)]
+        self.cfg["board_anchors_mm"] = anchors; self.log("markers_remeasured", markers=sorted(str(t) for t in seen))
+
     def warn_camera_over_arm(self):
         """A camera straight above a Dobot sees its suction box on top of the cup and cannot steer the picks or calibrate
         the arm (2026-11-27: camera 2 cm from above COM6 -> picks missed / landed off-square; this morning, 45 cm beside
@@ -1413,11 +1436,22 @@ class Game(Demo):
                     try:
                         self.recalibrate(side, ups[side], rebooted=side in self.rebooted)
                     except SafetyFault as exc:
-                        if not helper or a.calibrate_only or a.calibrate_board:
+                        if a.calibrate_only or a.calibrate_board:
+                            # a calibration run: report it and still calibrate the other arm
+                            self.log("calibration_arm_failed", arm=self.arms[side].c["name"], reason=str(exc))
+                            if a.calibrate_board and side not in self.rebooted:
+                                # not switched off since its last calibration: the fine-tune over the squares starts from it
+                                print(f"{self.arms[side].c['name']}: calibration turn not accepted ({exc}); fine-tuning over the "
+                                      "squares from its last calibration", flush=True)
+                                continue
+                            print(f"{self.arms[side].c['name']} not calibrated: {exc} - continuing with the other arm", flush=True)
+                            self.disabled = set(self.disabled) | {side}
+                            continue
+                        if not helper:
                             raise
                         self.disable_helper(side, exc)
                 if a.calibrate_board:
-                    for side in ("right", "left"):
+                    for side in [s for s in ("right", "left") if s not in self.disabled]:
                         self.calibrate_board(side)
                 if a.calibrate_only or a.calibrate_board:
                     self.log("calibration_done"); return

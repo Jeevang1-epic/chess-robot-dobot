@@ -47,6 +47,14 @@ CAMERA_RECHECK_S = 8.0       # human turn: a board matching no legal move this l
 CAMERA_RECHECK_SQUARES = 3   # -> the camera may have been knocked: register it on the board again (once per turn)
 SHADOW_ACCEPT_P = 0.9        # ... and accept the change as shadow / light when every one reads as expected this surely
                              # (2026-11-27: a shadow over c1-e1 / a2-c2 paused a game for 60 s with nothing moved)
+KEEP_CONFIRMED = True        # keep every confirmed position as a labelled training frame (keep_confirmed)
+HIDDEN_DEST_MIN = 0.5        # a move's destination must be this hidden before a camera 'empty' there is overruled
+RESUME_MAX_FILLS = 2         # a resume may take at most this many hidden squares on trust
+OCCLUDED_MIN = 0.25          # share of a square's centre hidden behind neighbouring pieces before the camera's "empty" is
+                             # doubted (2026-11-27: side camera, bishop placed on c5 hid the white pawn on d5)
+LEAN_PIECE_H_MM = 55.0       # piece height used for the picture a piece throws onto the squares behind it
+LEAN_PIECE_R_MM = 20.0       # half-width of a piece picture (25 mm cube on a round base, with its edge blur)
+HIDDEN_UNCHANGED_MIN = 0.8   # share of the visible rest of a hidden square that must look as before (grey change < 12)
 STATIC_MAX = 2.0             # a square whose image changed less than this since the last confirmed position is "unchanged"
 PICK_SURE_THERE = 0.05       # pick check: classifier P(empty) below this = the piece is surely still on its square
 PICK_MEAN_DIFF_MIN = 3.0     # collect mode: piece gone when the square centre's mean grey level change is at least this
@@ -142,19 +150,37 @@ class UntaggedGame(Game):
         return not wrong, wrong, 0
 
     def resume_match(self, st, placement):
+        """The saved game, or it plus one legal move, that the camera sees. Squares the camera reads empty but which hide
+        behind neighbouring pieces may be filled with the expected piece; the candidate needing the fewest such fills
+        wins, at most RESUME_MAX_FILLS, and a tie is not guessed (2026-11-27: filling let Be7 match a board where Bxe3
+        had been played). A completed capture goes to the slot of the arm the planner gives that capture."""
         board = chess.Board(); [board.push_uci(u) for u in st["moves"]]
         tags = {int(k): v for k, v in st["tags"].items()}; self.captured = st["captured"]
-        if self.compare(placement, tags)[0]:
+        cands = []
+        p0, f0 = self.fill_hidden(placement, tags)
+        if self.compare(p0, tags)[0]:
+            cands.append((len(f0), 0, None, tags, f0))
+        for i, mv in enumerate(board.legal_moves, 1):
+            t2 = self.apply_tags(board, mv, tags); p2, f2 = self.fill_hidden(placement, t2)
+            if self.compare(p2, t2)[0]:
+                cands.append((len(f2), i, mv, t2, f2))
+        if not cands:
+            return None
+        cands.sort(key=lambda c: (c[0], c[1])); n, _, mv, t2, filled = cands[0]
+        if n > RESUME_MAX_FILLS or (len(cands) > 1 and cands[1][0] == n and n > 0):
+            self.log("resume_ambiguous", candidates=[(c[2].uci() if c[2] else "saved", c[0]) for c in cands[:6]])
+            return None
+        if filled:
+            self.log("resume_doubt_occluded", squares=[chess.square_name(q) for q in filled])
+        if mv is None:
             return board, tags, "resumed saved game"
-        for mv in board.legal_moves:
-            t2 = self.apply_tags(board, mv, tags)
-            if self.compare(placement, t2)[0]:
-                cap = [t for t in tags.values() if t not in t2.values()]
-                if cap:
-                    self.captured[SIDE_OF[board.turn]].extend(cap)
-                b2 = board.copy(); b2.push(mv)
-                return b2, t2, f"resumed saved game + completed move {mv.uci()}"
-        return None
+        cap = [t for t in tags.values() if t not in t2.values()]
+        if cap:
+            legs = (self.plan_move(board, mv)[0] if hasattr(self, "arms") else None) or []
+            side = next((leg[0] for leg in legs if leg[2] == "slot"), SIDE_OF[board.turn])
+            self.captured[side].extend(cap)
+        b2 = board.copy(); b2.push(mv)
+        return b2, t2, f"resumed saved game + completed move {mv.uci()}"
 
     def load_position(self):
         """Collect mode, new game: the operator has set up the start position (the classifier does not know real pieces
@@ -209,6 +235,16 @@ class UntaggedGame(Game):
             if keep is not None:
                 self.captured = keep
 
+    def fill_hidden(self, placement, expected_tags):
+        """(placement, filled squares): the camera's placement with the squares it reads empty but which hide behind
+        neighbouring pieces (from this camera side) given the expected piece - a resume cannot compare with an earlier
+        picture; the pick check at such a square still catches a piece that is really missing."""
+        exp = tag_colors(expected_tags); out = dict(placement); filled = []
+        for sq, cls in exp.items():
+            if sq not in out and self.occluded_share(sq, set(exp))[0] >= OCCLUDED_MIN:
+                out[sq] = cls; filled.append(sq)
+        return out, filled
+
     def board_from_placement(self, placement, turn):
         raise SafetyFault("without tags the camera cannot tell which piece is which: start with -NewGame (start "
                           "position) or set the board exactly as the saved game and run again")
@@ -234,6 +270,28 @@ class UntaggedGame(Game):
             self.rec_meta["frames"].append({"file": name, "fen": board.fen(), "position": pos})
             time.sleep(0.3)
         (self.rec / "recording.json").write_text(json.dumps(self.rec_meta, indent=1))
+
+    def keep_confirmed(self, board, label):
+        """Every position the game confirmed (arms at home) is kept as a labelled frame with the camera pose of that
+        moment - training data from each game at each venue, light and camera angle, hard pictures included (a square
+        the classifier doubted but the game knows). .runtime/piece_recordings/auto_<run>/ in the hand-recording format."""
+        if not KEEP_CONFIRMED or not hasattr(getattr(self, "vision", None), "grab") or not hasattr(self.vision, "T"):
+            return
+        import json
+        try:
+            d = REPO / ".runtime" / "piece_recordings" / f"auto_{self.run_dir.name[-15:]}"; d.mkdir(parents=True, exist_ok=True)
+            meta_p = d / "recording.json"
+            meta = json.loads(meta_p.read_text()) if meta_p.exists() else {
+                "camera": "hik", "intrinsics_path": self.cfg["intrinsics_path"], "camera_T_board": np.asarray(self.vision.T).tolist(),
+                "pose_source": "robot game, every confirmed position", "game_run": self.run_dir.name, "frames": []}
+            name = f"{len(meta['frames']):03d}_{label}.jpg"
+            cv2.imwrite(str(d / name), self.small(self.vision.grab()), [cv2.IMWRITE_JPEG_QUALITY, 95])
+            fens = {f["fen"]: f["position"] for f in meta["frames"]}
+            meta["frames"].append({"file": name, "fen": board.fen(), "position": fens.get(board.fen(), len(fens)),
+                                   "camera_T_board": np.asarray(self.vision.T).tolist()})
+            meta_p.write_text(json.dumps(meta, indent=1))
+        except Exception as e:                      # noqa: BLE001 - training data must never stop a game
+            self.log("keep_confirmed_failed", reason=str(e))
 
     def wait_still(self, still_s=1.0, max_s=8.0):
         """Wait until nothing moves over the board (no hand / arm in motion) for still_s; returns the last top view."""
@@ -328,6 +386,75 @@ class UntaggedGame(Game):
             (static if sq not in protected and c[sq] < STATIC_MAX else real).append(e)
         return real, static
 
+    def lean_mask(self, squares):
+        """Top-view (warp) mask of what pieces standing on these squares cover in the picture: seen from the side a
+        piece lies on the board picture as a band from its base away from the camera."""
+        T = np.asarray(self.vision.T, float); C = -T[:3, :3].T @ T[:3, 3] * 1000.0
+        n = int(round((8 + 2 * MARGIN_SQ) * PX_PER_SQ)); mask = np.zeros((n, n), np.uint8)            # the top view
+        if C[2] <= LEAN_PIECE_H_MM:
+            return mask
+        half = (4 + MARGIN_SQ) * SQ_MM; s = PX_PER_SQ / SQ_MM; r = max(1, int(round(LEAN_PIECE_R_MM * s)))
+        for q in squares:
+            b = np.asarray(square_xy(q), float); top = b + (b - C[:2]) * LEAN_PIECE_H_MM / (C[2] - LEAN_PIECE_H_MM)
+            pa = (int(round((b[0] + half) * s)), int(round((half - b[1]) * s)))
+            pb = (int(round((top[0] + half) * s)), int(round((half - top[1]) * s)))
+            cv2.line(mask, pa, pb, 255, 2 * r); cv2.circle(mask, pa, r, 255, -1); cv2.circle(mask, pb, r, 255, -1)
+        return mask
+
+    def occluded_share(self, sq, occupied, half=20):
+        """(share of the square's centre hidden by pieces on the neighbouring occupied squares, that mask)."""
+        f, r = chess.square_file(sq), chess.square_rank(sq)
+        nb = [q for q in occupied if q != sq and max(abs(chess.square_file(q) - f), abs(chess.square_rank(q) - r)) == 1]
+        if not nb or not hasattr(getattr(self, "vision", None), "T"):
+            return 0.0, None
+        m = self.lean_mask(nb); u, v = (int(round(c)) for c in square_centre_px(sq))
+        return float(np.mean(m[v - half:v + half, u - half:u + half] > 0)), m
+
+    def split_occluded(self, errors, expected_occ, protected=frozenset()):
+        """(real, doubted): the camera reads 'empty' where the game has a piece, on a square mostly hidden behind
+        neighbouring pieces whose visible rest did not change since the last confirmed position - the piece is there,
+        the camera just cannot see it from this side (2026-11-27: bishop placed on c5 hid the white pawn on d5)."""
+        real, doubted = [], []
+        ref = getattr(self, "_ref", None); now = self.top_or_none() if ref is not None else None
+        for e in errors:
+            sq = chess.parse_square(e.split(":")[0])
+            if sq in protected or not e.endswith("camera sees empty") or sq not in expected_occ:
+                real.append(e); continue
+            share, m = self.occluded_share(sq, expected_occ)
+            if share < OCCLUDED_MIN:
+                real.append(e); continue
+            if ref is not None and now is not None:
+                u, v = (int(round(c)) for c in square_centre_px(sq)); h = PX_PER_SQ // 2 - 4
+                vis = m[v - h:v + h, u - h:u + h] == 0
+                if vis.mean() >= 0.15:
+                    d = np.abs(ref[v - h:v + h, u - h:u + h].astype(np.int16) - now[v - h:v + h, u - h:u + h].astype(np.int16))
+                    if float(np.mean(d[vis] < 12)) < HIDDEN_UNCHANGED_MIN:      # the visible rest changed: really moved
+                        real.append(e); continue
+            doubted.append(e)
+        return real, doubted
+
+    def hidden_arrivals(self, errors, expected_occ):
+        """The errors that are the move's own destination read 'empty' while hidden behind neighbouring pieces
+        (share >= HIDDEN_DEST_MIN) and whose visible rest changed since the last confirmed position (2026-11-27: black
+        bishop placed on e3, dark on a dark square, behind White's d3 bishop and e2 queen from the side camera)."""
+        ref = getattr(self, "_ref", None); now = self.top_or_none() if ref is not None else None
+        if ref is None or now is None:
+            return []
+        out = []
+        for e in errors:
+            sq = chess.parse_square(e.split(":")[0])
+            if sq not in self._move_sq or not e.endswith("camera sees empty") or sq not in expected_occ:
+                continue
+            share, m = self.occluded_share(sq, expected_occ)
+            if share < HIDDEN_DEST_MIN:
+                continue
+            u, v = (int(round(c)) for c in square_centre_px(sq)); h = PX_PER_SQ // 2 - 4
+            vis = m[v - h:v + h, u - h:u + h] == 0
+            d = np.abs(ref[v - h:v + h, u - h:u + h].astype(np.int16) - now[v - h:v + h, u - h:u + h].astype(np.int16))
+            if vis.mean() < 0.1 or float(np.mean(d[vis] > 12)) >= 0.3:
+                out.append(e)
+        return out
+
     def square_changed(self, sq, before, after, half=20):
         """Mean grey-level change of the square centre (40 x 40 px of the 64 px top-down square)."""
         u, v = (int(round(c)) for c in square_centre_px(sq))
@@ -361,11 +488,22 @@ class UntaggedGame(Game):
                 static = []                     # a new game: nothing is excused (a leftover piece also looks "unchanged")
             else:
                 errors, static = self.split_static(errors, self._move_sq)
+                exp_occ = set(tag_colors(tags))
+                errors, hidden = self.split_occluded(errors, exp_occ, protected=self._move_sq)
+                if hidden:
+                    self.log("classifier_doubt_occluded", squares=[e.split(":")[0] for e in hidden][:8],
+                             note="hidden behind neighbouring pieces from this camera side; the visible rest is unchanged")
+                arrived = self.hidden_arrivals(errors, exp_occ)
+                if arrived and len(arrived) == len(errors):
+                    self.log("destination_hidden_accepted", squares=[e.split(":")[0] for e in arrived],
+                             note="the piece left its square (pick check), no other square changed, the destination is "
+                                  "hidden behind neighbours from this camera side and its visible rest changed")
+                    errors = []
             if static:
                 self.log("classifier_doubt_static", squares=[e.split(":")[0] for e in static][:8],
                          note="classifier disagrees, but nothing changed there since the last confirmed position")
             if not errors:
-                self.set_reference(); self._move_sq = frozenset()
+                self.set_reference(); self._move_sq = frozenset(); self.keep_confirmed(board, label)
                 return [], on
             if time.time() > t_end:
                 if not (label.startswith("start") and hasattr(self, "cmds")):

@@ -190,3 +190,15 @@ def test_white_pieces_at_the_far_end_turn_the_board_frame_round():
     finally:
         mod.CFG_PATH = orig
     assert np.allclose(g.vision.T, T @ np.diag([-1.0, -1.0, 1.0, 1.0])) and written
+
+
+def test_start_position_alone_gives_the_pose_without_markers():
+    """2026-11-27, real photo (new board, camera beside it): markers and board disagreed by 2 cm after pieces were
+    handled; a new game's empty middle (ranks 3-6) gives the camera pose from the board itself."""
+    frame = cv2.imread(str(CFG_PATH.parents[1] / "tests" / "data" / "new_board_start_side_camera.jpg"))
+    cam = cam_for(T_TRUE)
+    T0 = br.pose_from_start_position(frame, cam.K, cam.dist)
+    assert T0 is not None
+    c = cam_for(T0); rep = br.register([frame], c, coarse_max_mm=6.0)
+    assert rep["ok"] and rep["corners"] >= 15 and rep["rms_mm"] < 0.8, rep
+    assert not br.colours_swapped(c, frame)          # a1 dark: the board frame is the right way round

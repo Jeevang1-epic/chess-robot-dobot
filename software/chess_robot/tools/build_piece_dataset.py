@@ -128,7 +128,8 @@ def build_recording(rec: Path, out: Path):
         f = cv2.imread(str(rec / item["file"]))
         if f is None:
             continue
-        cam = BoardCamera(intr["camera_matrix_K"], intr["distortion_coeffs"], meta["camera_T_board"], (f.shape[1], f.shape[0]),
+        T_item = item.get("camera_T_board", meta["camera_T_board"])        # games save the pose of each frame
+        cam = BoardCamera(intr["camera_matrix_K"], intr["distortion_coeffs"], T_item, (f.shape[1], f.shape[0]),
                           tuple(intr.get("resolution_wh", (2592, 1944))))
         board = chess.Board(item["fen"]) if item["fen"] != "empty" else chess.Board(None)
         types = np.zeros(64, np.uint8)

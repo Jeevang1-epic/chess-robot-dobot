@@ -21,6 +21,7 @@ def game(gap_mm=80.0, cls=UntaggedGame):
     g.arms = {}
     for side, (x, y) in (("right", (0.0, -d)), ("left", (0.0, d))):
         c = copy.deepcopy(CFG["arms"][side]); c["axis"] = [x, y]; c["yaw"] = math.degrees(math.atan2(-y, -x))
+        c["tool"] = 70.0                                    # nominal suction offset (the live fit trades it against the axis)
         a = Arm(side, c, g.cfg); a.pick_z, a.reach_extra = g.effector.pick_z, g.effector.reach_extra; g.arms[side] = a
     g.setup_piece_heights(); g.captured = {"right": [], "left": []}; g.disabled = set(); g.log = lambda *a, **k: None
     return g

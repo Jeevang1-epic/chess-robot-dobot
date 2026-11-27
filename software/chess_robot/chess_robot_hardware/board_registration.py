@@ -205,6 +205,60 @@ def _spread_mm2(pts):
     return best
 
 
+def pose_from_start_position(frame, K, dist, max_reproj_px=3.0):
+    """Camera pose from the START POSITION alone (no marker needed): ranks 3-6 are empty, so the 7 x 3 inner corners
+    between them (rank lines 3|4, 4|5, 5|6) form a clean grid OpenCV's chessboard detector finds from any camera angle.
+    Of the two ways round, the one with the white pieces on ranks 1-2 is taken (they are the lighter end).
+    2026-11-27: markers and board disagreed by 2 cm after pieces were handled - the board itself is what the robots
+    play on. Returns the 4x4 board->camera pose or None."""
+    g = _grey(frame); c = None
+    for scale, flags in ((1.0, cv2.CALIB_CB_NORMALIZE_IMAGE), (0.5, cv2.CALIB_CB_NORMALIZE_IMAGE),
+                         (0.5, cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_EXHAUSTIVE)):
+        im = g if scale == 1.0 else cv2.resize(g, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        ok, found = cv2.findChessboardCornersSB(im, (7, 3), flags=flags)
+        if ok:
+            c = (found.reshape(-1, 2).astype(np.float64) + 0.5) / scale - 0.5; break
+    if c is None:
+        return None
+    grid = c.reshape(3, 7, 2)                                 # 3 rows of 7
+    K = np.asarray(K, float); dist = np.asarray(dist, float).ravel(); best = None
+    for j0, flip_r, flip_c in [(j, a, b) for j in (3, 2, 4, 1, 5) for a in (False, True) for b in (False, True)]:
+        # the grid is normally rank lines 3|4..5|6 (the empty middle); other bands are tried and judged by the board edge
+        if True:
+            gg = grid[::-1] if flip_r else grid
+            gg = gg[:, ::-1] if flip_c else gg
+            obj = np.array([[*corner_mm(cc + 1, r + j0), 0.0] for r in range(3) for cc in range(7)]) / 1000.0
+            pts = np.ascontiguousarray(gg.reshape(-1, 2))
+            ok, rvec, tvec = cv2.solvePnP(obj, pts, K, dist, flags=cv2.SOLVEPNP_IPPE)
+            if not ok:
+                continue
+            proj, _ = cv2.projectPoints(obj, rvec, tvec, K, dist)
+            err = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - pts) ** 2, axis=1))))
+            R = cv2.Rodrigues(rvec)[0]
+            if err > max_reproj_px or tvec.ravel()[2] <= 0 or R[2, 2] >= 0:
+                continue
+            T = np.eye(4); T[:3, :3] = R; T[:3, 3] = tvec.ravel()
+            cam = BoardCamera(K, dist, T, (g.shape[1], g.shape[0]), (g.shape[1], g.shape[0]))
+            w = cam.warp(g).astype(float); P, m = PX_PER_SQ, int(MARGIN_SQ * PX_PER_SQ)
+
+            def band(r0, r1):
+                return float(np.mean(w[m + (8 - r1) * P:m + (8 - r0) * P, m:m + 8 * P]))
+            dark, light = [], []                              # the empty middle must have a1-parity colours
+            for f in range(8):
+                for r in range(2, 6):
+                    sq = w[m + (7 - r) * P + P // 4:m + (8 - r) * P - P // 4, m + f * P + P // 4:m + (f + 1) * P - P // 4]
+                    (dark if is_dark(f, r) else light).append(float(np.median(sq)))
+            if np.median(dark) > np.median(light):
+                continue
+            white_end = band(0, 2) - band(6, 8)               # ranks 1-2 (white pieces) lighter than ranks 7-8
+            if white_end <= 0:
+                continue
+            key = edge_continuation(cam, g)                   # the true board ends at its edges (no pattern beyond)
+            if best is None or key < best[0]:
+                best = (key, T)
+    return None if best is None else best[1]
+
+
 def pose_from_empty_board(frame, K, dist, T_prior, max_reproj_px=3.0, wh=None):
     """First estimate on the EMPTY board without any marker (set-up at a new place: board, camera and markers all
     moved): OpenCV's chessboard detector finds the 7 x 7 inner corners. The grid allows 4 turns of the board (mirror
