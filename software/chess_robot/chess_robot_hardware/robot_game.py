@@ -49,6 +49,8 @@ PROMOTED_TAGS = list(range(PROMOTED_TAG_MIN, PROMOTED_TAG_MIN + 16))   # promote
 SPARE_QUEEN_XY = {"white": (185.0, 35.0), "black": (-185.0, -35.0)}
 CAL_RMS_MAX_MM = 1.5        # camera J1 sweep fit accepted up to this (COM6 0.19-0.27 mm; COM5 1.22 mm on 2026-11-27 at the
                             # image edge; a wrongly detected cup gives many mm) - picks tolerate a few mm
+PICK_EXTRA_RETRY_MM = 2.0   # third pick try this much below the retry (2026-11-27: new place, first picks missed high)
+CAL_MOTION_GREY = 25        # J1 sweep: a cup circle must lie where the photo changed this much against the other two
 J1_ZERO_SEARCH_DEG = 45.0   # J1 zero after a power cycle: -10 deg on 2026-11-21, +33 deg on 2026-11-23
 CAPTURE_MARGIN_CP = 50     # take a reachable capture that full-strength analysis rates >= 0.5 pawn better
 
@@ -74,6 +76,7 @@ def piece_tops(cfg):
 
 
 BOARD_RAISE_MAX_MM = 15.0
+BOARD_RAISE_MIN_MM = -10.0     # negative: the robots stand higher than the board surface the heights were taught on (dock)
 
 
 def board_raise_mm(cfg):
@@ -82,8 +85,9 @@ def board_raise_mm(cfg):
     lifts every piece N mm in robot z: picks, places and travel all go N mm higher. The camera registers on the board
     surface itself and needs no change."""
     v = cfg.get("board_thickness_mm") or 0.0
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0.0 <= float(v) <= BOARD_RAISE_MAX_MM:
-        raise SafetyFault(f"board_thickness_mm must be 0-{BOARD_RAISE_MAX_MM:.0f} mm (measured board thickness), got {v!r}")
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not BOARD_RAISE_MIN_MM <= float(v) <= BOARD_RAISE_MAX_MM:
+        raise SafetyFault(f"board_thickness_mm must be {BOARD_RAISE_MIN_MM:.0f}..{BOARD_RAISE_MAX_MM:.0f} mm (board surface vs where "
+                          f"the heights were taught), got {v!r}")
     return float(v)
 
 
@@ -249,6 +253,49 @@ class Game(Demo):
         return stale, ups
 
     # ---------- automatic camera J1 re-calibration ----------
+    def sweep_search(self, frames, tip_args, dmax, gate_px=30.0):
+        """Cup positions in the three sweep photos: circles where the photo changed (the cup moved, pieces did not),
+        matched to the arc the cup must trace for every J1 zero offset (+-dmax deg), base slide towards the board
+        (+-60 mm) and sideways shift (+-40 mm). Returns (score, delta, slide, lateral, {dj: (px off, uv)}) or None."""
+        j1, yaw0, ax0, fwd, tool, rf, H = tip_args
+        soft = {dj: cv2.GaussianBlur(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (9, 9), 3) for dj, fr in frames.items()}
+        cands = {}
+        for dj, fr in frames.items():
+            g = cv2.GaussianBlur(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (7, 7), 2)
+            cs = cv2.HoughCircles(g, cv2.HOUGH_GRADIENT, dp=1.2, minDist=25, param1=60, param2=18, minRadius=36, maxRadius=56)
+            allc = [] if cs is None else [(float(a), float(b)) for a, b, r in cs[0]]
+            # only circles where this photo differs from both others: the cup moved between them, round pieces did not
+            # (2026-11-27, bases 8 cm from the board: the parked cup hovers over the white pieces' circles)
+            moved = np.minimum(*[cv2.absdiff(soft[dj], soft[o]) for o in soft if o != dj]) > CAL_MOTION_GREY
+            moved = cv2.dilate(moved.astype(np.uint8), np.ones((25, 25), np.uint8)) > 0
+            cands[dj] = np.array([c for c in allc if moved[min(int(c[1]), moved.shape[0] - 1), min(int(c[0]), moved.shape[1] - 1)]],
+                                 float).reshape(-1, 2)
+            if len(cands[dj]) == 0:
+                return None
+        K = np.asarray(self.vision.K, float); dist = np.asarray(self.vision.dist, float).ravel(); T = np.asarray(self.vision.T, float)
+        rvec = cv2.Rodrigues(T[:3, :3])[0]; tvec = T[:3, 3]
+
+        def score(D, S, L):
+            tot = np.zeros(D.size); picks = {}
+            for dj in (15.0, 0.0, -15.0):
+                a = np.radians(j1 + dj + yaw0 + D)
+                pts = np.stack([ax0[0] + fwd[0] * S + L + (rf + tool) * np.cos(a), ax0[1] + fwd[1] * S + (rf + tool) * np.sin(a),
+                                np.full(D.size, H)], 1) / 1000.0
+                uv = cv2.projectPoints(pts.reshape(-1, 1, 3), rvec, tvec, K, dist)[0].reshape(-1, 2)
+                d = np.linalg.norm(uv[:, None, :] - cands[dj][None, :, :], axis=2); k = d.argmin(1); dm = d[np.arange(D.size), k]
+                tot += np.minimum(dm, 80.0); picks[dj] = (dm, k)
+            return tot, picks
+        grid = np.meshgrid(np.arange(-dmax, dmax + 1e-9, 1.0), np.arange(-60.0, 60.1, 5.0), np.arange(-40.0, 40.1, 5.0), indexing="ij")
+        D, S, L = (g.ravel() for g in grid)
+        tot, _ = score(D, S, L); i = int(tot.argmin())
+        fine = np.meshgrid(D[i] + np.arange(-1.0, 1.01, 0.25), S[i] + np.arange(-5.0, 5.1, 1.0), L[i] + np.arange(-5.0, 5.1, 1.0), indexing="ij")
+        D, S, L = (g.ravel() for g in fine)
+        tot, picks = score(D, S, L); i = int(tot.argmin())
+        pick = {dj: (float(picks[dj][0][i]), cands[dj][picks[dj][1][i]]) for dj in picks}
+        if max(v[0] for v in pick.values()) > gate_px:
+            return None
+        return float(tot[i]), float(D[i]), float(S[i]), float(L[i]), pick
+
     def recalibrate(self, side, uptime_s, rebooted, force_radial=None):
         """Camera J1 sweep of one arm; fits base position + yaw with the measured tool length held fixed.
 
@@ -274,45 +321,38 @@ class Game(Demo):
             pts = [self.vision.project(*tip(dj, 0.0, 0.0, rf0 + dr), H) for dj in (-15, 0, 15)]
             if all(100 < u < 2490 and 200 < v < 1850 for u, v in pts): radial = float(dr); break
         if radial is None:
-            raise SafetyFault(f"{arm.c['name']}: no sweep pose keeps the cup in camera view; move the arm nearer its base")
-        rf = rf0 + radial; out = (u0 * radial).round(3); frames = {}
+            radial = 0.0                       # not predicted in view: sweep anyway, the motion search finds the cup
+            self.log("sweep_view_unknown", arm=arm.c["name"])
+        rf = rf0 + radial; out = (u0 * radial).round(3)
         pre = self.vertical(z, z + lift) if lift > 0 else []
-        self.program(side, pre + ([{"type": "move", "dx": float(out[0]), "dy": float(out[1])}] if radial > 0 else [])
-                     + [{"type": "j1", "dj1": 15.0}, {"type": "wait", "s": 0.5}], execute=True, name="cal_a")
-        frames[15.0] = self.vision.grab()
-        self.program(side, [{"type": "j1", "dj1": -15.0}, {"type": "wait", "s": 0.5}], execute=True, name="cal_b")
-        frames[0.0] = self.vision.grab()
-        self.program(side, [{"type": "j1", "dj1": -15.0}, {"type": "wait", "s": 0.5}], execute=True, name="cal_c")
-        frames[-15.0] = self.vision.grab()
-        self.program(side, [{"type": "j1", "dj1": 15.0}] + ([{"type": "move", "dx": float(-out[0]), "dy": float(-out[1])}] if radial > 0 else [])
-                     + (self.vertical(z + lift, z) if lift > 0 else []), execute=True, z_floor=z, name="cal_back")
-        for dj, fr in frames.items():
-            cv2.imwrite(str(self.run_dir / "snapshots" / f"cal_{arm.c['name']}_{dj:+.0f}.png"), fr)
-        # candidate cup circles inside the band the arc can occupy
-        band = np.array([self.vision.project(*tip(dj, d, sl, rf), H) for dj in (-15, 0, 15)
-                         for d in np.linspace(-dmax, dmax, 9) for sl in (-60.0, 0.0, 60.0)])
-        x0, y0 = int(max(0, band[:, 0].min() - 90)), int(max(0, band[:, 1].min() - 90))
-        x1, y1 = int(min(2592, band[:, 0].max() + 90)), int(min(1944, band[:, 1].max() + 90))
-        cands = {}
-        for dj, fr in frames.items():
-            g = cv2.GaussianBlur(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)[y0:y1, x0:x1], (7, 7), 2)
-            cs = cv2.HoughCircles(g, cv2.HOUGH_GRADIENT, dp=1.2, minDist=25, param1=60, param2=18, minRadius=36, maxRadius=56)
-            cands[dj] = np.zeros((0, 2)) if cs is None else np.array([(float(a) + x0, float(b) + y0) for a, b, r in cs[0]])
-        best = None
-        for delta in np.arange(-dmax, dmax + 1e-9, 0.25):
-            for slide in np.arange(-60.0, 60.1, 2.5):
-                tot, pick = 0.0, {}
-                for dj in (15.0, 0.0, -15.0):
-                    if len(cands[dj]) == 0: tot = 1e9; break
-                    pu = self.vision.project(*tip(dj, delta, slide, rf), H)
-                    d = np.linalg.norm(cands[dj] - pu, axis=1); k = int(np.argmin(d)); tot += min(d[k], 80.0); pick[dj] = (d[k], cands[dj][k])
-                if best is None or tot < best[0]: best = (tot, delta, slide, pick)
-        if best is None or best[0] >= 1e9 or max(v[0] for v in best[3].values()) > 30.0:
+        j4 = float(h.get("j4_deg", 0.0))
+        result = None
+        for wview in [w for w in (0.0, 120.0, -120.0, 90.0, -90.0) if abs(j4 + w) <= 135.0]:
+            # the suction box may hide the cup from this camera angle: turn it about the cup axis (J4) and sweep again
+            wrist = [{"type": "wrist", "dj4": wview}] if wview else []
+            frames = {}
+            self.program(side, pre + ([{"type": "move", "dx": float(out[0]), "dy": float(out[1])}] if radial > 0 else [])
+                         + wrist + [{"type": "j1", "dj1": 15.0}, {"type": "wait", "s": 0.5}], execute=True, name="cal_a")
+            frames[15.0] = self.vision.grab()
+            self.program(side, [{"type": "j1", "dj1": -15.0}, {"type": "wait", "s": 0.5}], execute=True, name="cal_b")
+            frames[0.0] = self.vision.grab()
+            self.program(side, [{"type": "j1", "dj1": -15.0}, {"type": "wait", "s": 0.5}], execute=True, name="cal_c")
+            frames[-15.0] = self.vision.grab()
+            self.program(side, [{"type": "j1", "dj1": 15.0}] + ([{"type": "wrist", "dj4": -wview}] if wview else [])
+                         + ([{"type": "move", "dx": float(-out[0]), "dy": float(-out[1])}] if radial > 0 else [])
+                         + (self.vertical(z + lift, z) if lift > 0 else []), execute=True, z_floor=z, name="cal_back")
+            for dj, fr in frames.items():
+                cv2.imwrite(str(self.run_dir / "snapshots" / f"cal_{arm.c['name']}_w{wview:+.0f}_{dj:+.0f}.png"), fr)
+            result = self.sweep_search(frames, (h["j1_deg"], yaw0, ax0, fwd, tool, rf, H), dmax)
+            self.log("sweep_try", arm=arm.c["name"], wrist_deg=wview, found=result is not None,
+                     worst_px=None if result is None else round(float(max(v[0] for v in result[4].values())), 1))
+            if result is not None:
+                break
+        if result is None:
             raise SafetyFault(f"{arm.c['name']}: cup not found consistently in the calibration frames (stored calibration kept)")
-        _, delta, slide, pick = best
-        self.calib_debug = {"radial": radial, "rf": rf, "H": H, "delta": float(delta), "slide": float(slide),
-                            "picks_px": {str(k): [float(v[1][0]), float(v[1][1]), float(v[0])] for k, v in pick.items()},
-                            "n_candidates": {str(k): int(len(v)) for k, v in cands.items()}}
+        _, delta, slide, lateral, pick = result
+        self.calib_debug = {"radial": radial, "rf": rf, "H": H, "delta": float(delta), "slide": float(slide), "lateral": float(lateral),
+                            "wrist_deg": wview, "picks_px": {str(k): [float(v[1][0]), float(v[1][1]), float(v[0])] for k, v in pick.items()}}
         (self.run_dir / f"calib_{arm.c['name']}.json").write_text(json.dumps(self.calib_debug, indent=1))
         P = {dj: self.vision.ray(tuple(v[1]), H) for dj, v in pick.items()}
 
@@ -321,7 +361,7 @@ class Game(Demo):
             for dj, q in P.items():
                 a = math.radians(h["j1_deg"] + dj + psi); o += [cx + (rf + tool) * math.cos(a) - q[0], cy + (rf + tool) * math.sin(a) - q[1]]
             return np.array(o)
-        c0 = ax0 + fwd * slide
+        c0 = ax0 + fwd * slide + np.array([1.0, 0.0]) * lateral
         sol = so.least_squares(res, [c0[0], c0[1], yaw0 + delta]); rms = float(np.sqrt(np.mean(sol.fun ** 2)))
         if rms > CAL_RMS_MAX_MM:
             raise SafetyFault(f"{arm.c['name']}: re-calibration rms {rms:.2f} mm > {CAL_RMS_MAX_MM} mm (stored calibration kept)")
@@ -703,7 +743,7 @@ class Game(Demo):
         src_c, dst_c = src + corr, dst + corr
         # pick and place in one go (no pull-back to look at the source); the pick is checked from the home pose, where
         # the arm hides nothing. A missed pick left the piece on its square and the cup released nothing: go again deeper.
-        for attempt, z in enumerate((pick_z, retry_z)):
+        for attempt, z in enumerate((pick_z, retry_z, retry_z - PICK_EXTRA_RETRY_MM)):   # 3 tries, each deeper
             pz = place_z if self.tops else z
             if attempt > 0:
                 self.program(side, self.lateral(home, out) + self.vertical(hz, tz) + self.lateral(out, src_c),
@@ -716,7 +756,7 @@ class Game(Demo):
             if not self.piece_still_at(tag, src_xy):
                 break
         else:
-            raise SafetyFault(f"pick failed ({label}, tag {tag}) after retry: the piece is still on its square")
+            raise SafetyFault(f"pick failed ({label}, tag {tag}) after 3 tries, each deeper: the piece is still on its square")
         place_z = pz
         self.log("transfer", arm=arm.c["name"], tag=tag, hover_correction_mm=corr.round(2).tolist(), pick_z=round(z, 2),
                  place_z=round(place_z, 2),
@@ -969,11 +1009,12 @@ class Game(Demo):
               f"changed {rep.get('change_mm')} mm", flush=True)
         if rep.get("mode") != "full pose":
             print("  (not all of the board was visible: for a re-mounted camera run the set-up with the board EMPTY)", flush=True)
-        from .board_registration import detect_anchors
+        self.warn_camera_over_arm()
+        from .board_registration import ANCHOR_IDS, detect_anchors
         fr = self.vision.grab(); seen = detect_anchors(fr, self.vision.det)
         geo = self.cam.geometry; anchors = {str(k): v for k, v in (self.cfg.get("board_anchors_mm") or {}).items()}
         for tag, uv in seen.items():
-            if str(tag) in anchors:
+            if tag in ANCHOR_IDS:              # every table marker seen is measured (2026-11-27: new ones were skipped)
                 anchors[str(tag)] = [round(float(v), 2) for v in geo.ray(uv, 0.0)]
         missing = sorted(set(anchors) - {str(t) for t in seen})
         if str(rep.get("first_estimate", "")).startswith("empty board") and missing:
@@ -1000,7 +1041,67 @@ class Game(Demo):
         if ask("2/4  Put all 32 pieces on their start squares (White on the COM6 side). Hands away.") == "q":
             return
         self.orient_by_pieces()
+        self.report_marker_corners()
+        self.tune_exposure_by_pieces()
         return self.venue_setup_robots(ups)
+
+    EXPOSURE_FACTORS = (0.8, 1.0, 1.3, 1.6, 2.0, 2.4, 2.8, 3.4)
+
+    def tune_exposure_by_pieces(self):
+        """Set-up with the start position on the board: the exposure at which the classifier reads all 64 squares most
+        surely is kept (camera_exposure_us). 2026-11-27, new board: matching the light squares to the training images
+        (7.8 ms) left black pieces on its very dark squares unread; 15-26 ms read all 64, 18 ms most surely."""
+        if not hasattr(self, "probs"):
+            return
+        from .piece_vision import label_vector, occupancy
+        exp = label_vector(occupancy(chess.Board())); base = float(self.cfg.get("camera_exposure_us", 10000.0))
+        best, tried = None, []
+        for f in self.EXPOSURE_FACTORS:
+            us = float(np.clip(base * f, 3000.0, 60000.0))
+            if not self.set_exposure(us):
+                continue
+            time.sleep(0.8); pt = self.probs(2)[np.arange(64), exp]
+            wrong, weakest = int((pt < 0.5).sum()), float(pt.min()); tried.append([round(us), wrong, round(weakest, 3)])
+            if best is None or (wrong, -weakest) < best[0]:
+                best = ((wrong, -weakest), us)
+        if best is None:
+            return
+        us = best[1]; self.set_exposure(us); time.sleep(0.8)
+        self.cfg["camera_exposure_us"] = round(us); CFG_PATH.write_text(json.dumps(self.cfg, indent=2))
+        self.log("exposure_by_pieces", tried=tried, chosen=round(us))
+        print(f"  Exposure {us / 1000:.1f} ms: the camera reads the start position with {best[0][0]} wrong squares "
+              f"(weakest {-best[0][1]:.2f}); tried {[(t[0] // 100 / 10, t[1]) for t in tried]}", flush=True)
+
+    CAMERA_OVER_ARM_MM = 180.0
+
+    def warn_camera_over_arm(self):
+        """A camera straight above a Dobot sees its suction box on top of the cup and cannot steer the picks or calibrate
+        the arm (2026-11-27: camera 2 cm from above COM6 -> picks missed / landed off-square; this morning, 45 cm beside
+        the a-file at 1.3 m, every pick worked). Says so at set-up."""
+        T = np.asarray(self.vision.T, float); c = -T[:3, :3].T @ T[:3, 3] * 1000.0
+        for side, arm in self.arms.items():
+            d = float(np.hypot(c[0] - arm.c["axis"][0], c[1] - arm.c["axis"][1]))
+            if d < self.CAMERA_OVER_ARM_MM:
+                print(f"  WARNING: the camera is almost straight above {arm.c['name']} ({d:.0f} mm): it cannot see that arm's "
+                      "suction cup. Put the camera BESIDE the board (a- or h-file side, ~45 cm out, ~1.3 m high), then run "
+                      "the set-up again", flush=True)
+                self.log("camera_over_arm", arm=arm.c["name"], distance_mm=round(d), camera_mm=[round(v) for v in c])
+
+    MARKER_CORNER = {"40": "h8", "41": "a8", "42": "a1", "43": "h1"}
+
+    def report_marker_corners(self):
+        """Set-up: which board corner each measured table marker lies at (after White's end is known). All of them one
+        corner round = the board lies a quarter turn off against the robots."""
+        anchors = self.cfg.get("board_anchors_mm") or {}
+        off = []
+        for k, (x, y) in sorted(anchors.items()):
+            corner = ("a" if x < 0 else "h") + ("1" if y < 0 else "8"); want = self.MARKER_CORNER.get(k)
+            print(f"  marker {k} lies next to {corner}" + ("" if corner == want else f" (planned {want}: fine, it was measured)"), flush=True)
+            off.append(corner != want)
+        self.log("marker_corners", markers={k: [round(v[0]), round(v[1])] for k, v in anchors.items()})
+        if anchors and all(off) and len(anchors) >= 3:
+            print("  NOTE: every marker is one corner round from the plan - if you laid them out by the robots, the board "
+                  "lies a quarter turn off (stand behind COM6: the right-hand corner square must be light)", flush=True)
 
     def orient_by_pieces(self):
         """Set-up with the start position on the board: the white pieces (next to COM6) show which end is rank 1, so
@@ -1042,7 +1143,12 @@ class Game(Demo):
                       "(move the camera / arm), then run the set-up again. Continuing with COM6.", flush=True)
                 self.disabled = set(self.disabled) | {side}; self.log("setup_arm_failed", arm=self.arms[side].c["name"], reason=str(exc))
         for side in [s for s in ("right", "left") if s not in self.disabled]:
-            self.calibrate_board(side)
+            try:
+                self.calibrate_board(side)
+            except SafetyFault as exc:      # only a refinement: the J1 sweep calibration stands (2026-11-27: cup hidden)
+                print(f"  {self.arms[side].c['name']}: fine-tune over the squares skipped ({exc}); the calibration turn is "
+                      "used", flush=True)
+                self.log("board_cal_skipped", arm=self.arms[side].c["name"], reason=str(exc))
         cov = self.coverage()
         print("\n4/4  Result", flush=True)
         for side in ("right", "left"):

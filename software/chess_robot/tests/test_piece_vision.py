@@ -14,6 +14,7 @@ from chess_robot_hardware.piece_vision import (CLS, CROP_PX, BoardCamera, board_
                                                tag_occupancy)
 
 CFG = json.loads((Path(__file__).resolve().parents[1] / "config/robot_demo_calibration.json").read_text())
+CFG.update(json.loads((Path(__file__).resolve().parent / "data" / "camera_reference.json").read_text()))   # fixed pose, not the live one
 INTR = json.loads((Path(__file__).resolve().parents[3] / CFG["intrinsics_path"]).read_text())
 
 

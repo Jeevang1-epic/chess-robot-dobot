@@ -18,6 +18,7 @@ from chess_robot_hardware.piece_vision import SQ_MM, BoardCamera, square_xy
 from chess_robot_hardware.robot_demo import CFG_PATH, REPO
 
 CFG = json.loads(CFG_PATH.read_text())
+CFG.update(json.loads((CFG_PATH.parents[1] / "tests" / "data" / "camera_reference.json").read_text()))   # fixed pose, not the live one
 INTR = json.loads((REPO / CFG["intrinsics_path"]).read_text())
 WH = (1296, 972)
 T_TRUE = np.array(CFG["camera_T_board"], float)

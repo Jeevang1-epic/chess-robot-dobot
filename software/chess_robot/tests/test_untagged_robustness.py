@@ -266,3 +266,31 @@ def test_lasting_board_mismatch_while_paused_rechecks_the_camera_once(monkeypatc
     clock = iter([0.0, 3.0, 9.0, 12.0, 20.0]); monkeypatch.setattr(ug.time, "time", lambda: next(clock))
     results = [g._resync(b, {}, None)[2] for _ in range(5)]
     assert results == [False] * 5 and len(calls) == 1          # re-aligned once (after 8 s), never on every round
+
+
+def test_set_up_keeps_the_exposure_that_reads_the_start_position_best(monkeypatch):
+    """2026-11-27 new board: 7.8 ms -> 3 black pieces on dark squares unread, 18 ms -> all 64 sure, 30 ms -> glare."""
+    import json as _json
+    import chess_robot_hardware.robot_game as rg
+    import chess_robot_hardware.untagged_game as ug
+    from chess_robot_hardware.piece_vision import label_vector, occupancy
+    monkeypatch.setattr(ug.time, "sleep", lambda s: None); monkeypatch.setattr(rg.time, "sleep", lambda s: None)
+    g = game(); g.cfg = {"camera_exposure_us": 7759}; cur = {"us": 7759.0}
+    exp = label_vector(occupancy(chess.Board()))
+
+    def probs(frames=2):
+        p = np.eye(3)[exp].astype(float)
+        us = cur["us"]
+        if us < 12000:
+            for q in (chess.A7, chess.C7, chess.B8):
+                p[q] = [0.8, 0.0, 0.2]                    # black on dark read as empty
+        elif us > 26000:
+            p[chess.G5] = [0.3, 0.7, 0.0]                 # glare read as a white piece
+        else:
+            p[chess.B8] = [0.0, 0.0, 1.0 - abs(us - 18000) / 20000.0]
+        return p
+    g.probs = probs; g.set_exposure = lambda us: cur.update(us=us) or True
+    written = []
+    monkeypatch.setattr(rg, "CFG_PATH", type("P", (), {"write_text": lambda self, s: written.append(_json.loads(s))})())
+    g.tune_exposure_by_pieces()
+    assert 15000 <= g.cfg["camera_exposure_us"] <= 22000 and written
