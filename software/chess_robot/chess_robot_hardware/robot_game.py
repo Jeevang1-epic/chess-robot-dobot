@@ -364,17 +364,27 @@ class Game(Demo):
                 print("Waiting for a table marker 40-43 to be visible (hands / cables / arms off the markers)...", flush=True)
                 self.log("camera_markers_not_seen"); waited = True
             time.sleep(1.0)
-        if not anchor_px:
-            raise SafetyFault("none of the table markers 40-43 is visible: uncover them (hands, cables, an arm) so the "
-                              "camera position can be checked, then start again")
         wh = (grabbed[0].shape[1], grabbed[0].shape[0])
         cam = BoardCamera(intr["camera_matrix_K"], intr["distortion_coeffs"], self.vision.T, wh,
                           tuple(intr.get("resolution_wh", (2592, 1944))))
         # first estimate: a small move of the stand keeps the precisely calibrated tilt (only the drift is corrected);
         # a re-mounted camera takes its pose from >= 3 markers (hand-placed: a few mm, refined on the board below)
-        th, t = rigid_fit_2d([cam.ray(uv, 0.0) for uv in anchor_px.values()], [ref[str(k)] for k in anchor_px])
         coarse_max = COARSE_MAX_MM
-        if np.linalg.norm(t) <= 40.0 and abs(math.degrees(th)) <= 3.0:
+        if not anchor_px:
+            # no table marker readable (covered, or other markers put down): the set-up finds the empty board by
+            # itself; a game trusts the stored pose and lets the board corners correct only a few mm (no
+            # whole-square mix-up possible that close)
+            th, t = 0.0, np.zeros(2)
+            if not full_pose:
+                print("WARNING: none of the table markers 40-43 is readable - checking the camera on the board alone", flush=True)
+                self.log("camera_no_markers")
+        else:
+            th, t = rigid_fit_2d([cam.ray(uv, 0.0) for uv in anchor_px.values()], [ref[str(k)] for k in anchor_px])
+        if not anchor_px and full_pose:
+            how = None
+        elif not anchor_px:
+            how = "stored pose, board only (no marker readable)"; coarse_max = 12.0
+        elif np.linalg.norm(t) <= 40.0 and abs(math.degrees(th)) <= 3.0:
             cam.correct_drift(th, t); how = f"stored pose re-anchored on markers {sorted(anchor_px)}"
             coarse_max = 12.0          # the stored tilt + marker drift is good to a few mm: no whole-square aliasing
         elif len(anchor_px) >= 3 and _spread_mm2([ref[str(k)] for k in anchor_px]) > 150.0 ** 2:
@@ -393,10 +403,15 @@ class Game(Demo):
             rep["first_estimate"] = how
         if full_pose and not rep["ok"]:
             # set-up at a new place (board, camera and markers all moved): find the empty board without the markers
-            from .board_registration import pose_from_empty_board
+            from .board_registration import colours_swapped, pose_from_empty_board
             T_board = pose_from_empty_board(grabbed[0], cam.K, cam.dist, self.vision.T)
             if T_board is not None:
                 cam.T = T_board; cam._maps = None
+                if colours_swapped(cam, grabbed[0]):
+                    self.log("camera_registration", ok=False, problem="board_turned")
+                    raise SafetyFault("the board is turned a quarter turn: each player must have a LIGHT square in the "
+                                      "right-hand corner (h1 next to COM6's right, a8 at COM5's right) - turn the board 90 "
+                                      "degrees where it lies, keep it empty, then try again")
                 rep = register(grabbed, cam, anchor_px=anchor_px, anchors_mm=ref, full_pose_allowed=True, coarse_max_mm=12.0,
                                markers_may_move=True)
                 rep["first_estimate"] = "empty board (chessboard detector)"
@@ -412,7 +427,7 @@ class Game(Demo):
                                                            "camera_T_board": "game start: full pose saved",
                                                            "rms_mm": rep["rms_mm"], "change_mm": rep.get("change_mm")})
                 CFG_PATH.write_text(json.dumps(self.cfg, indent=2))
-        elif rep.get("kind") == "no_board" and not full_pose:
+        elif rep.get("kind") == "no_board" and not full_pose and anchor_px:
             # the board could not be read (pieces / an arm / a hand over it): the markers alone, as before, if the
             # camera only drifted a little
             c0 = BoardCamera(intr["camera_matrix_K"], intr["distortion_coeffs"], self.vision.T, wh, tuple(intr.get("resolution_wh", (2592, 1944))))
@@ -961,6 +976,12 @@ class Game(Demo):
             if str(tag) in anchors:
                 anchors[str(tag)] = [round(float(v), 2) for v in geo.ray(uv, 0.0)]
         missing = sorted(set(anchors) - {str(t) for t in seen})
+        if str(rep.get("first_estimate", "")).startswith("empty board") and missing:
+            # a new place: markers not seen now are not where they were - forget them (a game then checks the camera
+            # on the board alone until the set-up has measured them)
+            anchors = {k: v for k, v in anchors.items() if k not in missing}
+            print(f"  markers {missing} not seen at the new place: forgotten (put tags 40-43 down and run the set-up "
+                  "again to use them)", flush=True); missing = []
         self.cfg.setdefault("history", []).append({
             "time": datetime.now().isoformat(timespec="seconds"), "method": "venue_setup_camera",
             "old_camera_T_board": self.cfg["camera_T_board"], "old_board_anchors_mm": self.cfg.get("board_anchors_mm"),

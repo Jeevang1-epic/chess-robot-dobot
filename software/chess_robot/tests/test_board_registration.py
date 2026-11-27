@@ -146,3 +146,10 @@ def test_markers_put_down_anew_are_accepted_only_in_the_set_up():
     assert not br.register([frame], cam_for(T_TRUE), anchor_px=px, anchors_mm=anchors_mm)["ok"]
     rep = br.register([frame], cam_for(T_TRUE), anchor_px=px, anchors_mm=anchors_mm, markers_may_move=True)
     assert rep["ok"] and rep.get("markers_moved"), rep
+
+
+def test_a_board_turned_a_quarter_turn_is_recognised():
+    """2026-11-27: the new board was put down turned 90 deg (a1 light): the set-up says so."""
+    frame = render(T_TRUE, ())
+    assert not br.colours_swapped(cam_for(T_TRUE), frame)
+    assert br.colours_swapped(cam_for(inplane(T_TRUE, SQ_MM, 0.0, 0.0)), frame)   # one square off = colours swapped

@@ -210,12 +210,18 @@ def pose_from_empty_board(frame, K, dist, T_prior, max_reproj_px=3.0):
     moved): OpenCV's chessboard detector finds the 7 x 7 inner corners. The grid allows 4 turns of the board (mirror
     images are dropped: the camera must look at the printed side); the turn closest to T_prior (White still towards
     COM6) is taken. Returns the 4x4 board->camera pose, or None when the board is not found."""
-    g = _grey(frame)
-    flags = cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_EXHAUSTIVE
-    ok, c = cv2.findChessboardCornersSB(g, (7, 7), flags=flags)
-    if not ok:
+    g = _grey(frame); c = None
+    # 2026-11-27 new board (black frame round the squares, fold line): the plain detector found it at every scale,
+    # the exhaustive one only at a third of the resolution - so plain first, then smaller images, exhaustive last
+    for scale, flags in ((1.0, cv2.CALIB_CB_NORMALIZE_IMAGE), (0.5, cv2.CALIB_CB_NORMALIZE_IMAGE),
+                         (0.35, cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_EXHAUSTIVE)):
+        im = g if scale == 1.0 else cv2.resize(g, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        ok, found = cv2.findChessboardCornersSB(im, (7, 7), flags=flags)
+        if ok:
+            c = (found.reshape(-1, 2).astype(np.float64) + 0.5) / scale - 0.5; break
+    if c is None:
         return None
-    img = c.reshape(7, 7, 2).astype(np.float64)
+    img = c.reshape(7, 7, 2)
     K = np.asarray(K, float); dist = np.asarray(dist, float).ravel()
     obj = np.array([[corner_mm(cc + 1, r + 1)[0] / 1000.0, corner_mm(cc + 1, r + 1)[1] / 1000.0, 0.0]
                     for r in range(7) for cc in range(7)])
@@ -238,6 +244,17 @@ def pose_from_empty_board(frame, K, dist, T_prior, max_reproj_px=3.0):
             if best is None or turn < best[0]:
                 T = np.eye(4); T[:3, :3] = R; T[:3, 3] = tvec.ravel(); best = (turn, T)
     return None if best is None else best[1]
+
+
+def colours_swapped(cam: BoardCamera, frame):
+    """True when, at this pose, the squares that must be dark (a1, ...) are lighter than the light ones: the board
+    lies turned a quarter turn (2026-11-27: the new board was put down with a dark square at White's right)."""
+    w = cam.warp(_grey(frame)).astype(float); P, m = PX_PER_SQ, int(MARGIN_SQ * PX_PER_SQ); dark, light = [], []
+    for f in range(8):
+        for r in range(8):
+            c = w[m + (7 - r) * P + P // 4:m + (8 - r) * P - P // 4, m + f * P + P // 4:m + (f + 1) * P - P // 4]
+            (dark if is_dark(f, r) else light).append(float(np.median(c)))
+    return float(np.median(dark)) > float(np.median(light))
 
 
 def anchor_errors_mm(cam: BoardCamera, anchor_px, anchors_mm):
