@@ -233,7 +233,7 @@ class Game(Demo):
         squares) and may be left out when it is unusable; None when every arm is required."""
         a = getattr(self, "args", None)
         if getattr(a, "mode", "dual") != "human" or any(getattr(a, k, False) for k in ("setup", "calibrate_only", "calibrate_board", "recalibrate",
-                                                                                     "reach_check")):
+                                                                                     "reach_check", "teach", "pick_test")):
             return None
         return SIDE_OF[chess.BLACK if getattr(a, "human_color", "black") == "black" else chess.WHITE]
 
@@ -1068,6 +1068,83 @@ class Game(Demo):
         print(f"  {name}: whole-board fit not used (rms {rms:.1f} mm)", flush=True)
         return None
 
+    # ---------- hand-taught calibration + pick test (any camera angle) ----------
+    def teach_calibration(self, side, squares, ups):
+        """The operator holds the unlock button on the Dobot's forearm, puts the cup on the centre of each square (on
+        the piece standing there, or just above an empty square) and lets go; the arm's own position is read each
+        time. Base axis and yaw (and the cup offset with 4+ squares) are fitted to the square centres - no camera
+        needed (2026-11-27 small board: from the side camera the servo box hides the cup, the camera turn was 36 mm
+        off). Saved in the board's file."""
+        arm = self.arms[side]; name = arm.c["name"]; pts = []; last = None
+        for n in squares:
+            input(f"TEACH {n}: hold the unlock button on {name}'s forearm, put the CUP on the centre of {n}, let go, "
+                  "then press Enter: ")
+            sp = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name=f"teach_{n}")["start_pose"]
+            f = np.array([float(sp["x_mm"]), float(sp["y_mm"])]); last = (f, float(sp["z_mm"]))
+            pts.append((f, np.array(square_xy(chess.parse_square(n)), float)))
+            self.log("teach_point", arm=name, square=n, flange_xy=[round(v, 2) for v in f.tolist()], z_mm=round(float(sp["z_mm"]), 1),
+                     j=[round(float(sp[k]), 2) for k in ("j1_deg", "j2_deg", "j3_deg")])
+
+        def resid(q, tool):
+            o = []
+            for f, m in pts:
+                a = math.atan2(f[1], f[0]) + math.radians(q[2]); r = float(np.hypot(*f)) + tool
+                o += [q[0] + r * math.cos(a) - m[0], q[1] + r * math.sin(a) - m[1]]
+            return np.array(o)
+        tool0 = float(arm.c["tool"]) if 50.0 < float(arm.c["tool"]) < 75.0 else 60.0
+        q0 = [arm.c["axis"][0], arm.c["axis"][1], arm.c["yaw"]]
+        sol = so.least_squares(lambda q: resid(q, tool0), q0); tool = tool0
+        if len(pts) >= 4:
+            sol4 = so.least_squares(lambda q: resid(q[:3], q[3]), [*sol.x, tool0])
+            if 50.0 < sol4.x[3] < 75.0:
+                sol = so.least_squares(lambda q: resid(q, sol4.x[3]), sol4.x[:3]); tool = float(sol4.x[3])
+        err = np.hypot(*resid(sol.x, tool).reshape(-1, 2).T); rms = float(np.sqrt(np.mean(err ** 2)))
+        old = {k: arm.c[k] for k in ("axis", "yaw", "tool")}
+        print(f"  {name}: taught at {len(pts)} squares - base axis ({sol.x[0]:.1f}, {sol.x[1]:.1f}) mm, yaw {sol.x[2]:.2f} deg, "
+              f"cup offset {tool:.1f} mm, fit error {rms:.1f} mm (per square {np.round(err, 1).tolist()})", flush=True)
+        self.log("teach_fit", arm=name, axis=[round(float(v), 2) for v in sol.x[:2]], yaw=round(float(sol.x[2]), 3), tool=round(tool, 2),
+                 rms_mm=round(rms, 2), errors=[round(float(e), 2) for e in err], old=old)
+        if rms <= 4.0:
+            arm.c.update({"axis": [float(sol.x[0]), float(sol.x[1])], "yaw": float(sol.x[2]), "tool": tool, "board_fit_rms_mm": rms,
+                          "board_fit_points": len(pts)})
+            now = time.time()
+            self.cfg.setdefault("controller_uptime_at_calibration_s", {})[side] = float(ups[side]) + (now - self.t_uptime_read)
+            self.cfg.setdefault("calibration_epoch_by_arm", {})[side] = now
+            self.cfg.setdefault("history", []).append({"time": datetime.now().isoformat(timespec="seconds"), "arm": name,
+                                                       "method": "hand_taught", "old": old, "new": {k: arm.c[k] for k in ("axis", "yaw", "tool")},
+                                                       "rms_mm": rms, "squares": list(squares)})
+            CFG_PATH.write_text(json.dumps(self.cfg, indent=2)); print(f"  {name}: calibration saved", flush=True)
+        else:
+            print(f"  {name}: NOT saved (fit error {rms:.1f} mm > 4 mm - a cup was not centred; teach again)", flush=True)
+        # back home: straight up from the last taught point, across, down to the parked height
+        f, z = last; tz = self.travel_z(arm); home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
+        up = max(tz, z)
+        self.program(side, self.vertical(z, up) + self.lateral(f, home) + self.vertical(up, hz), execute=True,
+                     z_floor=min(z, hz) - 0.5, name="teach_home", fast=True)
+        return rms
+
+    def pick_test(self, side, pairs):
+        """Start position on the board: each piece goes to an empty square and back (pick, carry, place, camera
+        check), e.g. e1:e3 g1:f3 d2:d4. A missed pick is reported and the next pair tried."""
+        tags = start_tags(); ok = 0
+        for a, b in pairs:
+            sa, sb = chess.parse_square(a), chess.parse_square(b); tag = tags.get(sa)
+            if tag is None:
+                print(f"  {a}: no piece there in the start position - skipped", flush=True); continue
+            for src, dst in ((sa, sb), (sb, sa)):
+                if not self.can(side, src) or not self.can(side, dst):
+                    print(f"  {chess.square_name(src)}->{chess.square_name(dst)}: out of reach for the arm - skipped", flush=True)
+                    break
+                try:
+                    self._before = self.top_or_none() if hasattr(self, "top_or_none") else None
+                    self.transfer(side, square_xy(src), square_xy(dst), tag, f"pt_{chess.square_name(src)}{chess.square_name(dst)}")
+                    ok += 1; print(f"  {chess.square_name(src)} -> {chess.square_name(dst)}: done", flush=True)
+                except SafetyFault as exc:
+                    print(f"  {chess.square_name(src)} -> {chess.square_name(dst)}: FAILED - {exc}", flush=True)
+                    self.log("pick_test_failed", move=f"{chess.square_name(src)}{chess.square_name(dst)}", reason=str(exc)); break
+        self.log("pick_test_done", transfers_ok=ok)
+        print(f"Pick test: {ok} transfers done", flush=True)
+
     # ---------- venue set-up ----------
     BASE_DIST_MM = (295.0, 309.0)      # base axis distance from the board centre: all 64 squares, >= 7 shared (sim)
     BASE_LATERAL_MM = 15.0
@@ -1542,6 +1619,16 @@ class Game(Demo):
         if getattr(a, "setup", False):
             self.venue_setup(stale, ups); return
         self.correct_camera()
+        if getattr(a, "teach", None) or getattr(a, "pick_test", None):
+            side = self.cfg.get("single_arm") or "right"
+            if a.teach:
+                self.teach_calibration(side, [q.strip() for q in a.teach.split(",") if q.strip()], ups)
+            if a.pick_test:
+                if input("Pick test: the start position must be on the board; the arm moves pieces and puts them back. "
+                         "Type GO and press Enter: ").strip().upper() != "GO":
+                    self.log("stopped_by_operator"); return
+                self.pick_test(side, [tuple(x.strip() for x in pr.split(":")) for pr in a.pick_test.split(",") if ":" in pr])
+            return
         if getattr(a, "reach_check", False):
             if input("Reach check: the board must be EMPTY - the cup visits every square, about 3 cm above it. "
                      "Type GO and press Enter: ").strip().upper() != "GO":
@@ -1808,6 +1895,10 @@ def main() -> int:
                     help="Pieces without AprilTags: the camera classifies every square (empty / white / black) and the game "
                          "tracks which piece is where from the moves (table anchor tags 40-43 are still used)")
     ap.add_argument("--classifier", default=None, help="--no-tags: square classifier (default .runtime/piece_model/latest.pt)")
+    ap.add_argument("--teach", default="",
+                    help="Hand-taught calibration: squares the operator puts the cup on, e.g. b2,g2,c5,f5")
+    ap.add_argument("--pick-test", default="",
+                    help="Start position: each piece to an empty square and back, e.g. e1:e3,g1:f3,d2:d4")
     ap.add_argument("--reach-check", action="store_true",
                     help="EMPTY board: the cup visits every square at pick height; reports reach, joint angles, distances")
     ap.add_argument("--setup", action="store_true",

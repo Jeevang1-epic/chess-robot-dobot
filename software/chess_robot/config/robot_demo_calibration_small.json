@@ -84,11 +84,11 @@
       "name": "COM6",
       "color": "white",
       "axis": [
-        21.83504892499792,
-        -265.6957222523427
+        -1.34,
+        -243.1
       ],
-      "yaw": 92.16460564319686,
-      "tool": 60.455541694485994,
+      "yaw": 90.0,
+      "tool": 60.5,
       "transit_z_mm": 0.0,
       "view_wrist_deg": 0.0,
       "sweep_rms_mm": 1.3035229190464388,
@@ -214,6 +214,27 @@
       },
       "rms_mm": 1.3035229190464388,
       "rebooted": true
+    },
+    {
+      "time": "2026-11-27T21:56:54",
+      "arm": "COM6",
+      "method": "operator: parked cup exactly over the king e1, base square to the board",
+      "old": {
+        "axis": [
+          21.83504892499792,
+          -265.6957222523427
+        ],
+        "yaw": 92.16460564319686,
+        "tool": 60.455541694485994
+      },
+      "new": {
+        "axis": [
+          -1.34,
+          -243.1
+        ],
+        "yaw": 90.0,
+        "tool": 60.5
+      }
     }
   ],
   "calibration_epoch_by_arm": {
