@@ -48,6 +48,7 @@ CAMERA_RECHECK_SQUARES = 3   # -> the camera may have been knocked: register it 
 SHADOW_ACCEPT_P = 0.9        # ... and accept the change as shadow / light when every one reads as expected this surely
                              # (2026-11-27: a shadow over c1-e1 / a2-c2 paused a game for 60 s with nothing moved)
 STATIC_MAX = 2.0             # a square whose image changed less than this since the last confirmed position is "unchanged"
+PICK_SURE_THERE = 0.05       # pick check: classifier P(empty) below this = the piece is surely still on its square
 PICK_MEAN_DIFF_MIN = 3.0     # collect mode: piece gone when the square centre's mean grey level change is at least this
                              # (measured 2026-11-21: black pawn lifted off dark c7 5.7; untouched squares 0.4-1.7;
                              # white pawn off light e2 far larger)
@@ -410,6 +411,10 @@ class UntaggedGame(Game):
         now = self.top_or_none() if self._before is not None else None
         frac = self.square_changed(sq, self._before, now) if now is not None else 0.0
         self.log("pick_check", square=chess.square_name(sq), mean_change=round(frac, 2), classifier_empty=round(p_empty, 2))
+        if p_empty < PICK_SURE_THERE:
+            # the classifier is sure the piece still stands there: the image change was the cup nudging it, not a pick
+            # (2026-11-27: knight b8 / pawn c2 nudged by a missed pick, change 3.6-4.7, read as picked, never moved)
+            return True
         # gone when either sees it: a wrong "gone" is caught by the check after the move (the source is a move square)
         return p_empty < 0.5 and frac < PICK_MEAN_DIFF_MIN
 

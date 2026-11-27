@@ -326,8 +326,18 @@ def test_unreachable_engine_move_falls_back_to_best_reachable():
     assert mv.uci() == "b1c3" and rejected[0][0] == "e4d5"
 
 
-def test_eight_capture_slots_per_arm():
+def test_capture_slots_per_arm_keep_clear_of_the_markers():
+    import numpy as np
+    from chess_robot_hardware.robot_game import SLOT_CLEAR_OF_MARKER_MM
+    import json
+    from pathlib import Path
     g = make(FAR)
-    assert all(len(v) == 8 for v in SLOTS.values())
-    g.captured["right"] = list(range(7)); assert g.free_slot("right") == 7
-    g.captured["right"] = list(range(8)); assert g.free_slot("right") is None
+    g.cfg = {"board_anchors_mm": json.loads((Path(__file__).parent / "data" / "camera_reference.json").read_text())["board_anchors_mm"]}
+    marks = [np.asarray(v, float) for v in g.cfg["board_anchors_mm"].values()]
+    for side in ("right", "left"):
+        usable = g.usable_slots(side)
+        assert len(usable) >= 6
+        for i in usable:                       # never on / next to a table marker (it would hide it from the camera)
+            assert all(np.hypot(*(np.asarray(SLOTS[side][i]) - m)) >= SLOT_CLEAR_OF_MARKER_MM for m in marks)
+        g.captured[side] = list(range(len(usable) - 1)); assert g.free_slot(side) == usable[-1]
+        g.captured[side] = list(range(len(usable))); assert g.free_slot(side) is None

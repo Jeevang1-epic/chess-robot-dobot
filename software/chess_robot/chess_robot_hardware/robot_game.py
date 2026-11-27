@@ -38,9 +38,10 @@ from .safety import SafetyFault
 OTHER = {"right": "left", "left": "right"}
 STATE_PATH = REPO / ".runtime" / "robot_game_state.json"
 SLOTS = {"right": [(-185.0, -140.0), (185.0, -140.0), (-185.0, -105.0), (185.0, -105.0), (-185.0, -70.0), (185.0, -70.0),
-                   (-185.0, -175.0), (185.0, -175.0)],
+                   (-185.0, -175.0), (185.0, -175.0), (-220.0, -105.0), (220.0, -105.0), (-220.0, -70.0), (220.0, -70.0)],
          "left": [(-185.0, 140.0), (185.0, 140.0), (-185.0, 105.0), (185.0, 105.0), (-185.0, 70.0), (185.0, 70.0),
-                  (-185.0, 175.0), (185.0, 175.0)]}
+                  (-185.0, 175.0), (185.0, 175.0), (-220.0, 105.0), (220.0, 105.0), (-220.0, 70.0), (220.0, 70.0)]}
+SLOT_CLEAR_OF_MARKER_MM = 40.0   # a captured piece is never put this close to a table marker (2026-11-27: pieces on tags)
 ON_BOARD_MM = 150.0
 PROMOTED_TAGS = list(range(PROMOTED_TAG_MIN, PROMOTED_TAG_MIN + 16))   # promoted queens: even = White, odd = Black
 # Spare queen the operator leaves beside the board for the robot's promotion (board mm; config spare_queen_xy_mm
@@ -430,6 +431,11 @@ class Game(Demo):
         elif len(anchor_px) >= 3 and _spread_mm2([ref[str(k)] for k in anchor_px]) > 150.0 ** 2:
             cam.T = pose_from_anchor_centres(cam.K, cam.dist, anchor_px, ref, cam.T); cam._maps = None
             how = f"pose from markers {sorted(anchor_px)} (camera moved {np.linalg.norm(t):.0f} mm)"
+            from .board_registration import anchor_errors_mm
+            if max(anchor_errors_mm(cam, anchor_px, ref).values()) <= 5.0:
+                # the markers fix the pose to a few mm: a wide pattern search with pieces on the board can slide a whole
+                # square diagonally (2026-11-27, camera moved to the side: +-30 mm search matched (-30, +30))
+                coarse_max = 12.0
         elif full_pose:
             how = None                 # set-up: the empty board itself gives the first estimate (below)
         else:
@@ -459,7 +465,10 @@ class Game(Demo):
         self.log("camera_registration", **{("problem" if k == "kind" else k): v for k, v in rep.items()})
         if rep["ok"]:
             T = cam.T
-            if rep.get("mode") == "full pose" and rep.get("rms_mm", 9.9) <= 0.5:
+            well_fixed = rep.get("mode") == "full pose" or str(rep.get("first_estimate", how)).startswith(("pose from markers", "empty board"))
+            if well_fixed and rep.get("rms_mm", 9.9) <= 0.5:
+                # also a pose from >= 3 markers refined on the board (camera moved): the next start then begins here and
+                # copes with covered markers (2026-11-27: only 2 visible after the camera move -> start refused)
                 # keep a well-determined pose (board + >= 3 markers): the next start then needs only in-plane drift
                 # (2026-11-23: with marker 40 hidden by a piece, the old stored tilt failed the 2-marker start check)
                 self.cfg["camera_T_board"] = [[float(v) for v in row] for row in T]
@@ -546,11 +555,16 @@ class Game(Demo):
             self.log("position", source="start-moves", fen=board.fen()); return board, tags
         if a.new_game:                                  # always a fresh game from the start position
             self.show(title="NEW GAME - set up the start position", lines=["checking all 32 pieces..."])
-            last = None
+            last = None; t0 = time.time(); tuned = False
             while True:
                 ok, wrong, hidden = self.compare(self.scan_union(), start_tags())
                 if ok:
                     break
+                if not tuned and time.time() - t0 > 4.0 and hasattr(self, "probs") and len(wrong) <= 6:
+                    # the start position is known: find the exposure that reads it (a new place / camera angle;
+                    # 2026-11-27: black on the new board's very dark squares needed 18 ms instead of 7.8)
+                    tuned = True; print(f"Camera unsure about {' '.join(wrong)}: trying other exposures...", flush=True)
+                    self.tune_exposure_by_pieces(); continue
                 msg = (f"Put these pieces on their start squares: {' '.join(wrong)}" if wrong
                        else f"{hidden} pieces not visible - clear the view of the board")
                 if msg != last:
@@ -613,14 +627,18 @@ class Game(Demo):
     def can(self, side, sq):
         return side not in self.disabled and self.arms[side].reachable(*square_xy(sq))[0]
 
+    def usable_slots(self, side):
+        """Capture slots of this arm it can reach and that keep clear of the table markers (a piece standing on a marker
+        hides it from the camera). The n-th captured piece goes to the n-th of them."""
+        marks = [np.asarray(v, float) for v in ((getattr(self, "cfg", None) or {}).get("board_anchors_mm") or {}).values()]
+        return [i for i, xy in enumerate(SLOTS[side]) if self.arms[side].reachable(*xy)[0]
+                and all(np.hypot(*(np.asarray(xy) - m)) >= SLOT_CLEAR_OF_MARKER_MM for m in marks)]
+
     def free_slot(self, side, extra=0):
         if side in self.disabled:
             return None
-        n = len(self.captured[side]) + extra
-        for i, xy in enumerate(SLOTS[side]):
-            if i >= n and self.arms[side].reachable(*xy)[0]:
-                return i
-        return None
+        n = len(self.captured[side]) + extra; usable = self.usable_slots(side)
+        return usable[n] if n < len(usable) else None
 
     SPARE_QUEENS = False      # the untagged game places a spare queen for a promotion; the tag game cannot see one
 

@@ -104,7 +104,7 @@ def test_a_disabled_helper_arm_is_never_planned():
     from chess_robot_hardware.robot_game import Game
     g = fake_game(TOPS)
     g.disabled = set(); g.captured = {"right": [], "left": []}
-    for name in ("can", "free_slot", "disable_helper"):
+    for name in ("can", "free_slot", "disable_helper", "usable_slots"):
         setattr(g, name, getattr(Game, name).__get__(g))
     g.log = lambda *a, **k: None
     import chess

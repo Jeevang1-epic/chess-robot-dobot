@@ -294,3 +294,17 @@ def test_set_up_keeps_the_exposure_that_reads_the_start_position_best(monkeypatc
     monkeypatch.setattr(rg, "CFG_PATH", type("P", (), {"write_text": lambda self, s: written.append(_json.loads(s))})())
     g.tune_exposure_by_pieces()
     assert 15000 <= g.cfg["camera_exposure_us"] <= 22000 and written
+
+
+def test_a_nudged_piece_is_not_taken_for_a_pick():
+    """2026-11-27: a missed pick nudged the knight on b8 (image change 4.65 > 3) while the classifier still saw it there
+    (P(empty) 0.0): it was taken as picked and the move 'happened' without the knight. Now the robot tries again."""
+    from chess_robot_hardware.piece_vision import square_xy as sxy
+    g = game(); g.collect = False
+    p = np.zeros((64, 3)); p[:, 0] = 1.0; p[chess.B8] = [0.0, 0.0, 1.0]
+    g.probs = lambda frames=1: p
+    g._before = np.zeros((576, 576), np.uint8); g.top_or_none = lambda: g._before
+    g.square_changed = lambda sq, a, b: 4.65
+    assert g.piece_still_at(125, sxy(chess.B8)) is True
+    p[chess.B8] = [0.9, 0.0, 0.1]                                      # really gone
+    assert g.piece_still_at(125, sxy(chess.B8)) is False
