@@ -153,3 +153,39 @@ def test_a_board_turned_a_quarter_turn_is_recognised():
     frame = render(T_TRUE, ())
     assert not br.colours_swapped(cam_for(T_TRUE), frame)
     assert br.colours_swapped(cam_for(inplane(T_TRUE, SQ_MM, 0.0, 0.0)), frame)   # one square off = colours swapped
+
+
+def test_camera_turned_a_quarter_turn_still_gives_a_correctly_coloured_board():
+    """At a venue the camera may hang any way round: of the 4 turns the chessboard detector allows, a correctly
+    coloured one (a1 dark) is taken; which end is White is then read from the white pieces (Game.orient_by_pieces)."""
+    T_new = inplane(T_TRUE, 0.0, 0.0, 90.0)
+    frame = render(T_new, ())
+    cam = cam_for(T_TRUE)
+    T0 = br.pose_from_empty_board(frame, cam.K, cam.dist, T_TRUE, wh=WH)
+    assert T0 is not None and not br.colours_swapped(cam_for(T0), frame)
+    flip = T_new @ np.diag([-1.0, -1.0, 1.0, 1.0])
+    assert min(error_mm(T0, T_new), error_mm(T0, flip)) < 5.0
+
+
+def test_white_pieces_at_the_far_end_turn_the_board_frame_round():
+    import chess_robot_hardware.robot_game as rg
+    from chess_robot_hardware.piece_vision import CLS
+    g = rg.Game.__new__(rg.Game); g.cfg = json.loads(CFG_PATH.read_text()); g.log = lambda *a, **k: None
+    T = np.array(g.cfg["camera_T_board"], float)
+    g.vision = type("V", (), {"T": T})(); g.cam = type("C", (), {"geometry": type("G", (), {"T": T})()})()
+    p = np.zeros((64, 3)); p[:, CLS["empty"]] = 1.0
+    for q in chess.SQUARES:
+        if chess.square_rank(q) >= 6:
+            p[q] = [0.0, 1.0, 0.0]                                # white pieces seen on ranks 7-8
+    g.probs = lambda frames=4: p
+    written = []
+    import chess_robot_hardware.robot_game as mod
+    orig = mod.CFG_PATH
+    class P:
+        def write_text(self, s): written.append(s)
+    mod.CFG_PATH = P()
+    try:
+        g.orient_by_pieces()
+    finally:
+        mod.CFG_PATH = orig
+    assert np.allclose(g.vision.T, T @ np.diag([-1.0, -1.0, 1.0, 1.0])) and written

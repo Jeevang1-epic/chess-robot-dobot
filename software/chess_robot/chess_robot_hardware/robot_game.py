@@ -404,7 +404,7 @@ class Game(Demo):
         if full_pose and not rep["ok"]:
             # set-up at a new place (board, camera and markers all moved): find the empty board without the markers
             from .board_registration import colours_swapped, pose_from_empty_board
-            T_board = pose_from_empty_board(grabbed[0], cam.K, cam.dist, self.vision.T)
+            T_board = pose_from_empty_board(grabbed[0], cam.K, cam.dist, self.vision.T, wh=wh)
             if T_board is not None:
                 cam.T = T_board; cam._maps = None
                 if colours_swapped(cam, grabbed[0]):
@@ -999,7 +999,33 @@ class Game(Demo):
                   "camera may misread pieces - record a few positions (-Collect) and run venue-train", flush=True)
         if ask("2/4  Put all 32 pieces on their start squares (White on the COM6 side). Hands away.") == "q":
             return
+        self.orient_by_pieces()
         return self.venue_setup_robots(ups)
+
+    def orient_by_pieces(self):
+        """Set-up with the start position on the board: the white pieces (next to COM6) show which end is rank 1, so
+        the camera may look at the board from any side (the board alone cannot tell its two ends apart). When they
+        stand at the far end the stored board frame is turned 180 degrees."""
+        if not hasattr(self, "probs"):
+            return
+        from .piece_vision import CLS
+        w = self.probs(4)[:, CLS["white"]]
+        def band(qs): return float(sum(w[q] for q in qs))
+        near = band([q for q in chess.SQUARES if chess.square_rank(q) <= 1]); far = band([q for q in chess.SQUARES if chess.square_rank(q) >= 6])
+        side = max(band([q for q in chess.SQUARES if chess.square_file(q) <= 1]), band([q for q in chess.SQUARES if chess.square_file(q) >= 6]))
+        self.log("orient_by_pieces", white_near=round(near, 1), white_far=round(far, 1), white_side=round(side, 1))
+        if near >= far and near >= side:
+            return
+        if side > max(near, far):
+            raise SafetyFault("the white pieces stand along the a- or h-file: the board lies a quarter turn off - turn the "
+                              "board 90 degrees (light square in the right-hand corner of each robot's side) and run the set-up again")
+        F = np.diag([-1.0, -1.0, 1.0, 1.0])                     # the far end is rank 1: board frame turned 180 degrees
+        T = np.asarray(self.vision.T) @ F
+        self.vision.T = T; self.cam.geometry.T = T
+        self.cfg["camera_T_board"] = T.tolist()
+        self.cfg["board_anchors_mm"] = {k: [-v[0], -v[1]] for k, v in (self.cfg.get("board_anchors_mm") or {}).items()}
+        CFG_PATH.write_text(json.dumps(self.cfg, indent=2))
+        print("  White is at the other end of the board in the camera picture: board frame turned round (camera any way up is fine)", flush=True)
 
     def venue_setup_robots(self, ups):
         """Set-up steps 3-4: both arms calibrated against the camera, coverage report, start position read."""

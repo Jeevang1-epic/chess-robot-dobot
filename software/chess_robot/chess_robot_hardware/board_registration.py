@@ -205,7 +205,7 @@ def _spread_mm2(pts):
     return best
 
 
-def pose_from_empty_board(frame, K, dist, T_prior, max_reproj_px=3.0):
+def pose_from_empty_board(frame, K, dist, T_prior, max_reproj_px=3.0, wh=None):
     """First estimate on the EMPTY board without any marker (set-up at a new place: board, camera and markers all
     moved): OpenCV's chessboard detector finds the 7 x 7 inner corners. The grid allows 4 turns of the board (mirror
     images are dropped: the camera must look at the printed side); the turn closest to T_prior (White still towards
@@ -225,7 +225,7 @@ def pose_from_empty_board(frame, K, dist, T_prior, max_reproj_px=3.0):
     K = np.asarray(K, float); dist = np.asarray(dist, float).ravel()
     obj = np.array([[corner_mm(cc + 1, r + 1)[0] / 1000.0, corner_mm(cc + 1, r + 1)[1] / 1000.0, 0.0]
                     for r in range(7) for cc in range(7)])
-    best = None
+    cands = []
     for k in range(4):
         for mirror in (False, True):
             grid = np.rot90(img, k)
@@ -241,9 +241,17 @@ def pose_from_empty_board(frame, K, dist, T_prior, max_reproj_px=3.0):
             if err > max_reproj_px or tvec.ravel()[2] <= 0 or R[2, 2] >= 0:      # mirror / board seen from below
                 continue
             turn = math.degrees(math.acos(np.clip((np.trace(np.asarray(T_prior)[:3, :3].T @ R) - 1) / 2, -1, 1)))
-            if best is None or turn < best[0]:
-                T = np.eye(4); T[:3, :3] = R; T[:3, 3] = tvec.ravel(); best = (turn, T)
-    return None if best is None else best[1]
+            T = np.eye(4); T[:3, :3] = R; T[:3, 3] = tvec.ravel(); cands.append((turn, T))
+    if not cands:
+        return None
+    # a1 must be dark: of the 4 turns only 2 fit the colours (the camera may be turned any way); of those the one
+    # nearest the stored pose (which end is White is checked later on the white pieces, Game.orient_by_pieces)
+    cands.sort(key=lambda c: c[0])
+    if wh is not None:
+        for _, T in cands:
+            if not colours_swapped(BoardCamera(K, dist, T, wh, wh), frame):
+                return T
+    return cands[0][1]
 
 
 def colours_swapped(cam: BoardCamera, frame):
