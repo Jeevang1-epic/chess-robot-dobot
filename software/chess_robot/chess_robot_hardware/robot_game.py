@@ -761,6 +761,9 @@ class Game(Demo):
             if not (can(mover, rf, rp) and can(mover, rt, rp)):
                 return None, "castling rook not reachable"
             legs.append((mover, rf, rt))
+        why = self.low_way_blocked(board, legs)
+        if why:
+            return None, why
         return legs, "ok"
 
     def apply_tags(self, board, move, tags):
@@ -854,6 +857,31 @@ class Game(Demo):
         self.log("transfer", arm=arm.c["name"], tag=tag, hover_correction_mm=corr.round(2).tolist(), pick_z=round(z, 2),
                  place_z=round(place_z, 2),
                  effector=eff.name)
+
+    def low_way_blocked(self, board, legs):
+        """One-Dobot boards: a leg that must take the low way past the base (near_base_lift_out) is planned only when
+        the carried piece clears what stands on that way (2026-11-28 sim: O-O refused half-way, 41 mm vs 49 mm)."""
+        if not (getattr(self, "cfg", None) or {}).get("near_base_lift_out") or not getattr(self, "tops", None):
+            return None
+        prev, self._board_now = getattr(self, "_board_now", None), board
+        try:
+            for side, a, b in legs:
+                if not isinstance(a, int) or b == "slot" or not isinstance(b, int):
+                    continue
+                pc = board.piece_at(a)
+                if pc is None or not self.arms[side].home:
+                    continue
+                arm = self.arms[side]; top = self.tops[pc.piece_type]; tz = self.travel_z_for(top, self.travel_z(arm))
+                pick = self.pick_z_for(top)[0]
+                for sq, z in ((a, pick), (b, pick)):
+                    f = arm.b2f(*square_xy(sq)); via = arm.low_via(f, tz, z - PICK_EXTRA_RETRY_MM - 2.0)
+                    if via:
+                        self.check_low_clearance(square_xy(sq), arm.f2b(*via[0]), via[1] - z, top, chess.square_name(sq))
+        except SafetyFault as exc:
+            return f"low way past the base blocked: {exc}"
+        finally:
+            self._board_now = prev
+        return None
 
     def lateral_at(self, arm, a, b, z, depth=0):
         """Lateral steps a -> b at height z; near the base a straight line between two reachable points can pass where
@@ -1044,6 +1072,9 @@ class Game(Demo):
         top = min(self.tops.values()) if self.tops else float(self.cfg["cube_top_mm"])
         pz = self.pick_z_for(top)[0]; H = pz + float(self.cfg["cup_height_offset_mm"])
         order = [chess.square(f if r % 2 == 0 else 7 - f, r) for r in range(8) for f in range(8)]     # rank by rank, snake
+        only = [q.strip() for q in (getattr(getattr(self, "args", None), "reach_squares", "") or "").split(",") if q.strip()]
+        if only:                                       # only these squares (e.g. the empty middle with pieces set up)
+            order = [chess.parse_square(q) for q in only]
         view = float(arm.c.get("view_wrist_deg") or 0.0)
         self.show(title=f"Reach check {name}: every square, cup {top:.0f} mm above the empty board", banner="ROBOT MOVING - hands off the board")
         rows, cur = [], home
@@ -1067,6 +1098,7 @@ class Game(Demo):
                     continue
                 sp = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name=f"rc_{n}_pose")["start_pose"]
                 fr = self.vision.grab(); cup = self.vision.cup(fr, self.vision.project(*arm.f2b(*f), H), gate_px=70)
+                cv2.imwrite(str(self.run_dir / "snapshots" / f"reach_{n}.jpg"), cv2.resize(fr, (1296, 972)))
                 seen_xy = None if cup is None else self.vision.ray(cup, H)
                 err = None if cup is None else round(float(np.hypot(*(seen_xy - np.array([x, y])))), 1)
                 row.update(reached=True, j1_deg=round(float(sp["j1_deg"]), 2), j2_deg=round(float(sp["j2_deg"]), 2),
@@ -1182,10 +1214,28 @@ class Game(Demo):
         needed (2026-11-27 small board: from the side camera the servo box hides the cup, the camera turn was 36 mm
         off). Saved in the board's file."""
         arm = self.arms[side]; name = arm.c["name"]; pts = []; last = None
+        def pose():
+            return self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="teach_read")["start_pose"]
+        prev = pose()
         for n in squares:
-            input(f"TEACH {n}: hold the unlock button on {name}'s forearm, put the CUP on the centre of {n}, let go, "
-                  "then press Enter: ")
-            sp = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name=f"teach_{n}")["start_pose"]
+            print(f"TEACH {n}: hold the unlock button on {name}'s forearm, put the CUP centred on {n} (on the piece top, or just "
+                  "above the empty square), let go and keep hands off for 2 s - it is taken automatically", flush=True)
+            self.show(banner=f"TEACH: cup on {n}, then hands off", banner_color=(0, 140, 255))
+            t_end = time.time() + 180.0; still_since = None; last = prev
+            while True:                                  # moved >= 15 mm from the last point, then still for 2 s
+                sp = pose(); xy = np.array([sp["x_mm"], sp["y_mm"], sp["z_mm"]], float)
+                moved = float(np.linalg.norm(xy[:2] - np.array([prev["x_mm"], prev["y_mm"]])))
+                step = float(np.linalg.norm(xy - np.array([last["x_mm"], last["y_mm"], last["z_mm"]]))); last = sp
+                if moved >= 15.0 and step < 0.7:
+                    still_since = still_since or time.time()
+                    if time.time() - still_since >= 2.0:
+                        break
+                else:
+                    still_since = None
+                if time.time() > t_end:
+                    raise SafetyFault(f"teach {n}: the arm was not moved to the square within 3 minutes")
+                time.sleep(0.3)
+            prev = sp; print(f"  {n}: taken (flange {sp['x_mm']:.1f}, {sp['y_mm']:.1f}, z {sp['z_mm']:.1f})", flush=True)
             f = np.array([float(sp["x_mm"]), float(sp["y_mm"])]); last = (f, float(sp["z_mm"]))
             pts.append((f, np.array(square_xy(chess.parse_square(n)), float)))
             self.log("teach_point", arm=name, square=n, flange_xy=[round(v, 2) for v in f.tolist()], z_mm=round(float(sp["z_mm"]), 1),
@@ -1238,7 +1288,8 @@ class Game(Demo):
             if tag is None:
                 print(f"  {a}: no piece there in the start position - skipped", flush=True); continue
             for src, dst in ((sa, sb), (sb, sa)):
-                if not self.can(side, src) or not self.can(side, dst):
+                pc = chess.Board().piece_at(sa)
+                if not self.can(side, src, pc) or not self.can(side, dst, pc):
                     print(f"  {chess.square_name(src)}->{chess.square_name(dst)}: out of reach for the arm - skipped", flush=True)
                     break
                 try:
@@ -1988,6 +2039,7 @@ def main() -> int:
                     help="Hand-taught calibration: squares the operator puts the cup on, e.g. b2,g2,c5,f5")
     ap.add_argument("--pick-test", default="",
                     help="Start position: each piece to an empty square and back, e.g. e1:e3,g1:f3,d2:d4")
+    ap.add_argument("--reach-squares", default="", help="reach check on these squares only, e.g. d4,e4,c5 (empty ones)")
     ap.add_argument("--reach-check", action="store_true",
                     help="EMPTY board: the cup visits every square at pick height; reports reach, joint angles, distances")
     ap.add_argument("--setup", action="store_true",

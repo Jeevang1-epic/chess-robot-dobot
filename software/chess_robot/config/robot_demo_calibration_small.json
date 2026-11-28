@@ -4,7 +4,7 @@
   "calibrated_at": "2026-11-16 11:41",
   "controller_uptime_at_calibration_s": {
     "left": 38297.572214477535,
-    "right": 25652.898535913468
+    "right": 577.9314025459289
   },
   "intrinsics_path": "docs/hardware/evidence/2026-11-12/camera_intrinsics.json",
   "camera_serial": "00DA8639425",
@@ -84,20 +84,20 @@
       "name": "COM6",
       "color": "white",
       "axis": [
-        -1.34,
-        -243.1
+        -21.08645815250111,
+        -208.64250363132368
       ],
-      "yaw": 90.0,
-      "tool": 60.5,
+      "yaw": 74.85080030860928,
+      "tool": 59.7,
       "transit_z_mm": 0.0,
       "view_wrist_deg": 0.0,
-      "sweep_rms_mm": 1.3035229190464388,
+      "sweep_rms_mm": 0.10587958094585316,
       "sweep_ref": {
         "axis": [
-          21.835048924997924,
-          -265.69572225234265
+          -14.91730202009083,
+          -224.8553936047294
         ],
-        "yaw": 92.16460564319685,
+        "yaw": 78.10161528495017,
         "tool": 60.455541694485994
       }
     },
@@ -235,10 +235,143 @@
         "yaw": 90.0,
         "tool": 60.5
       }
+    },
+    {
+      "time": "2026-11-28T13:37:48",
+      "arm": "COM6",
+      "old": {
+        "axis": [
+          -1.34,
+          -243.1
+        ],
+        "yaw": 90.0,
+        "tool": 60.5
+      },
+      "new": {
+        "axis": [
+          -38.56240071722948,
+          -202.17961964081098
+        ],
+        "yaw": 75.72015032467574,
+        "tool": 60.5
+      },
+      "rms_mm": 0.049195177952297255,
+      "rebooted": true
+    },
+    {
+      "time": "2026-11-28T13:38:19",
+      "arm": "COM6",
+      "old": {
+        "axis": [
+          -38.56240071722948,
+          -202.17961964081098
+        ],
+        "yaw": 75.72015032467574,
+        "tool": 60.5
+      },
+      "new": {
+        "axis": [
+          -38.092350945088754,
+          -202.2596713523867
+        ],
+        "yaw": 75.93700964175332,
+        "tool": 60.5
+      },
+      "rms_mm": 0.10587958094585316,
+      "rebooted": false
+    },
+    {
+      "time": "2026-11-28T13:40:54",
+      "arm": "COM6",
+      "method": "cup photographed over 5 empty squares at pawn height (d4 e4 c5 f5 e6), rim detected, fit",
+      "old": {
+        "axis": [
+          -38.092350945088754,
+          -202.2596713523867
+        ],
+        "yaw": 75.93700964175332,
+        "tool": 60.5
+      },
+      "new": {
+        "axis": [
+          -19.504877078343853,
+          -207.66112487677327
+        ],
+        "yaw": 75.63735536484972,
+        "tool": 60.5
+      },
+      "errors_mm": [
+        1.01,
+        0.27,
+        1.54,
+        1.69,
+        0.74
+      ]
+    },
+    {
+      "time": "2026-11-28T14:04:50",
+      "arm": "COM6",
+      "method": "DobotStudio teach points (cup on e8 king, d8 queen, c7 pawn; DobotStudio cup coordinates = flange + 59.7 mm)",
+      "old": {
+        "axis": [
+          -19.504877078343853,
+          -207.66112487677327
+        ],
+        "yaw": 75.63735536484972,
+        "tool": 60.5
+      },
+      "new": {
+        "axis": [
+          25.04215916059418,
+          -210.59955185479035
+        ],
+        "yaw": 83.0013328720405,
+        "tool": 59.7
+      },
+      "residuals_mm": [
+        2.0,
+        1.34,
+        2.1,
+        1.36,
+        7.57
+      ]
+    },
+    {
+      "time": "2026-11-28T14:05:47",
+      "arm": "COM6",
+      "method": "joint fit: cup seen by the camera over d4 e4 c5 f5 e6 + DobotStudio successful picks e8 king, d8 queen (c7 half weight)",
+      "old": {
+        "axis": [
+          25.04215916059418,
+          -210.59955185479035
+        ],
+        "yaw": 83.0013328720405,
+        "tool": 59.7
+      },
+      "new": {
+        "axis": [
+          -21.08645815250111,
+          -208.64250363132368
+        ],
+        "yaw": 74.85080030860928,
+        "tool": 59.7
+      },
+      "errors_mm": [
+        2.8,
+        2.52,
+        3.22,
+        3.61,
+        2.45,
+        3.16,
+        4.88,
+        3.26,
+        3.2,
+        11.65
+      ]
     }
   ],
   "calibration_epoch_by_arm": {
-    "right": 1795795135.6011555,
+    "right": 1795853299.5025837,
     "left": 1795788810.522688
   },
   "board_anchors_mm": {
@@ -379,30 +512,11 @@
     ]
   },
   "reach_check": {
-    "time": "2026-11-27T21:31:03",
+    "time": "2026-11-28T13:39:31",
     "arm": "COM6",
-    "reached": 46,
-    "missed": {
-      "b6": "J2 82.2 deg at pick height",
-      "a6": "flange radius 275 mm",
-      "a7": "flange radius 303 mm",
-      "b7": "flange radius 294 mm",
-      "c7": "flange radius 287 mm",
-      "d7": "flange radius 282 mm",
-      "e7": "flange radius 280 mm",
-      "f7": "flange radius 281 mm",
-      "g7": "flange radius 284 mm",
-      "h7": "flange radius 290 mm",
-      "h8": "flange radius 319 mm",
-      "g8": "flange radius 314 mm",
-      "f8": "flange radius 311 mm",
-      "e8": "flange radius 310 mm",
-      "d8": "flange radius 312 mm",
-      "c8": "flange radius 316 mm",
-      "b8": "flange radius 323 mm",
-      "a8": "flange radius 331 mm"
-    },
-    "camera_error_mm_max": 15.5
+    "reached": 5,
+    "missed": {},
+    "camera_error_mm_max": null
   },
   "near_base_lift_out": true,
   "_near_base_note": "one Dobot: squares in front of the base (b1-f1) cannot be risen above to travel height (rear arm J2 would pass -5 deg); the cup comes down outside them, slides in and out low (robot_game.transfer)"
