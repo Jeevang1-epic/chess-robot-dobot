@@ -67,7 +67,7 @@ for a in g.arms.values():
 g.setup_piece_heights(); g.arms["right"].home = {"x_mm": 78.02, "y_mm": -9.23, "z_mm": -5.25}
 b = chess.Board()
 out = {n: g.can("right", chess.parse_square(n), b.piece_at(chess.parse_square(n))) for n in ("c1", "d1", "e1", "f1")}
-b2 = chess.Board("rnbqkbnr/pppppppp/8/8/8/5N2/PPPPBPPP/RNBQK2R w KQkq - 0 1")
+b2 = chess.Board("rnbqkbnr/pppppppp/8/8/8/5NP1/PPPPPPBP/RNBQK2R w KQkq - 0 1")   # only a pawn (36.6 mm) on the way out
 legs, why = g.plan_move(b2, chess.Move.from_uci("e1g1"))
 print(json.dumps({"can": out, "castle": why, "legs": len(legs or [])}))
 '''
@@ -76,3 +76,28 @@ print(json.dumps({"can": out, "castle": why, "legs": len(legs or [])}))
     r = json.loads(out.strip().splitlines()[-1])
     assert all(r["can"].values()), r
     assert r["castle"] == "ok" and r["legs"] == 2, r
+
+
+
+def test_small_board_refuses_castling_when_the_low_way_is_blocked():
+    """Bishop on e2: the king carried low out of e1 would hit it (41 mm clearance, 49 mm needed) - not planned."""
+    code = r'''
+import json, chess
+from chess_robot_hardware.robot_demo import CFG_PATH, Arm
+from chess_robot_hardware.untagged_game import UntaggedGame
+from chess_robot_hardware.end_effector import make_effector
+cfg = json.loads(CFG_PATH.read_text())
+cfg["arms"]["right"].update(axis=[-1.34, -243.1], yaw=90.0, tool=60.5)
+g = UntaggedGame.__new__(UntaggedGame); g.cfg = cfg; g.effector = make_effector(cfg, None); g.disabled = {"left"}
+g.arms = {s: Arm(s, cfg["arms"][s], cfg) for s in ("right", "left")}
+for a in g.arms.values():
+    a.pick_z, a.reach_extra = g.effector.pick_z, g.effector.reach_extra
+g.setup_piece_heights(); g.arms["right"].home = {"x_mm": 78.02, "y_mm": -9.23, "z_mm": -5.25}
+b2 = chess.Board("rnbqkbnr/pppppppp/8/8/8/5N2/PPPPBPPP/RNBQK2R w KQkq - 0 1")
+legs, why = g.plan_move(b2, chess.Move.from_uci("e1g1"))
+print(json.dumps({"legs": legs, "why": why}))
+'''
+    env = dict(os.environ, CHESS_BOARD="small")
+    out = subprocess.run([sys.executable, "-c", code], cwd=PKG, env=env, capture_output=True, text=True, check=True).stdout
+    r = json.loads(out.strip().splitlines()[-1])
+    assert r["legs"] is None and "blocked" in r["why"], r

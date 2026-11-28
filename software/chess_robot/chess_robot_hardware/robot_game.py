@@ -80,6 +80,7 @@ def piece_tops(cfg):
     return {pt: float(v) for pt, v in vals.items()}
 
 
+PARK_MIN_R_MM = 62.0       # parked closer than this, the Dobot's own planner can refuse the first move out
 BOARD_RAISE_MAX_MM = 15.0
 BOARD_RAISE_MIN_MM = -10.0     # negative: the robots stand higher than the board surface the heights were taught on (dock)
 
@@ -250,12 +251,19 @@ class Game(Demo):
                     raise
                 self.disable_helper(side, exc); continue
             sp = res["start_pose"]; arm.home = sp; r = math.hypot(sp["x_mm"], sp["y_mm"])
+            if r < PARK_MIN_R_MM:
+                # 2026-11-28: both arms parked at r ~50 mm; the first straight move out raised the Dobot's
+                # 'Plan/interpolation singularity alarm' (COM6), which then needs the arm moved by hand
+                raise SafetyFault(f"{arm.c['name']} is parked too close to its base (flange r={r:.0f} mm, needs >= "
+                                  f"{PARK_MIN_R_MM:.0f}): hold the forearm unlock button and set the cup about 12 cm in front "
+                                  "of the base, a few cm above the board, then restart")
             if r > 170 or sp["z_mm"] > arm.c["transit_z_mm"] + 20.0:
                 raise SafetyFault(f"{arm.c['name']} is not parked near its base (flange r={r:.0f} mm, z={sp['z_mm']:.1f}): "
                                   "move it back by hand with 12 V off, then restart")
             self.log("arm_ok", arm=arm.c["name"], eeprom=res.get("eeprom_sn"), bias=res.get("controller_bias_mm"),
                      home=[round(sp[k], 2) for k in ("x_mm", "y_mm", "z_mm", "j1_deg")])
         ups = self.read_uptimes(skip=self.disabled); now = time.time(); self.t_uptime_read = now; stale = []
+        self._uptimes = dict(ups)
         for side, up in ups.items():
             expected = self.cfg["controller_uptime_at_calibration_s"][side] + (now - calibration_epoch(self.cfg, side))
             if up < expected - 120:
@@ -1056,6 +1064,10 @@ class Game(Demo):
                       "board_fit_rms_mm": rms, "board_fit_points": len(pts), "view_wrist_deg": view})
         self.cfg.setdefault("history", []).append({"time": datetime.now().isoformat(timespec="seconds"), "arm": arm.c["name"], "method": "board_fit",
                                                    "old": old, "new": {k: arm.c[k] for k in ("axis", "yaw", "tool")}, "rms_mm": rms, "points": len(pts)})
+        up = getattr(self, "_uptimes", {}).get(side)
+        if up is not None and hasattr(self, "t_uptime_read"):
+            self.cfg.setdefault("controller_uptime_at_calibration_s", {})[side] = up + (time.time() - self.t_uptime_read)
+            self.cfg.setdefault("calibration_epoch_by_arm", {})[side] = time.time()
         CFG_PATH.write_text(json.dumps(self.cfg, indent=2))
         self.log("board_calibrated", arm=arm.c["name"], points=len(pts), rms_mm=round(rms, 2), axis=[round(v, 1) for v in arm.c["axis"]],
                  yaw=round(arm.c["yaw"], 2), tool=round(arm.c["tool"], 1), max_point_error_mm=round(float(err.max()), 2)
@@ -1815,8 +1827,10 @@ class Game(Demo):
                         if a.calibrate_only or a.calibrate_board:
                             # a calibration run: report it and still calibrate the other arm
                             self.log("calibration_arm_failed", arm=self.arms[side].c["name"], reason=str(exc))
-                            if a.calibrate_board and side not in self.rebooted:
-                                # not switched off since its last calibration: the fine-tune over the squares starts from it
+                            if a.calibrate_board:
+                                # the fine-tune over the squares starts from the last calibration (at travel height, above
+                                # every piece) and refits base, yaw and cup offset - also after a power cycle, when the
+                                # camera cannot see the parked cup (2026-11-28: COM5 out of view from the new camera place)
                                 print(f"{self.arms[side].c['name']}: calibration turn not accepted ({exc}); fine-tuning over the "
                                       "squares from its last calibration", flush=True)
                                 continue

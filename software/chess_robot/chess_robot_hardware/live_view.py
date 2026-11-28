@@ -26,6 +26,7 @@ DISPLAY_W, DISPLAY_H = 1296, 972
 class LiveCamera(threading.Thread):
     def __init__(self, cfg, run_dir: Path, *, show_window=True, record=True, fps=8.0):
         super().__init__(daemon=True)
+        self.cfg = cfg; self.reopens = 0
         self.cap = open_camera_with_retry(cfg)
         self.lock = threading.Lock()
         self.frame = None
@@ -45,11 +46,26 @@ class LiveCamera(threading.Thread):
     # ---------- thread ----------
     def run(self):
         try:
+            last_ok = time.time()
             while not self.stop_flag:
                 ok, f = self.cap.read()
                 if not ok or f is None:
+                    if time.time() - last_ok > 3.0:
+                        # no frame for 3 s (2026-11-28: the camera stopped mid-move): reopen it instead of stopping the game
+                        print("camera gave no frame for 3 s - reopening it", flush=True)
+                        try:
+                            self.cap.release()
+                        except Exception:                      # noqa: BLE001
+                            pass
+                        try:
+                            self.cap = open_camera_with_retry(self.cfg); self.reopens += 1
+                            print(f"camera reopened ({self.reopens})", flush=True)
+                        except Exception as exc:               # noqa: BLE001 - keep trying while the game waits
+                            print(f"camera reopen failed: {exc}", flush=True); time.sleep(2.0)
+                        last_ok = time.time()
                     time.sleep(0.03)
                     continue
+                last_ok = time.time()
                 with self.lock:
                     self.frame = f
                     self.count += 1
@@ -86,7 +102,7 @@ class LiveCamera(threading.Thread):
             if self.show_window:
                 cv2.destroyAllWindows()
 
-    def grab(self, timeout_s=5.0):
+    def grab(self, timeout_s=25.0):
         """A full-resolution frame captured after this call (never a stale buffered image)."""
         with self.lock:
             c0 = self.count
