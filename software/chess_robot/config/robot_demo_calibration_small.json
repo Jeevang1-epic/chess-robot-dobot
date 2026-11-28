@@ -403,5 +403,7 @@
       "a8": "flange radius 331 mm"
     },
     "camera_error_mm_max": 15.5
-  }
+  },
+  "near_base_lift_out": true,
+  "_near_base_note": "one Dobot: squares in front of the base (b1-f1) cannot be risen above to travel height (rear arm J2 would pass -5 deg); the cup comes down outside them, slides in and out low (robot_game.transfer)"
 }

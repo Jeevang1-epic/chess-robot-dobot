@@ -156,6 +156,50 @@ class Arm:
         j1 = math.atan2(fy, fx); rt = math.hypot(fx, fy) + self.tool; a = j1 + math.radians(self.c["yaw"])
         return np.array([self.c["axis"][0] + rt * math.cos(a), self.c["axis"][1] + rt * math.sin(a)])
 
+    def _ik_ok(self, xy, z):
+        try:
+            self.kin.ik_mm(float(xy[0]), float(xy[1]), float(z), 0.0); return True
+        except Exception:
+            return False
+
+    def low_via(self, f, tz, z_min):
+        """Square near the base (one-Dobot board): the arm cannot rise to the travel height tz above flange point f -
+        the rear arm would lean back past its limit. Returns None when it can (straight up/down as usual), else
+        (via, z_low): z_low = the highest height it reaches above f, via = the nearest point further out (same
+        direction) where it reaches both z_low and tz with every point in between reachable at z_low. Raises
+        SafetyFault when there is no such way in."""
+        f = np.asarray(f, float)
+        if self._ik_ok(f, tz):
+            return None
+        z_low = next((float(z) for z in np.arange(float(tz), float(z_min) - 0.01, -1.0) if self._ik_ok(f, z) and self._ik_ok(f, z - 1.0)), None)
+        r = float(np.linalg.norm(f))
+        if z_low is None or r < 1.0:
+            raise SafetyFault(f"near-base point r {r:.0f} mm: no height between {z_min:.0f} and {tz:.0f} mm is reachable")
+        u = f / r; z_low -= 3.0                 # margin: the motion checker samples the straight lines finely
+        if not all(self._ik_ok(f, z) for z in np.linspace(z_low, z_min, 11)):
+            raise SafetyFault(f"near-base point r {r:.0f} mm: cannot go straight down from {z_low:.0f} to {z_min:.0f} mm")
+        for rr in np.arange(r + 2.0, r + 150.0, 2.0):
+            v = u * rr
+            if (all(self._ik_ok(v, z) for z in np.linspace(z_low, tz, 11))
+                    and all(self._ik_ok(u * q, z_low) for q in np.linspace(r, rr, 21))):
+                return v, z_low
+        raise SafetyFault(f"near-base point r {r:.0f} mm: no way out to the travel height {tz:.0f} mm")
+
+    def reachable_piece(self, x, y, pick_z, tz):
+        """Like reachable(), for one piece: its pick height there (deepest try) and either straight up to the travel
+        height or the low way out (low_via, one-Dobot boards with near_base_lift_out)."""
+        f = self.b2f(x, y); r = float(np.linalg.norm(f))
+        if r > self.cfg["limits"]["max_flange_radius_mm"]:
+            return False, f"flange radius {r:.0f} mm"
+        try:
+            j = self.kin.ik_mm(float(f[0]), float(f[1]), float(pick_z), 0.0)
+            if j[1] > self.cfg["limits"]["max_j2_deg_at_pick"]:
+                return False, f"J2 {j[1]:.1f} deg at pick height"
+            via = self.low_via(f, tz, pick_z)
+        except Exception as exc:
+            return False, str(exc)
+        return True, ("low way out" if via else f"flange r {r:.0f} mm")
+
     def reachable(self, x, y):
         f = self.b2f(x, y); r = float(np.linalg.norm(f))
         if r > self.cfg["limits"]["max_flange_radius_mm"]: return False, f"flange radius {r:.0f} mm"

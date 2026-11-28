@@ -594,6 +594,7 @@ class UntaggedGame(Game):
         return p_empty < 0.5 and frac < PICK_MEAN_DIFF_MIN
 
     def execute(self, board, move, legs, tags, ply):
+        self._board_now = board                                # the near-base clearance check needs the position
         self._move_sq = frozenset(move_squares(board, move) | {q for _, x, y in legs for q in (x, y) if isinstance(q, int)})
         for i, (side, a, b) in enumerate(legs):
             if a == "spare":                                   # promotion: the spare queen from beside the board

@@ -218,7 +218,8 @@ class Game(Demo):
         """From flange XY `at` at height z (>= park height) back to the park pose: out to the lift point, down, in."""
         arm = self.arms[side]; home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
         out = self.lift_point(arm)
-        self.program(side, list(pre) + self.lateral(at, out) + self.vertical(z, hz), execute=True, z_floor=min(hz, z), name=name, fast=True)
+        way = self.lateral_at(arm, at, out, z) if getattr(self, "cfg", None) else self.lateral(at, out)
+        self.program(side, list(pre) + way + self.vertical(z, hz), execute=True, z_floor=min(hz, z), name=name, fast=True)
         if np.linalg.norm(out - home) > 0.05:
             self.program(side, self.lateral(out, home), execute=True, z_floor=hz, name=name + "_in", fast=True)
 
@@ -655,8 +656,17 @@ class Game(Demo):
                                           "saved": datetime.now().isoformat(timespec="seconds")}, indent=1))
 
     # ---------- move planning ----------
-    def can(self, side, sq):
-        return side not in self.disabled and self.arms[side].reachable(*square_xy(sq))[0]
+    def can(self, side, sq, piece=None):
+        """Can this arm pick / place on that square - for this piece when given and the board allows the near-base low
+        way out (one Dobot, near_base_lift_out): a king can be picked right in front of the base where a pawn cannot."""
+        if side in self.disabled:
+            return False
+        arm = self.arms[side]
+        if (piece is not None and (getattr(self, "cfg", None) or {}).get("near_base_lift_out") and getattr(self, "tops", None)
+                and arm.home):
+            top = self.tops[piece.piece_type]; pick = self.pick_z_for(top)[0] - 5.0       # deepest try incl. retries
+            return arm.reachable_piece(*square_xy(sq), pick, self.travel_z_for(top, self.travel_z(arm)))[0]
+        return arm.reachable(*square_xy(sq))[0]
 
     def usable_slots(self, side):
         """Capture slots of this arm it can reach and that keep clear of the table markers (a piece standing on a marker
@@ -719,16 +729,18 @@ class Game(Demo):
             return self.plan_promotion(board, move, getattr(self, "_tags_now", None))
         mover = SIDE_OF[board.turn]; other = OTHER[mover]; s, t = move.from_square, move.to_square
         occupied = {sq for sq in chess.SQUARES if board.piece_at(sq)}
+        pc = board.piece_at(s)
+        can = lambda sd, q, p=pc: self.can(sd, q, p)                    # noqa: E731 - reach for the moving piece
         mid = np.add(square_xy(s), square_xy(t)) / 2
         relays = sorted((sq for sq in chess.SQUARES if sq not in occupied and sq not in (s, t)
-                         and self.can(mover, sq) and self.can(other, sq)), key=lambda q: math.dist(square_xy(q), mid))
-        if self.can(mover, s) and self.can(mover, t):
+                         and can(mover, sq) and can(other, sq)), key=lambda q: math.dist(square_xy(q), mid))
+        if can(mover, s) and can(mover, t):
             main = [(mover, s, t)]
-        elif self.can(mover, s) and self.can(other, t) and relays:
+        elif can(mover, s) and can(other, t) and relays:
             main = [(mover, s, relays[0]), (other, relays[0], t)]
-        elif self.can(other, s) and self.can(mover, t) and relays:
+        elif can(other, s) and can(mover, t) and relays:
             main = [(other, s, relays[0]), (mover, relays[0], t)]
-        elif self.can(other, s) and self.can(other, t):
+        elif can(other, s) and can(other, t):
             main = [(other, s, t)]
         else:
             return None, f"{chess.square_name(s)}->{chess.square_name(t)} not reachable (no shared relay square)"
@@ -736,7 +748,8 @@ class Game(Demo):
         cap_sq = (t - 8 if board.turn == chess.WHITE else t + 8) if board.is_en_passant(move) else (t if board.piece_at(t) else None)
         if cap_sq is not None:
             placer = main[-1][0]
-            remover = placer if self.can(placer, cap_sq) else (OTHER[placer] if self.can(OTHER[placer], cap_sq) else None)
+            cp = board.piece_at(cap_sq)
+            remover = placer if can(placer, cap_sq, cp) else (OTHER[placer] if can(OTHER[placer], cap_sq, cp) else None)
             if remover is None or self.free_slot(remover) is None:
                 return None, f"capture on {chess.square_name(cap_sq)}: no arm/slot available"
             legs.append((remover, cap_sq, "slot"))
@@ -744,7 +757,8 @@ class Game(Demo):
         if board.is_castling(move):
             rank = 0 if board.turn == chess.WHITE else 7
             rf, rt = (chess.square(7, rank), chess.square(5, rank)) if chess.square_file(t) == 6 else (chess.square(0, rank), chess.square(3, rank))
-            if not (self.can(mover, rf) and self.can(mover, rt)):
+            rp = board.piece_at(rf)
+            if not (can(mover, rf, rp) and can(mover, rt, rp)):
                 return None, "castling rook not reachable"
             legs.append((mover, rf, rt))
         return legs, "ok"
@@ -778,10 +792,22 @@ class Game(Demo):
         home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
         src = arm.b2f(*src_xy); dst = arm.b2f(*dst_xy)
         out = self.lift_point(arm)
-        self.program(side, self.lateral(home, out) + self.vertical(hz, tz) + self.lateral(out, src) + [{"type": "wait", "s": 0.5}],
-                     execute=True, name=f"{label}_to_src", fast=True)
+        low = bool(self.cfg.get("near_base_lift_out"))
+        vs = arm.low_via(src, tz, pick_z - PICK_EXTRA_RETRY_MM - 2.0) if low else None    # near-base squares: low way in
+        vd = arm.low_via(dst, tz, place_z - 1.0) if low else None
+        if vs:
+            self.check_low_clearance(src_xy, arm.f2b(*vs[0]), vs[1] - pick_z, top, label)
+        if vd:
+            self.check_low_clearance(dst_xy, arm.f2b(*vd[0]), vd[1] - place_z, top, label)
+
+        def to_source(name):
+            steps = self.lateral(home, out) + self.vertical(hz, tz) + self.lateral_at(arm, out, vs[0] if vs else src, tz) + [{"type": "wait", "s": 0.5}]
+            if vs:
+                steps += self.vertical(tz, vs[1])
+            self.program(side, steps, execute=True, z_floor=min(hz, vs[1]) if vs else None, name=name, fast=True)
+        to_source(f"{label}_to_src")
         corr = np.zeros(2)
-        cup = self.vision.cup(self.vision.grab(), self.vision.project(*arm.f2b(*src), H)) if eff.hover_correction else None
+        cup = self.vision.cup(self.vision.grab(), self.vision.project(*arm.f2b(*src), H)) if eff.hover_correction and not vs else None
         if cup is not None:
             e = np.array(src_xy) - self.vision.ray(cup, H); ps = math.radians(arm.c["yaw"])
             corr = np.array([e @ [math.cos(ps), math.sin(ps)], e @ [-math.sin(ps), math.cos(ps)]])
@@ -795,13 +821,31 @@ class Game(Demo):
         for attempt, z in enumerate((pick_z, retry_z, retry_z - PICK_EXTRA_RETRY_MM)):   # 3 tries, each deeper
             pz = place_z if self.tops else z
             if attempt > 0:
-                self.program(side, self.lateral(home, out) + self.vertical(hz, tz) + self.lateral(out, src_c),
-                             execute=True, name=f"{label}_to_src{attempt + 1}", fast=True)
-            steps = (self.lateral(src, src_c) if attempt == 0 else []) + eff.before_descend() + self.vertical(tz, z) \
-                + eff.grasp() + self.vertical(z, tz) + self.lateral(src_c, dst_c) + self.vertical(tz, pz) + eff.release() \
-                + self.vertical(pz, tz) + eff.after_release()
-            self.program(side, steps, execute=True, z_floor=min(z, pz), name=f"{label}_pick_place{attempt + 1}")
-            self.come_home(side, dst_c, tz, f"{label}_home{attempt + 1}")
+                if vs:
+                    to_source(f"{label}_to_src{attempt + 1}")
+                else:
+                    self.program(side, self.lateral(home, out) + self.vertical(hz, tz) + self.lateral(out, src_c),
+                                 execute=True, name=f"{label}_to_src{attempt + 1}", fast=True)
+            if vs:                     # in low, pick, out low, up (the program starts at the low height)
+                S = vs[1]
+                steps = self.lateral(vs[0], src_c) + eff.before_descend() + self.vertical(S, z) + eff.grasp() \
+                    + self.vertical(z, S) + self.lateral(src_c, vs[0]) + self.vertical(S, tz); at = vs[0]
+            else:
+                steps = (self.lateral(src, src_c) if attempt == 0 else []) + eff.before_descend() + self.vertical(tz, z) \
+                    + eff.grasp() + self.vertical(z, tz); at = src_c
+            if vd:                     # down outside, then a second program in low, place, out low, up
+                steps += self.lateral_at(arm, at, vd[0], tz) + self.vertical(tz, vd[1])
+                self.program(side, steps, execute=True, z_floor=min(z, vd[1]), name=f"{label}_pick_place{attempt + 1}")
+                D = vd[1]
+                self.program(side, self.lateral(vd[0], dst_c) + self.vertical(D, pz) + eff.release() + self.vertical(pz, D)
+                             + self.lateral(dst_c, vd[0]) + self.vertical(D, tz) + eff.after_release(),
+                             execute=True, z_floor=pz, name=f"{label}_place_low{attempt + 1}")
+                end = vd[0]
+            else:
+                steps += self.lateral_at(arm, at, dst_c, tz) + self.vertical(tz, pz) + eff.release() + self.vertical(pz, tz) + eff.after_release()
+                self.program(side, steps, execute=True, z_floor=min(z, pz), name=f"{label}_pick_place{attempt + 1}")
+                end = dst_c
+            self.come_home(side, end, tz, f"{label}_home{attempt + 1}")
             if not self.piece_still_at(tag, src_xy):
                 break
         else:
@@ -811,12 +855,44 @@ class Game(Demo):
                  place_z=round(place_z, 2),
                  effector=eff.name)
 
+    def lateral_at(self, arm, a, b, z, depth=0):
+        """Lateral steps a -> b at height z; near the base a straight line between two reachable points can pass where
+        the arm cannot stay that high (2026-11-28 sim: castling e1 -> g1 at travel height, J2 -5.01 deg), so the way is
+        bent outward through a midpoint where it can (one-Dobot boards only, near_base_lift_out)."""
+        a, b = np.asarray(a, float), np.asarray(b, float)
+        if not self.cfg.get("near_base_lift_out") or all(arm._ik_ok(a + (b - a) * k / 20.0, z) for k in range(21)):
+            return self.lateral(a, b)
+        if depth >= 3:
+            raise SafetyFault(f"no way at height {z:.0f} mm from {np.round(a)} to {np.round(b)} (too close to the base)")
+        m = (a + b) / 2.0; r = float(np.linalg.norm(m))
+        for extra in np.arange(10.0, 160.0, 10.0):
+            mo = m * (r + extra) / max(r, 1.0)
+            if arm._ik_ok(mo, z):
+                return self.lateral_at(arm, a, mo, z, depth + 1) + self.lateral_at(arm, mo, b, z, depth + 1)
+        raise SafetyFault(f"no way at height {z:.0f} mm from {np.round(a)} to {np.round(b)} (too close to the base)")
+
+    def check_low_clearance(self, sq_xy, via_xy, lift_mm, carried_top, label):
+        """Near-base low way: what is carried (piece bottom lift_mm above the board; nothing but the cup when
+        carried_top is None) must clear every piece standing between the square and the way-out point."""
+        board = getattr(self, "_board_now", None)
+        if carried_top is None or not self.tops:
+            return
+        own = min(chess.SQUARES, key=lambda q: math.dist(square_xy(q), sq_xy))
+        path = [np.asarray(sq_xy) + (np.asarray(via_xy) - np.asarray(sq_xy)) * k / 10 for k in range(11)]
+        tops = [self.tops[pc.piece_type] for q, pc in (board.piece_map().items() if board is not None else [])
+                if q != own and min(math.dist(square_xy(q), pt) for pt in path) < 22.0]
+        need = (max(tops) if tops else (0.0 if board is not None else max(self.tops.values()))) + 3.0
+        if lift_mm < need:
+            raise SafetyFault(f"{label}: near the base the piece can only be carried {lift_mm:.0f} mm high, the way out needs "
+                              f"{need:.0f} mm")
+
     def piece_still_at(self, tag, src_xy):
         """After a pick: is the piece still standing at its source (pick missed)?"""
         seen = self.vision.pieces(self.vision.grab())
         return tag in seen and math.dist(seen[tag], src_xy) < 10.0
 
     def execute(self, board, move, legs, tags, ply):
+        self._board_now = board                                # the near-base clearance check needs the position
         for i, (side, a, b) in enumerate(legs):
             _, on = self.scan()
             tag = tags.get(a) if a in tags else None
@@ -1067,6 +1143,36 @@ class Game(Demo):
             return sol.x
         print(f"  {name}: whole-board fit not used (rms {rms:.1f} mm)", flush=True)
         return None
+
+    def calibration_runs(self, a, stale, ups):
+        """Set-up, hand-taught calibration, pick test, reach check: runs that use the arms and camera without a game."""
+        if getattr(a, "setup", False):
+            self.venue_setup(stale, ups); return
+        self.correct_camera()
+        if getattr(a, "teach", None) or getattr(a, "pick_test", None):
+            side = self.cfg.get("single_arm") or "right"
+            if a.teach:
+                self.teach_calibration(side, [q.strip() for q in a.teach.split(",") if q.strip()], ups)
+            if a.pick_test:
+                if input("Pick test: the start position must be on the board; the arm moves pieces and puts them back. "
+                         "Type GO and press Enter: ").strip().upper() != "GO":
+                    self.log("stopped_by_operator"); return
+                self.pick_test(side, [tuple(x.strip() for x in pr.split(":")) for pr in a.pick_test.split(",") if ":" in pr])
+            return
+        if getattr(a, "reach_check", False):
+            if input("Reach check: the board must be EMPTY - the cup visits every square, about 3 cm above it. "
+                     "Type GO and press Enter: ").strip().upper() != "GO":
+                self.log("stopped_by_operator"); return
+            for side in [s for s in ("right", "left") if s not in self.disabled]:
+                if side in stale or a.recalibrate:
+                    self.recalibrate(side, ups[side], rebooted=True)
+                if a.calibrate_board:                       # fine-tune over the squares first (empty board: safe)
+                    try:
+                        self.calibrate_board(side)
+                    except SafetyFault as exc:
+                        print(f"  fine-tune over the squares skipped ({exc}); the calibration turn is used", flush=True)
+                self.reach_check(side)
+            return
 
     # ---------- hand-taught calibration + pick test (any camera angle) ----------
     def teach_calibration(self, side, squares, ups):
@@ -1616,33 +1722,16 @@ class Game(Demo):
         self.vision = LiveVision(self.cfg, self.cam)
         self.vision.tag_h = dict(self.tag_top)          # real pieces: each tag at its piece's height (empty for cubes)
         self.show(title="Chess Robot - starting", lines=["checking arms and board..."])
-        if getattr(a, "setup", False):
-            self.venue_setup(stale, ups); return
+        if any(getattr(a, k, None) for k in ("setup", "teach", "pick_test", "reach_check")):
+            # set-up / calibration runs end here: the camera is released (and its video finished) however they end
+            # (2026-11-27: reach-check videos had no index - unreadable - because the camera was never released)
+            try:
+                self.calibration_runs(a, stale, ups)
+            finally:
+                self.log("end", video=str(self.cam.video_path) if self.cam.video_path else None)
+                time.sleep(1.0); self.cam.release()
+            return
         self.correct_camera()
-        if getattr(a, "teach", None) or getattr(a, "pick_test", None):
-            side = self.cfg.get("single_arm") or "right"
-            if a.teach:
-                self.teach_calibration(side, [q.strip() for q in a.teach.split(",") if q.strip()], ups)
-            if a.pick_test:
-                if input("Pick test: the start position must be on the board; the arm moves pieces and puts them back. "
-                         "Type GO and press Enter: ").strip().upper() != "GO":
-                    self.log("stopped_by_operator"); return
-                self.pick_test(side, [tuple(x.strip() for x in pr.split(":")) for pr in a.pick_test.split(",") if ":" in pr])
-            return
-        if getattr(a, "reach_check", False):
-            if input("Reach check: the board must be EMPTY - the cup visits every square, about 3 cm above it. "
-                     "Type GO and press Enter: ").strip().upper() != "GO":
-                self.log("stopped_by_operator"); return
-            for side in [s for s in ("right", "left") if s not in self.disabled]:
-                if side in stale or a.recalibrate:
-                    self.recalibrate(side, ups[side], rebooted=True)
-                if a.calibrate_board:                       # fine-tune over the squares first (empty board: safe)
-                    try:
-                        self.calibrate_board(side)
-                    except SafetyFault as exc:
-                        print(f"  fine-tune over the squares skipped ({exc}); the calibration turn is used", flush=True)
-                self.reach_check(side)
-            return
         sf = a.stockfish or find_stockfish()
         engines = {}
         if a.mode == "dual":
