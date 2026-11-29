@@ -655,6 +655,11 @@ class Game(Demo):
         placement = self.scan_union()
         st = json.loads(STATE_PATH.read_text()) if STATE_PATH.exists() else None
         if st:
+            import copy
+            for _ in range(5):                          # one misread look (hand leaving, shadow) must not stop a resume
+                if self.resume_match(copy.deepcopy(st), placement) is not None:   # (2026-11-29: b1 once, game stopped)
+                    break
+                time.sleep(1.0); placement = self.scan_union()
             m = self.resume_match(st, placement)
             if m is None:                               # tolerate a few hidden tags on the saved position
                 b_st = chess.Board(); [b_st.push_uci(u) for u in st["moves"]]

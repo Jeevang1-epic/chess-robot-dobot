@@ -465,3 +465,17 @@ def test_a_wrong_cup_detection_gives_way_to_the_usual_correction():
     assert np.allclose(g.steady_correction("right", None)[0], [2.07, -6.23])                 # cup not found
     g.arms["right"].c["yaw"] = 90.0                                                           # recalibrated: history void
     assert np.allclose(g.steady_correction("right", None)[0], [0.0, 0.0])
+
+
+def test_a_picked_source_hidden_by_a_neighbour_does_not_fail_the_move_check():
+    """2026-11-29 15:10: Bxa6 relay done (bishop arrived on c4), but the e1 king leaning over f1 kept f1 'white': the
+    check after the move paused the game. A source whose pick was proven + hidden by that colour = accepted."""
+    from chess_robot_hardware.piece_vision import CLS
+    g = game(); exp = {chess.E1: CLS["white"], chess.G1: CLS["white"]}
+    g.hiding = lambda sq, expected, seen: (1.0, None)
+    e = "f1: expected empty, camera sees white"
+    assert g._left_hidden(e, exp, frozenset({chess.F1}))
+    assert not g._left_hidden(e, exp, frozenset())                     # pick not proven there: stays an error
+    g.hiding = lambda sq, expected, seen: (0.0, None)
+    assert not g._left_hidden(e, exp, frozenset({chess.F1}))           # nothing hides it: a real piece
+    assert not g._left_hidden("f1: expected white, camera sees empty", exp, frozenset({chess.F1}))

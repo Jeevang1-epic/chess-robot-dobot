@@ -205,7 +205,7 @@ class UntaggedGame(Game):
                 return board, tags
         return super().load_position()
 
-    RESUME_WAIT_S = 45.0
+    RESUME_WAIT_S = 600.0       # 2026-11-29: 45 s stopped a resume while the operator fetched a captured rook back
 
     def wait_saved_position(self):
         """Resuming a saved game: wait (up to RESUME_WAIT_S, naming the squares) until the camera sees the saved
@@ -428,6 +428,13 @@ class UntaggedGame(Game):
         nb = [q for q, c in expected.items() if q != sq and (seen == "empty" or CLASSES[int(c)] == seen)]
         return self.occluded_share(sq, nb)
 
+    def _left_hidden(self, e, expected, left):
+        try:
+            sq, exp, seen = self.parse_error(e)
+        except (IndexError, ValueError):
+            return False
+        return sq in left and exp == "empty" and seen != "empty" and self.hiding(sq, expected, seen)[0] >= OCCLUDED_MIN
+
     def split_occluded(self, errors, expected, protected=frozenset()):
         """(real, doubted): the camera reads a square differently from the game, on a square mostly hidden behind
         neighbouring pieces that explain the reading and whose visible rest did not change since the last confirmed
@@ -574,6 +581,13 @@ class UntaggedGame(Game):
                         self.log("classifier_doubt_untouched", squares=[e.split(":")[0] for e in soft],
                                  changes=[round(float(c_all[chess.parse_square(e.split(':')[0])]), 1) for e in soft])
                         errors = [e for e in errors if e not in soft]
+                left = getattr(self, "_left_sq", frozenset())
+                gone_hidden = [e for e in errors if self._left_hidden(e, exp_occ, left)]
+                if gone_hidden:
+                    # 2026-11-29: Bf1 picked (it arrived on c4), but the e1 king leaning over f1 keeps it 'white'
+                    self.log("source_left_hidden_accepted", squares=[e.split(":")[0] for e in gone_hidden],
+                             note="the piece was picked from there (it arrived at its target); a neighbour hides the square")
+                    errors = [e for e in errors if e not in gone_hidden]
                 arrived = self.hidden_arrivals(errors, exp_occ)
                 if arrived and len(arrived) == len(errors):
                     self.log("destination_hidden_accepted", squares=[e.split(":")[0] for e in arrived],
@@ -584,7 +598,7 @@ class UntaggedGame(Game):
                 self.log("classifier_doubt_static", squares=[e.split(":")[0] for e in static][:8],
                          note="classifier disagrees, but nothing changed there since the last confirmed position")
             if not errors:
-                self.set_reference(); self._move_sq = frozenset(); self.keep_confirmed(board, label)
+                self.set_reference(); self._move_sq = frozenset(); self._left_sq = frozenset(); self.keep_confirmed(board, label)
                 return [], on
             if time.time() > t_end:
                 if not (label.startswith("start") and hasattr(self, "cmds")):
@@ -639,6 +653,7 @@ class UntaggedGame(Game):
             if frac >= PICK_MEAN_DIFF_MIN and self.arrived_at(dst_xy, now):
                 self.log("pick_check_source_hidden", square=chess.square_name(sq), mean_change=round(frac, 2),
                          note="classifier still sees a piece (neighbour leaning over it) but the piece arrived at the target")
+                self._left_sq = getattr(self, "_left_sq", frozenset()) | {sq}
                 return False
             # the classifier is sure the piece still stands there: the image change was the cup nudging it, not a pick
             # (2026-11-27: knight b8 / pawn c2 nudged by a missed pick, change 3.6-4.7, read as picked, never moved)
@@ -659,6 +674,7 @@ class UntaggedGame(Game):
         return ch >= ARRIVAL_CHANGE_MIN
 
     def execute(self, board, move, legs, tags, ply):
+        self._left_sq = frozenset()
         self._board_now = board                                # the near-base clearance check needs the position
         self._move_sq = frozenset(move_squares(board, move) | {q for _, x, y in legs for q in (x, y) if isinstance(q, int)})
         for i, (side, a, b) in enumerate(legs):
