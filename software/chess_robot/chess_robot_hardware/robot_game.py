@@ -384,6 +384,13 @@ class Game(Demo):
         tot, picks = score(D, S, L); i = int(tot.argmin())
         pick = {dj: (float(picks[dj][0][i]), cands[dj][picks[dj][1][i]]) for dj in picks}
         if max(v[0] for v in pick.values()) > gate_px:
+            # 2026-11-29 18:02: the cup matched at 0 and -15 deg (0.1 / 4.4 px) but the suction box hid it at +15 (a
+            # wrong circle, 50 px) and the whole start stopped. Two tight matches on the predicted arc, without a big
+            # base shift, are a sound calibration: the hidden photo is left out.
+            worst = max(pick, key=lambda k: pick[k][0])
+            rest = {k: v for k, v in pick.items() if k != worst}
+            if max(v[0] for v in rest.values()) <= 8.0 and abs(S[i]) <= 20.0 and abs(L[i]) <= 20.0:
+                return float(tot[i]), float(D[i]), float(S[i]), float(L[i]), rest
             return None
         return float(tot[i]), float(D[i]), float(S[i]), float(L[i]), pick
 
