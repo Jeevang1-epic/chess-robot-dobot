@@ -1035,7 +1035,8 @@ class Game(Demo):
     # ---------- steady hover correction ----------
     HOVER_OUTLIER_MM = 5.0       # a camera correction this far from the arm's usual one is a wrong cup detection
     HOVER_HISTORY = 9
-    HOVER_FRESH_MAX_MM = 5.0     # without a usual correction: camera corrections above this are not trusted
+    HOVER_FRESH_MAX_MM = 3.0     # without a usual correction: camera corrections above this are not trusted
+                                 # (dark-knight misreads 4-8 mm; good ones after a fresh calibration < 3 mm)
 
     def _hover_store(self, side):
         """The arm's recent good corrections (config "hover_typical"), valid only for its current calibration."""
@@ -2203,6 +2204,12 @@ class Game(Demo):
                     board_new, tags_new, ok = self.resync(board, tags, pending)
                 except SafetyFault as exc:
                     self.pause_on_fault(exc, "board re-check"); continue
+                if not ok and hasattr(self, "capture_leg_done") and self.capture_leg_done(board, pending):
+                    # 2026-11-29 18:15: the captured knight was already in the slot when the game paused - the robot
+                    # finishes the move itself (its own piece still to go) instead of waiting
+                    self.log("capture_leg_done", move=pending.uci()); self._force_move = pending
+                    print(f"The captured piece is already off the board: finishing {board.san(pending)}", flush=True)
+                    board_new, tags_new, ok = board, tags, True
                 if not ok:                                          # the operator may settle it by typing (camera unsure)
                     t = (self.take_typed() or "").strip().lower()
                     if t in ("ok", "yes", "y"):
@@ -2272,7 +2279,13 @@ class Game(Demo):
                 self.show(title=f"{names[board.turn]} thinking...", banner=None,
                           lines=self.status_lines(board, [f"{board.legal_moves.count()} legal moves"]))
                 self._tags_now = tags                               # plan_move: is the spare queen still there?
-                mv, legs, rejected = self.choose(engines[board.turn], board, a.think_s, engines.get("analysis"))
+                force = getattr(self, "_force_move", None); self._force_move = None; mv = legs = None; rejected = []
+                if force is not None and force in board.legal_moves:      # a capture whose first leg is already done
+                    legs = [lg for lg in (self.plan_move(board, force)[0] or [])
+                            if not (lg[2] == "slot" and lg[1] == force.to_square)]
+                    mv = force if legs else None
+                if mv is None:
+                    mv, legs, rejected = self.choose(engines[board.turn], board, a.think_s, engines.get("analysis"))
                 if mv is None:
                     self.show(banner="No reachable move - N new game / E end", banner_color=(0, 0, 255))
                     self.log("no_executable_move", rejected=rejected[:6])

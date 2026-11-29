@@ -1023,6 +1023,20 @@ class UntaggedGame(Game):
     def early_human_move(self, board_after, tags_after):
         return self.confirmed_move(board_after)
 
+    def capture_leg_done(self, board, mv):
+        """The game paused in the middle of a capture: the captured piece is already gone, the robot's own piece has
+        not moved yet (2026-11-29 18:15, Qxd4: knight in the slot, queen still on d1 - the game waited for a hand)."""
+        if mv is None or not board.is_capture(mv) or board.is_en_passant(mv):
+            return False
+        b = board.copy(); b.remove_piece_at(mv.to_square)
+        try:
+            p = self.probs(4)
+        except Exception:
+            return False
+        if float(p[mv.to_square][CLS["empty"]]) < 0.5:
+            return False
+        return not self.unexplained_hard(b, p, touched=frozenset({mv.to_square}))
+
     def resync(self, board, tags, pending):
         b, t, ok = self._resync(board, tags, pending)
         if ok:

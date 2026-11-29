@@ -457,7 +457,7 @@ def test_a_wrong_cup_detection_gives_way_to_the_usual_correction():
     import chess_robot_hardware.robot_game as rg
     g = rg.Game.__new__(rg.Game); g.logs = []; g.log = lambda kind, **kw: g.logs.append(kind)
     g.cfg = {}; g.arms = {"right": SimpleNamespace(c={"name": "COM6", "axis": [-10.75, -301.8], "yaw": 88.37})}
-    assert np.allclose(g.steady_correction("right", [3.0, 4.0])[0], [3.0, 4.0])            # no history yet: as seen
+    assert np.allclose(g.steady_correction("right", [1.5, 2.0])[0], [1.5, 2.0])            # no history yet: as seen
     assert np.allclose(g.steady_correction("right", [-2.54, 7.83])[0], [0.0, 0.0])        # ...unless big (17:34 e2)
     assert np.allclose(g.steady_correction("right", None)[0], [0.0, 0.0])
     g._hover_store("right")["mm"] = [[2.07, -6.57], [4.97, -5.12], [2.32, -6.23], [1.7, -6.4], [-0.92, -5.99]]
@@ -595,3 +595,19 @@ def test_brightness_keys_and_automatic_light_correction(monkeypatch):
     g.auto_brightness(chess.Board()); assert set_to[-1] == round(6686 * 90 / 45)       # dark room: twice as long
     n = len(set_to); g.light_report = lambda frame, squares=None: {"light": 95.0, "dark": 12.0, "verdict": ""}
     g.auto_brightness(chess.Board()); assert len(set_to) == n                           # in range: untouched
+
+
+def test_a_half_finished_capture_is_recognised():
+    """2026-11-29 18:15: Qxd4 paused with the knight already in the slot and the queen still on d1."""
+    from chess_robot_hardware.piece_vision import CLS
+    g = game(); b = chess.Board(); [b.push_uci(u) for u in ("e2e4", "b8c6", "d2d4", "c6d4")]
+    mv = chess.Move.from_uci("d1d4")
+    p = np.zeros((64, 3)); p[:, CLS["empty"]] = 1.0
+    for sq, pc in b.piece_map().items():
+        p[sq] = 0.0; p[sq][CLS["white" if pc.color else "black"]] = 1.0
+    p[chess.D4] = 0.0; p[chess.D4][CLS["empty"]] = 1.0                     # knight gone, queen still on d1
+    g.probs = lambda frames=1: p
+    assert g.capture_leg_done(b, mv) is True
+    p[chess.D4] = 0.0; p[chess.D4][CLS["black"]] = 1.0                     # knight still there: not done
+    assert g.capture_leg_done(b, mv) is False
+    assert g.capture_leg_done(b, chess.Move.from_uci("g1f3")) is False     # not a capture

@@ -82,7 +82,7 @@ def test_every_reachable_square_and_piece_plans_inside_the_limits(sim, side):
                     sim.run(side, square_xy(a), square_xy(b), tag)
             sim.run(side, square_xy(a), SLOTS[side][0], tag)                    # capture to the slot
             sim.run(side, square_xy(a), square_xy(reach[0]), tag, miss=True)    # missed twice -> put back, home
-    for slot in SLOTS[side]:
+    for slot in [SLOTS[side][i] for i in sim.usable_slots(side)]:       # the slots a game uses
         sim.run(side, square_xy(reach[0]), slot, tags[chess.KING])
 
 
