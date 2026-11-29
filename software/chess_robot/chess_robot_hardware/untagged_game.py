@@ -736,8 +736,10 @@ class UntaggedGame(Game):
             return False
         dq = min(chess.SQUARES, key=lambda s: float(np.hypot(*(np.asarray(square_xy(s)) - np.asarray(dst_xy)))))
         ch = self.square_changed(dq, self._before, now)
-        self.log("pick_check_target", square=chess.square_name(dq), mean_change=round(ch, 2))
-        return ch >= ARRIVAL_CHANGE_MIN
+        seen = 1.0 - float(self.probs(1)[dq][CLS["empty"]])      # the camera must also SEE a piece there
+        self.log("pick_check_target", square=chess.square_name(dq), mean_change=round(ch, 2), piece_seen=round(seen, 2))
+        # 2026-11-29 17:34: e4 changed 122 (hand / shadow) with no pawn there - the missed pick was taken as made
+        return ch >= ARRIVAL_CHANGE_MIN and seen >= 0.5
 
     def execute(self, board, move, legs, tags, ply):
         self._left_sq = frozenset()

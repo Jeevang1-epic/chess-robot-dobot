@@ -1000,6 +1000,7 @@ class Game(Demo):
     # ---------- steady hover correction ----------
     HOVER_OUTLIER_MM = 5.0       # a camera correction this far from the arm's usual one is a wrong cup detection
     HOVER_HISTORY = 9
+    HOVER_FRESH_MAX_MM = 5.0     # without a usual correction: camera corrections above this are not trusted
 
     def _hover_store(self, side):
         """The arm's recent good corrections (config "hover_typical"), valid only for its current calibration."""
@@ -1019,6 +1020,13 @@ class Game(Demo):
         hist = [np.asarray(v, float) for v in self._hover_store(side)["mm"]]
         typical = np.median(np.array(hist), axis=0) if len(hist) >= 3 else None
         name = self.arms[side].c["name"]
+        vision = None if vision is None else np.asarray(vision, float)
+        if typical is None and vision is not None and np.linalg.norm(vision) > self.HOVER_FRESH_MAX_MM:
+            # no usual correction yet (fresh calibration, history void): a big camera correction is more likely the cup
+            # finder on a dark piece than a calibration error (2026-11-29 17:34: just recalibrated COM6 to 0.36 mm,
+            # the camera said -2.5/+7.8 - the same misread as at d4 - and the e2 pawn was missed)
+            self.log("hover_correction_untrusted", arm=name, seen=vision.round(2).tolist(), note="no usual correction yet")
+            return np.zeros(2), None
         if vision is None:
             if typical is not None:
                 self.log("hover_correction_usual", arm=name, mm=typical.round(2).tolist(), note="cup not found")

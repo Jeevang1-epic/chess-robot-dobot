@@ -437,6 +437,8 @@ def test_a_made_pick_with_a_hidden_source_is_not_repeated():
     g._before = np.zeros((576, 576), np.uint8); g.top_or_none = lambda: g._before
     ch = {chess.G1: 15.6, chess.F3: 30.0}
     g.square_changed = lambda sq, a, b: ch.get(sq, 0.0)
+    assert g.piece_still_at(114, sxy(chess.G1), dst_xy=sxy(chess.F3)) is True   # f3 changed, camera sees it empty
+    p[chess.F3] = [0.0, 0.0, 1.0]                                       # (17:34: e4 changed 122, no pawn there)
     assert g.piece_still_at(114, sxy(chess.G1), dst_xy=sxy(chess.F3)) is False
     assert "pick_check_source_hidden" in g.logs
     ch[chess.F3] = 1.0                                                  # nothing arrived: the pick missed
@@ -456,6 +458,7 @@ def test_a_wrong_cup_detection_gives_way_to_the_usual_correction():
     g = rg.Game.__new__(rg.Game); g.logs = []; g.log = lambda kind, **kw: g.logs.append(kind)
     g.cfg = {}; g.arms = {"right": SimpleNamespace(c={"name": "COM6", "axis": [-10.75, -301.8], "yaw": 88.37})}
     assert np.allclose(g.steady_correction("right", [3.0, 4.0])[0], [3.0, 4.0])            # no history yet: as seen
+    assert np.allclose(g.steady_correction("right", [-2.54, 7.83])[0], [0.0, 0.0])        # ...unless big (17:34 e2)
     assert np.allclose(g.steady_correction("right", None)[0], [0.0, 0.0])
     g._hover_store("right")["mm"] = [[2.07, -6.57], [4.97, -5.12], [2.32, -6.23], [1.7, -6.4], [-0.92, -5.99]]
     used, keep = g.steady_correction("right", [-1.76, 7.8])
