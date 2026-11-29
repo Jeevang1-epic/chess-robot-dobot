@@ -3,7 +3,7 @@
 One background thread owns the Hikrobot camera: it keeps grabbing frames, draws the game status on them,
 shows them in a window and writes them to an MP4 in the run folder (local only, never committed).
 The game logic asks this thread for fresh frames, so the camera is opened exactly once per game.
-Keys in the window: P pause, C continue, N new game, E (or Q / Esc) end.
+Keys in the window: P pause, C continue, N new game, E (or Q / Esc) end, Up / Down arrow (or + / -) brighter / darker.
 """
 from __future__ import annotations
 
@@ -82,7 +82,12 @@ class LiveCamera(threading.Thread):
                         print(f"(no camera window: {str(exc).splitlines()[-1][:120]}; the game video is still recorded)", flush=True)
                         self.show_window = False
                         continue
-                    k = cv2.waitKey(1) & 0xFF
+                    kx = cv2.waitKeyEx(1)
+                    if kx in (2490368, 65362, ord("+"), ord("=")):       # Up arrow (Windows / Linux) or +: brighter
+                        self.key_cmds.put("bright+"); continue
+                    if kx in (2621440, 65364, ord("-"), ord("_")):       # Down arrow or -: darker
+                        self.key_cmds.put("bright-"); continue
+                    k = kx & 0xFF if 0 <= kx < 0x10000 else 255
                     if k in (ord("q"), ord("Q"), 27):
                         self.quit_requested = True
                     elif k in (ord("p"), ord("P")):
@@ -147,7 +152,7 @@ class LiveCamera(threading.Thread):
             cv2.rectangle(disp, (x0 - 16, DISPLAY_H - 90), (x0 + tw + 16, DISPLAY_H - 90 + th + 30), st.get("banner_color", (0, 0, 255)), -1)
             cv2.putText(disp, st["banner"], (x0, DISPLAY_H - 90 + th + 14), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3, cv2.LINE_AA)
         cv2.putText(disp, time.strftime("%H:%M:%S"), (DISPLAY_W - 130, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-        cv2.putText(disp, "P pause  C continue  N new game  E end", (DISPLAY_W - 470, DISPLAY_H - 14),
+        cv2.putText(disp, "P pause  C continue  N new  E end  Up/Down brightness", (DISPLAY_W - 560, DISPLAY_H - 14),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
         return disp
 

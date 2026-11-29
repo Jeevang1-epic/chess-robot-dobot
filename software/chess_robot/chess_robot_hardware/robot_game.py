@@ -288,7 +288,22 @@ class Game(Demo):
             if side in self.disabled:                          # one-Dobot board: the other arm is not used at all
                 continue
             try:
-                res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="readpose")
+                try:
+                    res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="readpose")
+                except SafetyFault as exc:
+                    if "Active Dobot hardware alarms" not in str(exc):
+                        raise
+                    # 2026-11-29 17:40: after switching on, COM6 came up with alarm 73 (parallelogram limit) and the
+                    # game stopped at start - clear it (no motion); an alarm that stays = the arm is really at a limit
+                    from .guarded_motion import clear_alarms
+                    r = clear_alarms(side, port=PORT[side])
+                    self.log("alarm_cleared", arm=arm.c["name"], before=r["before"], after=r["after"], pose=r["pose"])
+                    if r["after"]:
+                        raise SafetyFault(f"{arm.c['name']}: alarm {r['after_text']} stays after clearing - hold the unlock "
+                                          "button on its forearm, move the cup about 12 cm in front of the base and a few "
+                                          "cm up, let go, then start again") from exc
+                    print(f"{arm.c['name']}: Dobot alarm {r['before']} cleared", flush=True)
+                    res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="readpose")
             except Exception as exc:                       # e.g. its USB cable is out
                 if side != helper:
                     raise
@@ -1466,8 +1481,9 @@ class Game(Demo):
                 out.append(f"{name}: base is {abs(ax[0]):.0f} mm off the board centre line - slide it {abs(ax[0]):.0f} mm toward the {toward} side")
         return out
 
-    def light_report(self, frame):
-        """Median grey of the light and dark squares of the board (warp at board level) and a verdict."""
+    def light_report(self, frame, squares=None):
+        """Median grey of the light and dark squares of the board (warp at board level) and a verdict. `squares`:
+        only these (e.g. the empty ones during a game - pieces would change the median)."""
         from .piece_vision import BoardCamera
         intr = json.loads((REPO / self.cfg["intrinsics_path"]).read_text())
         bc = BoardCamera(intr["camera_matrix_K"], intr["distortion_coeffs"], self.vision.T, (frame.shape[1], frame.shape[0]),
@@ -1475,8 +1491,12 @@ class Game(Demo):
         w = cv2.cvtColor(bc.warp(frame), cv2.COLOR_BGR2GRAY).astype(float); P, m = 64, 32; light, dark = [], []
         for f in range(8):
             for r in range(8):
+                if squares is not None and chess.square(f, r) not in squares:
+                    continue
                 c = w[m + (7 - r) * P + 16:m + (8 - r) * P - 16, m + f * P + 16:m + (f + 1) * P - 16]
                 (dark if (f + r) % 2 == 0 else light).append(float(np.median(c)))
+        if not light or not dark:
+            return {"light": 0.0, "dark": 0.0, "verdict": "no empty squares to measure"}
         L, D = float(np.median(light)), float(np.median(dark))
         if L < 60:
             verdict = "TOO DARK: more light on the board"
@@ -1835,6 +1855,47 @@ class Game(Demo):
                 "n": "restart", "new": "restart", "restart": "restart", "new game": "restart"}
     MENU = "Controls: P = pause   C = continue   N = new game   E = end   (type the letter + Enter, or press it in the camera window)"
 
+    BRIGHT_KEYS = {"bright+": 1, "+": 1, "b+": 1, "bright-": -1, "-": -1, "b-": -1}
+    BRIGHT_STEP = 1.25                  # one Up / Down key press: exposure x 1.25 or / 1.25
+
+    def apply_exposure(self, us, why):
+        """Set the camera exposure during a game (Up / Down keys, or the automatic light check), keep it for the next
+        start, and take the picture as the new reference so the brightness change is not read as moved pieces."""
+        us = float(np.clip(us, 1500.0, 60000.0))
+        if not self.set_exposure(us):
+            print("(camera brightness could not be changed)", flush=True); return False
+        self.cfg["camera_exposure_us"] = round(us)
+        try:
+            disk = json.loads(CFG_PATH.read_text()); disk["camera_exposure_us"] = round(us)
+            CFG_PATH.write_text(json.dumps(disk, indent=2))
+        except Exception as exc:                                   # never stop a game for this
+            self.log("exposure_not_saved", reason=str(exc))
+        time.sleep(0.6)                                            # frames with the new exposure
+        if hasattr(self, "set_reference"):
+            self.set_reference()
+        self.log("exposure_changed", exposure_us=round(us), why=why)
+        print(f"Camera brightness: exposure {us / 1000:.1f} ms ({why})", flush=True)
+        self.show(banner=f"Brightness {us / 1000:.1f} ms ({why})", banner_color=(0, 140, 0))
+        return True
+
+    AUTO_LIGHT_OK = (62.0, 125.0)       # light empty squares, grey 0-255 (trained ~90): outside -> exposure corrected
+
+    def auto_brightness(self, board):
+        """At the human's turn: the room light changed (evening, a lamp, the sun) so much that the empty light squares
+        left the trained range -> exposure scaled back to ~90 grey, once per turn. 2026-11-29 evening: afternoon
+        exposure kept in the dark, the camera misread 9 squares."""
+        try:
+            empty = {sq for sq in chess.SQUARES if board.piece_at(sq) is None}
+            rep = self.light_report(self.vision.grab(), squares=empty)
+        except Exception as exc:                                   # never stop a game for this
+            self.log("auto_brightness_failed", reason=str(exc)); return
+        L = rep["light"]
+        if L < 1 or self.AUTO_LIGHT_OK[0] <= L <= self.AUTO_LIGHT_OK[1]:
+            return
+        us = float(self.cfg.get("camera_exposure_us", 10000.0)); new = us * self.LIGHT_TARGET / L
+        if abs(new / us - 1.0) >= 0.2:
+            self.apply_exposure(new, f"auto: the light changed, empty light squares {L:.0f} grey")
+
     def take_typed(self):
         """The operator's last typed move / OK / DONE (once), or None."""
         t = getattr(self, "typed", None); self.typed = None
@@ -1856,6 +1917,10 @@ class Game(Demo):
                     pass
             if self.cam.quit_requested:
                 c = "end"
+            if c and c.strip().lower() in self.BRIGHT_KEYS:
+                f = self.BRIGHT_STEP if self.BRIGHT_KEYS[c.strip().lower()] > 0 else 1.0 / self.BRIGHT_STEP
+                self.apply_exposure(float(self.cfg.get("camera_exposure_us", 10000.0)) * f, "operator key")
+                continue
             cmd = self.COMMANDS.get((c or "").strip().lower())
             if c and not cmd:
                 if looks_typed(c):              # a move / OK / DONE: kept for the step that waits for it

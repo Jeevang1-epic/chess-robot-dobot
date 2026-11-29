@@ -576,3 +576,22 @@ def test_resume_never_invents_a_robot_move_that_was_not_pending():
     seen1 = {sq: int(c) for sq, c in tag_colors(g.apply_tags(b1, chess.Move.from_uci("e7e5"), t1)).items()}
     r = g.resume_match(json_copy(st1), seen1)
     assert r is not None and r[2].endswith("e7e5")
+
+
+def test_brightness_keys_and_automatic_light_correction(monkeypatch):
+    """Up / Down in the camera window (or + / - typed) change the exposure by x1.25; at the human's turn a big light
+    change (evening) is corrected automatically back to ~90 grey on the empty light squares."""
+    import json as _json
+    import chess_robot_hardware.robot_game as rg
+    g = _console_game(); g.cfg = {"camera_exposure_us": 6686}; set_to = []
+    g.set_exposure = lambda us: set_to.append(round(us)) or True
+    monkeypatch.setattr(rg, "CFG_PATH", type("P", (), {"read_text": lambda self: "{}", "write_text": lambda self, s: None})())
+    monkeypatch.setattr(rg.time, "sleep", lambda s: None)
+    g.cam.key_cmds.put("bright+"); assert g.poll_commands() is None
+    assert set_to == [8358] and g.cfg["camera_exposure_us"] == 8358 and "reference" in g.logs
+    g.cmds.put("-"); g.poll_commands(); assert set_to[-1] == 6686
+    g.light_report = lambda frame, squares=None: {"light": 45.0, "dark": 10.0, "verdict": ""}
+    g.vision = type("V", (), {"grab": lambda self: None})()
+    g.auto_brightness(chess.Board()); assert set_to[-1] == round(6686 * 90 / 45)       # dark room: twice as long
+    n = len(set_to); g.light_report = lambda frame, squares=None: {"light": 95.0, "dark": 12.0, "verdict": ""}
+    g.auto_brightness(chess.Board()); assert len(set_to) == n                           # in range: untouched

@@ -804,6 +804,8 @@ class UntaggedGame(Game):
             print(f"YOUR MOVE ({side}): make it on the board. Camera not seeing it? type it here (e.g. e7e5 or Nf6) + Enter",
                   flush=True)
         self.typed = None                                   # an answer typed during the robot's move is not this move
+        if not self.collect:
+            self.auto_brightness(board)                     # room light changed since the last move?
         prev, since, illegal = None, time.time(), False
         illegal_since, rechecked = None, False
         while True:
