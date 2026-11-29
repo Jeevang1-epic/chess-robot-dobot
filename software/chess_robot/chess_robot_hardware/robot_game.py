@@ -975,7 +975,7 @@ class Game(Demo):
         place_z = pz
         if attempt == 0 and vision_corr is not None:
             self.remember_correction(side, vision_corr)       # a first-try pick with it: a good camera correction
-        self.remember_pick(side, src_xy, corr + shift)       # where the cup really had to go near this square
+        self.remember_pick(side, src_xy, corr + shift, retried=attempt > 0)   # where the cup really had to go here
         self.log("transfer", arm=arm.c["name"], tag=tag, hover_correction_mm=corr.round(2).tolist(), pick_z=round(z, 2),
                  pick_shift_mm=[round(float(v), 1) for v in shift], tries=attempt + 1,
                  place_z=round(place_z, 2),
@@ -1093,15 +1093,20 @@ class Game(Demo):
         """Median of the flange offsets that picked successfully within PICK_LEARN_RADIUS_MM of this square, or None.
         2026-11-29 evening: after a 2-of-3 sweep COM6 was ~4 mm off on its a-file side; c1 / d4 took 4 tries each,
         always caught by the same sideways retry - the next pick there starts with that offset."""
-        pts = [q for q in self._pick_store(side)["pts"] if math.hypot(q[0] - xy[0], q[1] - xy[1]) <= self.PICK_LEARN_RADIUS_MM]
+        allp = self._pick_store(side)["pts"]
+        pts = [q for q in allp if math.hypot(q[0] - xy[0], q[1] - xy[1]) <= self.PICK_LEARN_RADIUS_MM]
         if not pts:
-            return None
+            # nothing learned near here: the offset the retries keep finding everywhere (18:36: c1, d4, f4 all caught
+            # by the same ~4 mm sideways retry - the calibration is off, not one square)
+            pts = [q for q in allp if len(q) > 4 and q[4]]
+            if len(pts) < 2:
+                return None
         return np.median(np.array([[q[2], q[3]] for q in pts], float), axis=0)
 
-    def remember_pick(self, side, xy, offset):
+    def remember_pick(self, side, xy, offset, retried=False):
         st = self._pick_store(side)
         st["pts"] = (st["pts"] + [[round(float(xy[0]), 1), round(float(xy[1]), 1), round(float(offset[0]), 2),
-                                   round(float(offset[1]), 2)]])[-self.PICK_LEARN_KEEP:]
+                                   round(float(offset[1]), 2), int(bool(retried))]])[-self.PICK_LEARN_KEEP:]
         try:
             disk = json.loads(CFG_PATH.read_text()); disk.setdefault("pick_learned", {})[side] = st
             CFG_PATH.write_text(json.dumps(disk, indent=2))

@@ -647,3 +647,18 @@ def test_successful_picks_teach_the_offset_near_their_square(monkeypatch):
     assert g.learned_correction("right", sxy(chess.H4)) is None                            # far: untouched
     g.arms["right"].c["yaw"] = 75.0
     assert g.learned_correction("right", sxy(chess.C2)) is None                            # recalibrated: relearn
+
+
+def test_the_offset_retries_keep_finding_is_used_everywhere(monkeypatch):
+    """18:36: c1, d4 and f4 were all caught by the same ~4 mm sideways retry: a square with nothing learned nearby
+    starts with that offset once two retries found it."""
+    from types import SimpleNamespace
+    import chess_robot_hardware.robot_game as rg
+    from chess_robot_hardware.piece_vision import square_xy as sxy
+    monkeypatch.setattr(rg, "CFG_PATH", type("P", (), {"read_text": lambda self: "{}", "write_text": lambda self, s: None})())
+    g = rg.Game.__new__(rg.Game); g.log = lambda *a, **k: None; g.cfg = {}
+    g.arms = {"right": SimpleNamespace(c={"name": "COM6", "axis": [-14.5, -302.5], "yaw": 71.07})}
+    g.remember_pick("right", sxy(chess.C1), np.array([2.0, -3.4]), retried=True)
+    assert g.learned_correction("right", sxy(chess.H4)) is None                 # one retry: not yet
+    g.remember_pick("right", sxy(chess.F4), np.array([0.4, -4.0]), retried=True)
+    assert np.allclose(g.learned_correction("right", sxy(chess.H3)), [1.2, -3.7])
