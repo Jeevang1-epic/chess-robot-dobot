@@ -90,6 +90,7 @@ SPARE_QUEEN_XY = {"white": (185.0, 35.0), "black": (-185.0, -35.0)}
 CAL_RMS_MAX_MM = 1.5        # camera J1 sweep fit accepted up to this (COM6 0.19-0.27 mm; COM5 1.22 mm on 2026-11-27 at the
                             # image edge; a wrongly detected cup gives many mm) - picks tolerate a few mm
 PICK_EXTRA_RETRY_MM = 2.0
+PICK_WIDE_SHIFT_MM = 8.0     # last retries: a piece put down off-centre by hand
 PICK_SHIFT_MM = 4.0          # retries also try this far to each side / in / out (cup missed the top plate)   # third pick try this much below the retry (2026-11-27: new place, first picks missed high)
 CAL_MOTION_GREY = 25        # J1 sweep: a cup circle must lie where the photo changed this much against the other two
 J1_ZERO_SEARCH_DEG = 45.0   # J1 zero after a power cycle: -10 deg on 2026-11-21, +33 deg on 2026-11-23
@@ -932,14 +933,23 @@ class Game(Demo):
         # pick and place in one go (no pull-back to look at the source); the pick is checked from the home pose, where
         # the arm hides nothing. A missed pick left the piece on its square and the cup released nothing: go again deeper.
         u_r = src / max(float(np.linalg.norm(src)), 1.0); u_t = np.array([-u_r[1], u_r[0]])
-        tries = [(pick_z, np.zeros(2)), (retry_z, np.zeros(2)), (retry_z, u_t * PICK_SHIFT_MM), (retry_z, -u_t * PICK_SHIFT_MM),
-                 (retry_z, -u_r * PICK_SHIFT_MM), (retry_z - PICK_EXTRA_RETRY_MM, u_r * PICK_SHIFT_MM)]
+        # 2026-11-29: every miss today was caught by the 4 mm SIDEWAYS retry, which came 4th (~30 s of fumbling): the
+        # sideways tries come right after the first miss; 8 mm sideways at the end for a piece put down off-centre by
+        # hand; a retry that would take the arm past a joint limit is left out
+        W = PICK_WIDE_SHIFT_MM
+        tries = [(pick_z, np.zeros(2)), (retry_z, -u_t * PICK_SHIFT_MM), (retry_z, u_t * PICK_SHIFT_MM), (retry_z, np.zeros(2)),
+                 (retry_z, -u_r * PICK_SHIFT_MM), (retry_z - PICK_EXTRA_RETRY_MM, u_r * PICK_SHIFT_MM),
+                 (retry_z, -u_t * W), (retry_z, u_t * W)]
+        tries = tries[:1] + [(zz, sh) for zz, sh in tries[1:]
+                             if all(arm._ik_ok(src + corr + sh, h) for h in (zz, tz)) and arm._ik_ok(dst + corr + sh, tz)]
         # 2026-11-28: knight on d4 (28 cm out) missed 3x at the right height - the cup came down beside its top plate;
         # the retries now also look a few mm to each side and in / out (each checked by the camera)
         dst0 = dst_c.copy()
         for attempt, (z, shift) in enumerate(tries):
             src_c = src + corr + shift
-            dst_c = dst0 + shift          # the arm is off by about -shift around here: place with the same shift
+            # the arm is off by about -shift around here: place with the same shift (at most 4 mm - a wider one is a
+            # piece that stood off-centre, not the arm)
+            dst_c = dst0 + shift * min(1.0, PICK_SHIFT_MM / max(float(np.linalg.norm(shift)), 1e-6))
             pz = place_z if self.tops else z
             if attempt > 0:
                 if vs:
@@ -970,8 +980,8 @@ class Game(Demo):
             if not self.piece_still_at(tag, src_xy, dst_xy=dst_xy):
                 break
         else:
-            raise SafetyFault(f"pick failed ({label}, tag {tag}) after {len(tries)} tries (deeper and {PICK_SHIFT_MM:.0f} mm to "
-                              "each side): the piece is still on its square")
+            raise SafetyFault(f"pick failed ({label}, tag {tag}) after {len(tries)} tries (deeper, {PICK_SHIFT_MM:.0f} and "
+                              f"{PICK_WIDE_SHIFT_MM:.0f} mm to each side): the piece is still on its square - centre it, then C")
         place_z = pz
         if attempt == 0 and vision_corr is not None:
             self.remember_correction(side, vision_corr)       # a first-try pick with it: a good camera correction
