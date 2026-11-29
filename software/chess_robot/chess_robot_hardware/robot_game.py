@@ -408,7 +408,10 @@ class Game(Demo):
         pre = self.vertical(z, z + lift) if lift > 0 else []
         j4 = float(h.get("j4_deg", 0.0))
         result = None
-        for wview in [w for w in (0.0, 120.0, -120.0, 90.0, -90.0) if abs(j4 + w) <= 135.0]:
+        rot = float(h.get("r_deg", j4))
+        # the Dobot limits the cup rotation R = J1 + J4 to +-140 deg, and the sweep adds J1 +-15 (2026-11-29 17:51: COM6
+        # set by hand to J1 17 deg, the +120 wrist try asked R = 152 and the start stopped): both limits respected
+        for wview in [w for w in (0.0, 120.0, -120.0, 90.0, -90.0) if abs(j4 + w) <= 135.0 and abs(rot + w) + 15.0 <= 135.0]:
             # the suction box may hide the cup from this camera angle: turn it about the cup axis (J4) and sweep again
             wrist = [{"type": "wrist", "dj4": wview}] if wview else []
             frames = {}
