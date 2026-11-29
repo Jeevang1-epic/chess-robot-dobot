@@ -549,3 +549,27 @@ def test_an_arm_that_restarted_mid_game_is_recalibrated_from_where_it_stands(mon
     assert g.arms["left"].home["x_mm"] == 67.5                                  # COM5 did not restart: untouched
     calls.clear(); g.read_uptimes = lambda skip=(): {s: u for s, u in {"right": 560.0, "left": 20140.0}.items() if s not in skip}
     assert g.check_midgame_reboot() is False and calls == []                     # no new restart
+
+
+def test_resume_never_invents_a_robot_move_that_was_not_pending():
+    """2026-11-29 17:28: missed picks knocked the g2 pawn onto g3; the resume took 2.g3 as played while the robot's
+    Nf3 was pending. On the robot's turn only the pending move may be found completed; on the human's any legal move."""
+    from argparse import Namespace
+    from chess_robot_hardware.piece_vision import CLS
+    from chess_robot_hardware.robot_game import start_tags
+    from chess_robot_hardware.untagged_game import tag_colors
+    g = _resume_game(False); g.args = Namespace(mode="human", human_color="black")
+    b0 = chess.Board(); t = g.apply_tags(b0, chess.Move.from_uci("e2e4"), start_tags()); b0.push_uci("e2e4")
+    t = g.apply_tags(b0, chess.Move.from_uci("e7e5"), t)
+    st = {"moves": ["e2e4", "e7e5"], "tags": {str(k): v for k, v in t.items()}, "captured": {"right": [], "left": []}}
+    seen = {sq: int(c) for sq, c in tag_colors(t).items()}; del seen[chess.G2]; seen[chess.G3] = CLS["white"]
+    assert g.resume_match(json_copy(st), seen) is None                       # 2.g3 was never the robot's move
+    st["pending"] = "g2g3"
+    r = g.resume_match(json_copy(st), seen)
+    assert r is not None and r[2].endswith("g2g3")                           # the pending move, completed: accepted
+    b1 = chess.Board(); b1.push_uci("e2e4")                                  # human's turn: any legal move
+    t1 = g.apply_tags(chess.Board(), chess.Move.from_uci("e2e4"), start_tags())
+    st1 = {"moves": ["e2e4"], "tags": {str(k): v for k, v in t1.items()}, "captured": {"right": [], "left": []}}
+    seen1 = {sq: int(c) for sq, c in tag_colors(g.apply_tags(b1, chess.Move.from_uci("e7e5"), t1)).items()}
+    r = g.resume_match(json_copy(st1), seen1)
+    assert r is not None and r[2].endswith("e7e5")

@@ -709,9 +709,10 @@ class Game(Demo):
                 return b2, t2, f"resumed saved game + completed move {mv.uci()}"
         return None
 
-    def save_state(self, board, tags):
+    def save_state(self, board, tags, pending=None):
         STATE_PATH.write_text(json.dumps({"moves": [m.uci() for m in board.move_stack], "fen": board.fen(),
                                           "tags": {str(k): v for k, v in tags.items()}, "captured": self.captured,
+                                          "pending": pending.uci() if pending is not None else None,
                                           "saved": datetime.now().isoformat(timespec="seconds")}, indent=1))
 
     # ---------- move planning ----------
@@ -2198,6 +2199,7 @@ class Game(Demo):
                 if a.plan_only:
                     board.push(mv); tags = new_tags; continue
                 t0 = time.time(); pending = mv; self.typed = None   # an answer typed earlier is not for this move
+                self.save_state(board, tags, pending=mv)            # a resume may find only THIS move completed
                 self.execute(board, mv, legs, tags, ply)
                 errors, on = self.check(self._after(board, mv), new_tags, f"ply{ply:02d}_{mv.uci()}")
                 if errors and human_color is not None:

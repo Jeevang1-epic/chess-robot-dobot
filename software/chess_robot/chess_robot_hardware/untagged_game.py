@@ -163,7 +163,7 @@ class UntaggedGame(Game):
         p0, f0 = self.fill_hidden(placement, tags)
         if self.compare(p0, tags)[0]:
             cands.append((len(f0), 0, None, tags, f0))
-        for i, mv in enumerate(board.legal_moves, 1):
+        for i, mv in enumerate(self.resume_moves(board, st), 1):
             t2 = self.apply_tags(board, mv, tags); p2, f2 = self.fill_hidden(placement, t2)
             if self.compare(p2, t2)[0]:
                 cands.append((len(f2), i, mv, t2, f2))
@@ -195,6 +195,25 @@ class UntaggedGame(Game):
             self.captured[side].extend(cap)
         b2 = board.copy(); b2.push(mv)
         return b2, t2, f"resumed saved game + completed move {mv.uci()}"
+
+    def resume_moves(self, board, st):
+        """Moves that may have been made after the last save. On the robot's turn only the move it was making (saved as
+        "pending") - 2026-11-29 17:28: a pawn knocked onto g3 by missed picks made the resume take 2.g3 as played while
+        the robot's Nf3 was pending. On the human's turn any legal move (made while the program was down)."""
+        a = getattr(self, "args", None)
+        if a is None:                                   # no game settings known: any legal move (as before)
+            return list(board.legal_moves)
+        human = None
+        if a is not None and getattr(a, "mode", "dual") == "human":
+            human = chess.WHITE if getattr(a, "human_color", "black") == "white" else chess.BLACK
+        if human is not None and board.turn == human:
+            return list(board.legal_moves)
+        pend = st.get("pending")
+        try:
+            mv = chess.Move.from_uci(pend) if pend else None
+        except ValueError:
+            mv = None
+        return [mv] if mv is not None and mv in board.legal_moves else []
 
     def load_position(self):
         """Collect mode, new game: the operator has set up the start position (the classifier does not know real pieces
