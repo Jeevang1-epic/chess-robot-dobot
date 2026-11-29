@@ -58,7 +58,7 @@ LEAN_PIECE_H_MM = 55.0       # piece height used for the picture a piece throws 
 LEAN_PIECE_R_MM = 20.0       # half-width of a piece picture (25 mm cube on a round base, with its edge blur)
 HIDDEN_UNCHANGED_MIN = 0.8   # share of the visible rest of a hidden square that must look as before (grey change < 12)
 STATIC_MAX = 2.0             # a square whose image changed less than this since the last confirmed position is "unchanged"
-HUMAN_STILL_S = 0.8          # human move taken after the board was still this long (2026-11-29 demo speed: was 1.5 s)
+HUMAN_STILL_S = 0.5          # human move taken after the board was still this long (2026-11-29 demo speed: was 1.5 s)
 PICK_SURE_THERE = 0.05       # pick check: classifier P(empty) below this = the piece is surely still on its square
 PICK_MEAN_DIFF_MIN = 3.0     # collect mode: piece gone when the square centre's mean grey level change is at least this
                              # (measured 2026-11-21: black pawn lifted off dark c7 5.7; untouched squares 0.4-1.7;
@@ -167,6 +167,17 @@ class UntaggedGame(Game):
             t2 = self.apply_tags(board, mv, tags); p2, f2 = self.fill_hidden(placement, t2)
             if self.compare(p2, t2)[0]:
                 cands.append((len(f2), i, mv, t2, f2))
+        if not cands and getattr(self, "_resume_confirmed", False):
+            # the operator pressed C (board right, camera doubts it): the saved game, or it plus the one legal move that
+            # explains the camera best - never a candidate more than 2 squares off
+            best = []
+            for i, mv in enumerate([None] + list(board.legal_moves)):
+                t2 = tags if mv is None else self.apply_tags(board, mv, tags); p2, f2 = self.fill_hidden(placement, t2)
+                best.append((len(self.compare(p2, t2)[1]), i, mv, t2, f2))
+            best.sort(key=lambda c: (c[0], c[1]))
+            if best and best[0][0] <= 2 and (len(best) < 2 or best[1][0] > best[0][0]):
+                cands = [(0, best[0][1], best[0][2], best[0][3], best[0][4])]
+                self.log("resume_operator_choice", move=best[0][2].uci() if best[0][2] else "saved", wrong=best[0][0])
         if not cands:
             return None
         cands.sort(key=lambda c: (c[0], c[1])); n, _, mv, t2, filled = cands[0]
@@ -229,14 +240,32 @@ class UntaggedGame(Game):
                 if wrong != last:
                     last = wrong; self.log("resume_waiting", squares=wrong[:12])
                     print(f"Board differs from the saved game at {' '.join(wrong[:10])} - set those squares as in the "
-                          f"saved game, hands off (waiting up to {self.RESUME_WAIT_S:.0f} s; -NewGame starts a new game)", flush=True)
+                          f"saved game, hands off. Board right but the camera doubts it? press C in the camera window "
+                          f"(E = stop; waiting up to {self.RESUME_WAIT_S:.0f} s; -NewGame starts a new game)", flush=True)
                     self.show(banner="Set the board as the saved game", banner_color=(0, 140, 255))
                 if time.time() > t_end:
                     return
-                time.sleep(1.5)
+                key = self.window_key(1.5)
+                if key == "e" or getattr(getattr(self, "cam", None), "quit_requested", False):
+                    raise SafetyFault("resume stopped by the operator (E / window closed)")
+                if key == "c":       # operator: the board IS the saved game (camera doubts it) - 2026-11-29 f1 behind e1
+                    self.log("resume_confirmed_by_operator", squares=wrong[:12]); self._resume_confirmed = True
+                    return
         finally:
             if keep is not None:
                 self.captured = keep
+
+    def window_key(self, wait_s):
+        """A key pressed in the camera window within wait_s (e, c, p, n) or None - before the terminal console runs."""
+        import queue
+        t_end = time.time() + wait_s
+        while time.time() < t_end:
+            try:
+                return self.cam.key_cmds.get(timeout=0.1)
+            except (queue.Empty, AttributeError):
+                if not hasattr(getattr(self, "cam", None), "key_cmds"):
+                    time.sleep(0.1)
+        return None
 
     def fill_hidden(self, placement, expected_tags):
         """(placement, filled squares): the camera's placement with the squares it reads empty but which hide behind
@@ -247,6 +276,9 @@ class UntaggedGame(Game):
             seen = CLASSES[out[sq]] if sq in out else "empty"
             if out.get(sq) != cls and self.hiding(sq, exp, seen)[0] >= OCCLUDED_MIN:
                 out[sq] = cls; filled.append(sq)                 # hidden: read empty, or the colour of the pieces hiding it
+        for sq in [q for q in list(out) if q not in exp]:        # an EMPTY square read as the colour of the pieces
+            if self.hiding(sq, exp, CLASSES[out[sq]])[0] >= OCCLUDED_MIN:   # leaning over it (2026-11-29: f1 behind
+                del out[sq]; filled.append(sq)                   # the e1 king read 'white' - the resume never matched)
         return out, filled
 
     def board_from_placement(self, placement, turn):
@@ -349,7 +381,7 @@ class UntaggedGame(Game):
         t0 = time.time(); told = False; prev = self.top_grey(); still_since = None; quiet_since = None
         m = int(MARGIN_SQ * PX_PER_SQ)                     # motion counts over the squares only, not the table margin
         while True:
-            time.sleep(0.25); cur = self.top_grey()
+            time.sleep(0.1); cur = self.top_grey()      # (was 0.25: robot answers sooner)
             moving = float(np.mean(np.abs(cur[m:-m, m:-m].astype(np.int16) - prev[m:-m, m:-m].astype(np.int16)))) > BOARD_STILL_MAX
             prev = cur
             c = self.changes_since_reference()

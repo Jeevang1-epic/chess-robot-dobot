@@ -146,9 +146,16 @@ def choose_move(engine, board, think_s, plan, log, analyst=None):
     """Engine move at its skill level, or the best one the arms can make (plan(board, move) -> (legs, why)).
     A reachable capture that is clearly better (CAPTURE_MARGIN_CP) is always taken: low Stockfish skill levels otherwise often leave free pieces.
     Scores come from the full-strength analyst engine (a skill-limited engine's multipv list is unreliable)."""
-    first = engine.play(board, chess.engine.Limit(time=think_s)).move
-    scored = sorted(((i["pv"][0], i["score"].pov(board.turn).score(mate_score=100000))
-                     for i in (analyst or engine).analyse(board, chess.engine.Limit(time=think_s), multipv=12) if i.get("pv")),
+    lim = chess.engine.Limit(time=think_s)
+    if analyst is not None and analyst is not engine:
+        # two engine processes: search and analysis at the same time (2026-11-29 demo: the robot answered 1 s later)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_play = ex.submit(engine.play, board, lim); f_an = ex.submit(analyst.analyse, board, lim, multipv=12)
+            first, infos = f_play.result().move, f_an.result()
+    else:
+        first = engine.play(board, lim).move; infos = (analyst or engine).analyse(board, lim, multipv=12)
+    scored = sorted(((i["pv"][0], i["score"].pov(board.turn).score(mate_score=100000)) for i in infos if i.get("pv")),
                     key=lambda mv_val: -mv_val[1])
     legs, why = plan(board, first)
     pick = (first, legs) if legs else None; rejected = []
@@ -2169,7 +2176,7 @@ def main() -> int:
     ap.add_argument("--max-plies", type=int, default=400)
     ap.add_argument("--white-skill", type=int, default=8)
     ap.add_argument("--black-skill", type=int, default=3)
-    ap.add_argument("--think-s", type=float, default=0.5)
+    ap.add_argument("--think-s", type=float, default=0.3)    # 2026-11-29 demo: answer fast (search + analysis run together)
     ap.add_argument("--start-moves", default="")
     ap.add_argument("--stockfish", default=None)
     ap.add_argument("--plan-only", action="store_true")

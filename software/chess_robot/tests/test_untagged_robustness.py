@@ -479,3 +479,18 @@ def test_a_picked_source_hidden_by_a_neighbour_does_not_fail_the_move_check():
     g.hiding = lambda sq, expected, seen: (0.0, None)
     assert not g._left_hidden(e, exp, frozenset({chess.F1}))           # nothing hides it: a real piece
     assert not g._left_hidden("f1: expected white, camera sees empty", exp, frozenset({chess.F1}))
+
+
+def test_resume_treats_an_empty_square_hidden_by_a_leaning_piece_as_empty():
+    """2026-11-29 15:16: resume waited 10 min - f1 (empty) behind the e1 king read 'white'."""
+    from chess_robot_hardware.piece_vision import CLS
+    from chess_robot_hardware.robot_game import start_tags
+    g = game(); tags = {k: v for k, v in start_tags().items() if k != chess.F1}
+    g.hiding = lambda sq, expected, seen: (1.0 if sq == chess.F1 and seen == "white" else 0.0, None)
+    from chess_robot_hardware.untagged_game import tag_colors
+    placement = {sq: int(c) for sq, c in tag_colors(tags).items()}; placement[chess.F1] = CLS["white"]
+    out, filled = g.fill_hidden(placement, tags)
+    assert chess.F1 not in out and chess.F1 in filled
+    g.hiding = lambda sq, expected, seen: (0.0, None)                    # nothing leaning over it: a real piece
+    out, filled = g.fill_hidden(placement, tags)
+    assert out[chess.F1] == CLS["white"] and not filled

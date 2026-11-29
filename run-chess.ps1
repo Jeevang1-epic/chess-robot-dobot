@@ -62,7 +62,7 @@ param(
     [ValidateSet("white", "black", "both")]
     [string]$HumanColor = "white",
     [int]$SkillLevel = 10,
-    [double]$ThinkTimeS = 0.5,
+    [double]$ThinkTimeS = 0.3,
     [int]$WhiteSkill = 10,
     [int]$BlackSkill = 10,
     [double]$WhiteThinkS = 0.2,
