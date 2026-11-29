@@ -75,6 +75,15 @@ class SimGame(UntaggedGame):
     def piece_still_at(self, tag, src_xy, dst_xy=None):
         return self.world.name_at(src_xy, 10.0) is not None
 
+    def remember_pick(self, *a, **k):          # the simulator never writes the real calibration file
+        pass
+
+    def remember_correction(self, *a, **k):
+        pass
+
+    def ready_arm(self, side):                 # no Dobot alarms / restarts in the simulator
+        pass
+
 
 def believed_cfg(cfg, side, err):
     """The calibration the game uses: the true one shifted by err = (dx mm, dy mm, dyaw deg)."""

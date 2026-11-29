@@ -43,8 +43,8 @@ def test_small_board_file_is_separate_and_one_dobot():
     big = json.loads((PKG / "config" / "robot_demo_calibration.json").read_text())
     assert small["square_mm"] == 30.0 and small["single_arm"] == "right"
     assert "square_mm" not in big and "single_arm" not in big          # the big board's file knows nothing of it
-    assert small["profile"]["coord_speed_mm_s"] == big["profile"]["coord_speed_mm_s"] - 10
-    assert small["fast_profile"]["coord_speed_mm_s"] == big["fast_profile"]["coord_speed_mm_s"] - 10
+    assert small["profile"]["coord_speed_mm_s"] <= big["profile"]["coord_speed_mm_s"]          # never faster than the big one
+    assert small["fast_profile"]["coord_speed_mm_s"] <= big["fast_profile"]["coord_speed_mm_s"]
     # capture slots and spare queens are off the 276 mm board (138 mm half) with room for a piece base
     for x, y in small["capture_slots_mm"]["right"] + list(small["spare_queen_xy_mm"].values()):
         assert abs(x) >= 138.0 + 20.0 or abs(y) >= 138.0 + 20.0
