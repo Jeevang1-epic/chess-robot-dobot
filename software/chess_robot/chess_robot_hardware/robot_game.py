@@ -633,12 +633,16 @@ class Game(Demo):
             self.log("position", source="start-moves", fen=board.fen()); return board, tags
         if a.new_game:                                  # always a fresh game from the start position
             self.show(title="NEW GAME - set up the start position", lines=["checking all 32 pieces..."])
-            last = None; t0 = time.time(); tuned = False
+            last = None; t0 = time.time(); tuned = False; same_wrong, same_since = None, time.time()
             while True:
                 ok, wrong, hidden = self.compare(self.scan_union(), start_tags())
                 if ok:
                     break
-                if not tuned and time.time() - t0 > 4.0 and hasattr(self, "probs") and len(wrong) <= 16:
+                if wrong != same_wrong:                 # still being set up: the wrong squares change
+                    same_wrong, same_since = wrong, time.time()
+                if not tuned and time.time() - same_since > 8.0 and hasattr(self, "probs") and 3 <= len(wrong) <= 16:
+                    # only when the board is left as it is (2026-11-29 17:32: the exposure was retuned while the
+                    # operator was still putting pieces back) and several squares doubted (1-2 = a misplaced piece)
                     # the start position is known: find the exposure that reads it (a new place / camera angle;
                     # 2026-11-27: black on the new board's very dark squares needed 18 ms instead of 7.8)
                     tuned = True; print(f"Camera unsure about {' '.join(wrong)}: trying other exposures...", flush=True)
@@ -1589,7 +1593,7 @@ class Game(Demo):
         if best is None:
             return
         cur = next((t for t in tried if abs(t[0] - base) < 1.0), None)
-        if cur is not None and best[0][0] >= cur[1]:
+        if cur is not None and best[0][0] > cur[1] - 2:      # a clear gain only (one square = noise / a hand)
             # no exposure reads more squares right than the current one: a piece really is misplaced (2026-11-29: the
             # knight left on f3 moved the tested 6.7 ms to 13.4 ms) - keep the current exposure, change nothing
             self.set_exposure(base); time.sleep(0.8)
