@@ -855,7 +855,7 @@ class Game(Demo):
             self.check_low_clearance(dst_xy, arm.f2b(*vd[0]), vd[1] - place_z, top, label)
 
         def to_source(name):
-            steps = self.lateral(home, out) + self.vertical(hz, tz) + self.lateral_at(arm, out, vs[0] if vs else src, tz) + [{"type": "wait", "s": 0.5}]
+            steps = self.lateral(home, out) + self.vertical(hz, tz) + self.lateral_at(arm, out, vs[0] if vs else src, tz) + [{"type": "wait", "s": 0.3}]   # cup still for the camera (was 0.5)
             if vs:
                 steps += self.vertical(tz, vs[1])
             self.program(side, steps, execute=True, z_floor=min(hz, vs[1]) if vs else None, name=name, fast=True)

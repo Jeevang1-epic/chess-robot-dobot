@@ -58,6 +58,7 @@ LEAN_PIECE_H_MM = 55.0       # piece height used for the picture a piece throws 
 LEAN_PIECE_R_MM = 20.0       # half-width of a piece picture (25 mm cube on a round base, with its edge blur)
 HIDDEN_UNCHANGED_MIN = 0.8   # share of the visible rest of a hidden square that must look as before (grey change < 12)
 STATIC_MAX = 2.0             # a square whose image changed less than this since the last confirmed position is "unchanged"
+HUMAN_STILL_S = 0.8          # human move taken after the board was still this long (2026-11-29 demo speed: was 1.5 s)
 PICK_SURE_THERE = 0.05       # pick check: classifier P(empty) below this = the piece is surely still on its square
 PICK_MEAN_DIFF_MIN = 3.0     # collect mode: piece gone when the square centre's mean grey level change is at least this
                              # (measured 2026-11-21: black pawn lifted off dark c7 5.7; untouched squares 0.4-1.7;
@@ -355,7 +356,7 @@ class UntaggedGame(Game):
             intruders = [] if c is None else [q for q in chess.SQUARES if q not in allowed and c[q] >= INTRUDER_MIN]
             if not moving and not intruders:
                 still_since = still_since or time.time()
-                if time.time() - still_since >= 0.6:
+                if time.time() - still_since >= 0.3:       # 2026-11-29 demo speed: was 0.6
                     if told:
                         self.show(banner=None); self.log("board_clear")
                     return
@@ -757,7 +758,7 @@ class UntaggedGame(Game):
             if key != prev:
                 prev, since = key, time.time()
                 continue
-            if time.time() - since < 1.5:                  # board still for 1.5 s (hand away, piece put down)
+            if time.time() - since < HUMAN_STILL_S:        # board still (hand away, piece put down); two reads agree
                 time.sleep(0.2); continue
             if info["status"] == "ok" and mv is None:      # nothing moved (or the position was restored)
                 if illegal:

@@ -59,9 +59,9 @@ RATIO_PCT = 25.0
 # Hard caps for program-level speed/step overrides (defaults above stay the conservative values).
 CAP_VERTICAL_STEP_MM = 70.0     # one move from travel height to the pick (was 50 = two moves with a stop between)
 CAP_LATERAL_MM = 150.0
-CAP_COORD_SPEED_MM_S = 400.0    # 2026-11-27: moves of 5-12 cm are acceleration-limited (they never reach 200 mm/s);
-CAP_COORD_ACCEL_MM_S2 = 800.0   # the Magician's joints top out at 320 deg/s. Raised in steps, watched with the camera
-CAP_JOINT_SPEED_DEG_S = 240.0   # cup check (lost motor steps show as drift) and the pick checks (dropped pieces)
+CAP_COORD_SPEED_MM_S = 400.0    # 2026-11-29: accel 1000, joints 300 (Magician max ~320 deg/s; above it steps are lost). 2026-11-27: moves of 5-12 cm are acceleration-limited (they never reach 200 mm/s);
+CAP_COORD_ACCEL_MM_S2 = 1000.0  # the Magician's joints top out at 320 deg/s. Raised in steps, watched with the camera
+CAP_JOINT_SPEED_DEG_S = 300.0   # cup check (lost motor steps show as drift) and the pick checks (dropped pieces)
 CAP_RATIO_PCT = 100.0
 # Dobot SetEndEffectorGripper(enable, grip): enable=1 drives the pump, grip=1 closes the fingers, enable=0 = pump off.
 GRIPPER_PARAMS = {"open": (1, 0), "close": (1, 1), "off": (0, 0)}
