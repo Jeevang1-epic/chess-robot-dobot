@@ -53,6 +53,7 @@ def sim():
     g.vision = SimpleNamespace(grab=lambda: None, project=lambda *a: (0, 0), cup=lambda *a, **k: None)
     g.miss = False
     g.piece_still_at = lambda tag, xy, dst_xy=None: g.miss
+    g.remember_pick = g.remember_correction = lambda *a, **k: None   # never write the real calibration file
     for side in ("right", "left"):
         g.arms[side].home = pose(*PARK[side])
 

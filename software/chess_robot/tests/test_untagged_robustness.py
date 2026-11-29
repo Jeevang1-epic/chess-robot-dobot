@@ -629,3 +629,21 @@ def test_a_still_change_far_from_the_move_does_not_hold_the_robot(monkeypatch):
     from chess_robot_hardware.safety import SafetyFault
     with pytest.raises(SafetyFault):
         g.wait_board_clear(g._move_sq, expected=np.zeros(64, int))
+
+
+def test_successful_picks_teach_the_offset_near_their_square(monkeypatch):
+    """2026-11-29 evening: c1 / d4 picks took 4 tries, each caught by the same sideways retry. The next pick near there
+    starts with the offset that worked; far away nothing changes; a new calibration starts learning again."""
+    from types import SimpleNamespace
+    import chess_robot_hardware.robot_game as rg
+    from chess_robot_hardware.piece_vision import square_xy as sxy
+    monkeypatch.setattr(rg, "CFG_PATH", type("P", (), {"read_text": lambda self: "{}", "write_text": lambda self, s: None})())
+    g = rg.Game.__new__(rg.Game); g.log = lambda *a, **k: None; g.cfg = {}
+    g.arms = {"right": SimpleNamespace(c={"name": "COM6", "axis": [-14.5, -302.5], "yaw": 71.07})}
+    assert g.learned_correction("right", sxy(chess.C1)) is None
+    g.remember_pick("right", sxy(chess.C1), np.array([2.0, -3.4]))
+    g.remember_pick("right", sxy(chess.B1), np.array([1.6, -3.0]))
+    assert np.allclose(g.learned_correction("right", sxy(chess.C2)), [1.8, -3.2])          # near: steered
+    assert g.learned_correction("right", sxy(chess.H4)) is None                            # far: untouched
+    g.arms["right"].c["yaw"] = 75.0
+    assert g.learned_correction("right", sxy(chess.C2)) is None                            # recalibrated: relearn

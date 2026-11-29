@@ -919,6 +919,10 @@ class Game(Demo):
                          note="larger than the limit: treated as a wrong detection; run -CalibrateBoard if this repeats")
                 corr = np.zeros(2); cup = None
         corr, vision_corr = self.steady_correction(side, corr if cup is not None else None, eff.hover_correction and not vs)
+        if vision_corr is None:                            # no trusted camera reading: what worked near here before
+            learned = self.learned_correction(side, src_xy)
+            if learned is not None:
+                corr = learned; self.log("pick_learned_correction", arm=arm.c["name"], mm=corr.round(2).tolist())
         if vision_corr is None and np.any(corr):          # the usual correction must not take the arm past a limit
             zs = (tz, pick_z, retry_z - PICK_EXTRA_RETRY_MM, place_z)
             if not all(arm._ik_ok(p, zz) for p in (src + corr, dst + corr) for zz in zs):
@@ -971,6 +975,7 @@ class Game(Demo):
         place_z = pz
         if attempt == 0 and vision_corr is not None:
             self.remember_correction(side, vision_corr)       # a first-try pick with it: a good camera correction
+        self.remember_pick(side, src_xy, corr + shift)       # where the cup really had to go near this square
         self.log("transfer", arm=arm.c["name"], tag=tag, hover_correction_mm=corr.round(2).tolist(), pick_z=round(z, 2),
                  pick_shift_mm=[round(float(v), 1) for v in shift], tries=attempt + 1,
                  place_z=round(place_z, 2),
@@ -1073,6 +1078,35 @@ class Game(Demo):
             self.log("hover_correction_outlier", arm=name, seen=vision.round(2).tolist(), used=typical.round(2).tolist())
             return typical, None
         return vision, vision
+
+    PICK_LEARN_RADIUS_MM = 80.0          # successful picks this close to a square steer its first try
+    PICK_LEARN_KEEP = 40
+
+    def _pick_store(self, side):
+        c = self.arms[side].c; key = [round(float(v), 1) for v in c["axis"]] + [round(float(c["yaw"]), 2)]
+        st = self.cfg.setdefault("pick_learned", {}).get(side)
+        if not st or st.get("calibration") != key:                # a new calibration: start learning again
+            st = {"calibration": key, "pts": []}; self.cfg["pick_learned"][side] = st
+        return st
+
+    def learned_correction(self, side, xy):
+        """Median of the flange offsets that picked successfully within PICK_LEARN_RADIUS_MM of this square, or None.
+        2026-11-29 evening: after a 2-of-3 sweep COM6 was ~4 mm off on its a-file side; c1 / d4 took 4 tries each,
+        always caught by the same sideways retry - the next pick there starts with that offset."""
+        pts = [q for q in self._pick_store(side)["pts"] if math.hypot(q[0] - xy[0], q[1] - xy[1]) <= self.PICK_LEARN_RADIUS_MM]
+        if not pts:
+            return None
+        return np.median(np.array([[q[2], q[3]] for q in pts], float), axis=0)
+
+    def remember_pick(self, side, xy, offset):
+        st = self._pick_store(side)
+        st["pts"] = (st["pts"] + [[round(float(xy[0]), 1), round(float(xy[1]), 1), round(float(offset[0]), 2),
+                                   round(float(offset[1]), 2)]])[-self.PICK_LEARN_KEEP:]
+        try:
+            disk = json.loads(CFG_PATH.read_text()); disk.setdefault("pick_learned", {})[side] = st
+            CFG_PATH.write_text(json.dumps(disk, indent=2))
+        except Exception as exc:                                  # never stop a game for this
+            self.log("pick_learned_not_saved", reason=str(exc))
 
     def remember_correction(self, side, corr):
         st = self._hover_store(side)
