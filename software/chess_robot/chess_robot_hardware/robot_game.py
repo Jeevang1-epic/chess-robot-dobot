@@ -863,6 +863,12 @@ class Game(Demo):
             if np.linalg.norm(corr) > self.cfg["limits"]["max_hover_correction_mm"]:
                 self.log("hover_correction_ignored", arm=arm.c["name"], mm=round(float(np.linalg.norm(corr)), 1),
                          note="larger than the limit: treated as a wrong detection; run -CalibrateBoard if this repeats")
+                corr = np.zeros(2); cup = None
+        corr, vision_corr = self.steady_correction(side, corr if cup is not None else None, eff.hover_correction and not vs)
+        if vision_corr is None and np.any(corr):          # the usual correction must not take the arm past a limit
+            zs = (tz, pick_z, retry_z - PICK_EXTRA_RETRY_MM, place_z)
+            if not all(arm._ik_ok(p, zz) for p in (src + corr, dst + corr) for zz in zs):
+                self.log("hover_correction_usual_skipped", arm=arm.c["name"], note="corrected point near a joint limit")
                 corr = np.zeros(2)
         src_c, dst_c = src + corr, dst + corr
         # pick and place in one go (no pull-back to look at the source); the pick is checked from the home pose, where
@@ -909,6 +915,8 @@ class Game(Demo):
             raise SafetyFault(f"pick failed ({label}, tag {tag}) after {len(tries)} tries (deeper and {PICK_SHIFT_MM:.0f} mm to "
                               "each side): the piece is still on its square")
         place_z = pz
+        if attempt == 0 and vision_corr is not None:
+            self.remember_correction(side, vision_corr)       # a first-try pick with it: a good camera correction
         self.log("transfer", arm=arm.c["name"], tag=tag, hover_correction_mm=corr.round(2).tolist(), pick_z=round(z, 2),
                  pick_shift_mm=[round(float(v), 1) for v in shift], tries=attempt + 1,
                  place_z=round(place_z, 2),
@@ -969,6 +977,48 @@ class Game(Demo):
         if lift_mm < need:
             raise SafetyFault(f"{label}: near the base the piece can only be carried {lift_mm:.0f} mm high, the way out needs "
                               f"{need:.0f} mm")
+
+    # ---------- steady hover correction ----------
+    HOVER_OUTLIER_MM = 5.0       # a camera correction this far from the arm's usual one is a wrong cup detection
+    HOVER_HISTORY = 9
+
+    def _hover_store(self, side):
+        """The arm's recent good corrections (config "hover_typical"), valid only for its current calibration."""
+        c = self.arms[side].c; key = [round(float(v), 1) for v in c["axis"]] + [round(float(c["yaw"]), 2)]
+        st = self.cfg.setdefault("hover_typical", {}).get(side)
+        if not st or st.get("calibration") != key:
+            st = {"calibration": key, "mm": []}; self.cfg["hover_typical"][side] = st
+        return st
+
+    def steady_correction(self, side, vision, enabled=True):
+        """(correction to use, camera correction to remember or None). 2026-11-29 game: COM6's corrections were
+        +2/-6 mm on every pick, then the cup finder took the dark knight body on d4 for the cup (-1.8/+7.8): the pick
+        went 14 mm beside the knight, 6 times. A camera correction far from the usual one, or none at all, gives
+        way to the usual one (median of the last first-try picks)."""
+        if not enabled:
+            return (np.zeros(2) if vision is None else np.asarray(vision, float)), None
+        hist = [np.asarray(v, float) for v in self._hover_store(side)["mm"]]
+        typical = np.median(np.array(hist), axis=0) if len(hist) >= 3 else None
+        name = self.arms[side].c["name"]
+        if vision is None:
+            if typical is not None:
+                self.log("hover_correction_usual", arm=name, mm=typical.round(2).tolist(), note="cup not found")
+                return typical, None
+            return np.zeros(2), None
+        vision = np.asarray(vision, float)
+        if typical is not None and np.linalg.norm(vision - typical) > self.HOVER_OUTLIER_MM:
+            self.log("hover_correction_outlier", arm=name, seen=vision.round(2).tolist(), used=typical.round(2).tolist())
+            return typical, None
+        return vision, vision
+
+    def remember_correction(self, side, corr):
+        st = self._hover_store(side)
+        st["mm"] = (st["mm"] + [[round(float(v), 2) for v in corr]])[-self.HOVER_HISTORY:]
+        try:
+            disk = json.loads(CFG_PATH.read_text()); disk.setdefault("hover_typical", {})[side] = st
+            CFG_PATH.write_text(json.dumps(disk, indent=2))
+        except Exception as exc:                                  # never stop a game for this
+            self.log("hover_typical_not_saved", reason=str(exc))
 
     def piece_still_at(self, tag, src_xy, dst_xy=None):
         """After a pick: is the piece still standing at its source (pick missed)?"""
@@ -1522,6 +1572,14 @@ class Game(Demo):
             if best is None or (wrong, -weakest) < best[0]:
                 best = ((wrong, -weakest), us)
         if best is None:
+            return
+        cur = next((t for t in tried if abs(t[0] - base) < 1.0), None)
+        if cur is not None and best[0][0] >= cur[1]:
+            # no exposure reads more squares right than the current one: a piece really is misplaced (2026-11-29: the
+            # knight left on f3 moved the tested 6.7 ms to 13.4 ms) - keep the current exposure, change nothing
+            self.set_exposure(base); time.sleep(0.8)
+            self.log("exposure_by_pieces", tried=tried, chosen=round(base), note="kept: no exposure reads better")
+            print(f"  Exposure kept at {base / 1000:.1f} ms (no other exposure reads the board better)", flush=True)
             return
         us = best[1]; self.set_exposure(us); time.sleep(0.8)
         self.cfg["camera_exposure_us"] = round(us); CFG_PATH.write_text(json.dumps(self.cfg, indent=2))

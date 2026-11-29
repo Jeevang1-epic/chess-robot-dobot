@@ -443,3 +443,23 @@ def test_a_made_pick_with_a_hidden_source_is_not_repeated():
     assert g.piece_still_at(114, sxy(chess.G1), dst_xy=sxy(chess.F3)) is True
     ch[chess.F3] = 30.0; ch[chess.G1] = 4.65                            # only nudged
     assert g.piece_still_at(114, sxy(chess.G1), dst_xy=sxy(chess.F3)) is True
+
+
+def test_a_wrong_cup_detection_gives_way_to_the_usual_correction():
+    """2026-11-29 game: COM6 corrections +2/-6 mm on every pick, then the cup finder took the dark knight on d4 for the
+    cup (-1.8/+7.8) and the capture missed 6 times. Far from the usual one -> the usual one; none found -> usual."""
+    import json as _json
+    from types import SimpleNamespace
+    import chess_robot_hardware.robot_game as rg
+    g = rg.Game.__new__(rg.Game); g.logs = []; g.log = lambda kind, **kw: g.logs.append(kind)
+    g.cfg = {}; g.arms = {"right": SimpleNamespace(c={"name": "COM6", "axis": [-10.75, -301.8], "yaw": 88.37})}
+    assert np.allclose(g.steady_correction("right", [3.0, 4.0])[0], [3.0, 4.0])            # no history yet: as seen
+    assert np.allclose(g.steady_correction("right", None)[0], [0.0, 0.0])
+    g._hover_store("right")["mm"] = [[2.07, -6.57], [4.97, -5.12], [2.32, -6.23], [1.7, -6.4], [-0.92, -5.99]]
+    used, keep = g.steady_correction("right", [-1.76, 7.8])
+    assert np.allclose(used, [2.07, -6.23]) and keep is None and "hover_correction_outlier" in g.logs
+    used, keep = g.steady_correction("right", [3.0, -5.0])                                    # a normal reading
+    assert np.allclose(used, [3.0, -5.0]) and np.allclose(keep, [3.0, -5.0])
+    assert np.allclose(g.steady_correction("right", None)[0], [2.07, -6.23])                 # cup not found
+    g.arms["right"].c["yaw"] = 90.0                                                           # recalibrated: history void
+    assert np.allclose(g.steady_correction("right", None)[0], [0.0, 0.0])
