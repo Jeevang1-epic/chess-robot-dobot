@@ -42,6 +42,7 @@ class LiveCamera(threading.Thread):
         self.status = {"title": "", "lines": [], "banner": None, "banner_color": (0, 0, 255), "highlight": []}
         self.geometry = Vision(cfg, open_camera=False)   # projection only
         self.error = None
+        self.aux = None                                  # optional extra cameras (aux_cameras.py)
 
     # ---------- thread ----------
     def run(self):
@@ -122,6 +123,9 @@ class LiveCamera(threading.Thread):
         raise SafetyFault("camera returned no frame (re-plug the camera USB cable / close the MVS viewer)")
 
     def release(self):
+        aux = getattr(self, "aux", None)
+        if aux is not None:
+            aux.stop()
         self.stop_flag = True
         self.join(timeout=5.0)
 
@@ -152,6 +156,13 @@ class LiveCamera(threading.Thread):
             cv2.rectangle(disp, (x0 - 16, DISPLAY_H - 90), (x0 + tw + 16, DISPLAY_H - 90 + th + 30), st.get("banner_color", (0, 0, 255)), -1)
             cv2.putText(disp, st["banner"], (x0, DISPLAY_H - 90 + th + 14), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3, cv2.LINE_AA)
         cv2.putText(disp, time.strftime("%H:%M:%S"), (DISPLAY_W - 130, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+        aux = getattr(self, "aux", None)
+        if aux is not None:
+            try:
+                from .aux_cameras import paste_thumbnails
+                disp = paste_thumbnails(disp, aux.thumbnails())
+            except Exception:                                   # noqa: BLE001 - never stop the window for these
+                pass
         cv2.putText(disp, "P pause  C continue  N new  E end  Up/Down brightness", (DISPLAY_W - 560, DISPLAY_H - 14),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
         return disp

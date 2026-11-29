@@ -2123,6 +2123,18 @@ class Game(Demo):
         from .live_view import LiveCamera, LiveVision
         self.cam = LiveCamera(self.cfg, self.run_dir, show_window=not a.no_window, record=not a.plan_only)
         self.cam.start()
+        if not a.plan_only and not getattr(a, "no_aux_cams", False) and not any(
+                getattr(a, k, None) for k in ("setup", "teach", "pick_test", "reach_check")):
+            # extra cameras (laptop / phone / USB): shown + recorded only, never waited for (opened in their own thread,
+            # after the pole camera so they can never take it)
+            try:
+                from .aux_cameras import AuxCameras
+                ac = self.cfg.get("aux_cameras") or {}
+                self.cam.aux = AuxCameras(self.run_dir, indices=ac.get("indices", (0, 1, 2, 3)), urls=ac.get("urls", ()),
+                                          fps=float(ac.get("fps", 5.0)), log=self.log)
+                self.cam.aux.start()
+            except Exception as exc:                          # never stop a game for an extra camera
+                self.log("aux_cameras_failed", reason=str(exc))
         self.vision = LiveVision(self.cfg, self.cam)
         self.vision.tag_h = dict(self.tag_top)          # real pieces: each tag at its piece's height (empty for cubes)
         self.show(title="Chess Robot - starting", lines=["checking arms and board..."])
@@ -2400,6 +2412,7 @@ def main() -> int:
     ap.add_argument("--robot-skill", type=int, default=8, help="human mode: robot Stockfish skill 0-20")
     ap.add_argument("--guide", action="store_true", help="human mode: show the suggested move for the human (off by default)")
     ap.add_argument("--no-window", action="store_true", help="no live camera window (video is still recorded)")
+    ap.add_argument("--no-aux-cams", action="store_true", help="do not look for extra cameras (laptop / phone / USB)")
     ap.add_argument("--max-plies", type=int, default=400)
     ap.add_argument("--white-skill", type=int, default=8)
     ap.add_argument("--black-skill", type=int, default=3)

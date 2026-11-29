@@ -662,3 +662,16 @@ def test_the_offset_retries_keep_finding_is_used_everywhere(monkeypatch):
     assert g.learned_correction("right", sxy(chess.H4)) is None                 # one retry: not yet
     g.remember_pick("right", sxy(chess.F4), np.array([0.4, -4.0]), retried=True)
     assert np.allclose(g.learned_correction("right", sxy(chess.H1)), [1.2, -3.7])        # far from both
+
+
+def test_extra_cameras_never_hold_up_the_game(tmp_path):
+    """Optional laptop / phone / USB cameras: a missing one is skipped at once, thumbnails go down the right edge."""
+    import time as _t
+    from chess_robot_hardware.aux_cameras import AuxCameras, paste_thumbnails, THUMB_WH
+    a = AuxCameras(tmp_path, indices=(), urls=("http://127.0.0.1:9/none",)); t0 = _t.time(); a.start()
+    assert _t.time() - t0 < 1.0                                     # opening runs in its own thread: the game goes on
+    a.stop_flag = True; a.join(30)
+    assert a.names == [] and a.thumbnails() == []
+    disp = np.zeros((972, 1296, 3), np.uint8); th = np.full((THUMB_WH[1], THUMB_WH[0], 3), 200, np.uint8)
+    out = paste_thumbnails(disp, [th, th])
+    assert out[60, 1200].sum() > 0 and out[60, 100].sum() == 0
