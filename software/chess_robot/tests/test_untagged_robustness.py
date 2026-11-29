@@ -441,7 +441,9 @@ def test_a_made_pick_with_a_hidden_source_is_not_repeated():
     assert "pick_check_source_hidden" in g.logs
     ch[chess.F3] = 1.0                                                  # nothing arrived: the pick missed
     assert g.piece_still_at(114, sxy(chess.G1), dst_xy=sxy(chess.F3)) is True
-    ch[chess.F3] = 30.0; ch[chess.G1] = 4.65                            # only nudged
+    ch[chess.F3] = 30.0; ch[chess.G1] = 5.2                             # 14:56: Bf1-c4 made, king leaning over f1
+    assert g.piece_still_at(114, sxy(chess.G1), dst_xy=sxy(chess.F3)) is False
+    ch[chess.F3] = 1.0; ch[chess.G1] = 4.65                             # only nudged, nothing arrived
     assert g.piece_still_at(114, sxy(chess.G1), dst_xy=sxy(chess.F3)) is True
 
 

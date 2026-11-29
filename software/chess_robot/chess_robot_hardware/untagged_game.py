@@ -58,7 +58,6 @@ LEAN_PIECE_H_MM = 55.0       # piece height used for the picture a piece throws 
 LEAN_PIECE_R_MM = 20.0       # half-width of a piece picture (25 mm cube on a round base, with its edge blur)
 HIDDEN_UNCHANGED_MIN = 0.8   # share of the visible rest of a hidden square that must look as before (grey change < 12)
 STATIC_MAX = 2.0             # a square whose image changed less than this since the last confirmed position is "unchanged"
-PICK_GONE_CHANGE = 10.0      # pick check: source changed this much (nudge 3.6-4.7, real pick 15-60) -> may be picked
 PICK_SURE_THERE = 0.05       # pick check: classifier P(empty) below this = the piece is surely still on its square
 PICK_MEAN_DIFF_MIN = 3.0     # collect mode: piece gone when the square centre's mean grey level change is at least this
                              # (measured 2026-11-21: black pawn lifted off dark c7 5.7; untouched squares 0.4-1.7;
@@ -635,7 +634,9 @@ class UntaggedGame(Game):
             # 2026-11-29 pick test, side camera: Ng1-f3 and h2-h4 were made at the first try, but the neighbour leaning
             # over the empty source (f1 bishop over g1, g2 pawn over h2) kept the classifier at "there"; the arm then
             # went 5 more times. A large change of the source AND a piece arriving at the target = it was picked.
-            if frac >= PICK_GONE_CHANGE and self.arrived_at(dst_xy, now):
+            # 14:56 game: Bf1 went to c4 at the first try, the king on e1 leaning over f1 kept it "there" (change 5.2 <
+            # 10): a piece arriving at the target is the proof - only the picked piece can arrive there
+            if frac >= PICK_MEAN_DIFF_MIN and self.arrived_at(dst_xy, now):
                 self.log("pick_check_source_hidden", square=chess.square_name(sq), mean_change=round(frac, 2),
                          note="classifier still sees a piece (neighbour leaning over it) but the piece arrived at the target")
                 return False
@@ -646,14 +647,16 @@ class UntaggedGame(Game):
         return p_empty < 0.5 and frac < PICK_MEAN_DIFF_MIN
 
     def arrived_at(self, dst_xy, now):
-        """After a transfer: did the target square change like a piece put down there? Off the board (capture slot):
-        the camera cannot judge, True."""
+        """After a transfer: did the target square change like a piece put down there? Unknown target or off the board
+        (capture slot): no proof, False (the robot tries again as before)."""
         if dst_xy is None or max(abs(float(v)) for v in dst_xy) > 4 * SQ_MM:
-            return True
+            return False
         if now is None or self._before is None:
             return False
         dq = min(chess.SQUARES, key=lambda s: float(np.hypot(*(np.asarray(square_xy(s)) - np.asarray(dst_xy)))))
-        return self.square_changed(dq, self._before, now) >= ARRIVAL_CHANGE_MIN
+        ch = self.square_changed(dq, self._before, now)
+        self.log("pick_check_target", square=chess.square_name(dq), mean_change=round(ch, 2))
+        return ch >= ARRIVAL_CHANGE_MIN
 
     def execute(self, board, move, legs, tags, ply):
         self._board_now = board                                # the near-base clearance check needs the position
