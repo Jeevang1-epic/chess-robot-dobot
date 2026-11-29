@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 from .dobot_adapter import (
+    CMD_CLEAR_ALL_ALARMS_STATE,
     CMD_GET_DEVICE_SN,
     CMD_SET_END_EFFECTOR_GRIPPER,
     CMD_SET_END_EFFECTOR_SUCTION_CUP,
@@ -329,6 +330,35 @@ def run(args) -> dict:
         out = Path(args.output)
         out.mkdir(parents=True, exist_ok=True)
         (out / "result.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+        if getattr(raw, "is_open", False):
+            raw.close()
+
+
+
+def clear_alarms(side, port=None, expected_bias=(0.0, 0.0, 0.0)) -> dict:
+    """Clear latched controller alarms of one arm (no motion). 2026-11-29: the parked COM6 was pushed by hand into
+    its parallelogram limit; alarm 73 stayed latched and every resume paused again. Returns the alarms before / after
+    and the pose; the caller decides what to do when an alarm comes straight back (arm still at the limit)."""
+    port = port or ("COM5" if side == "left" else "COM6")
+    verify_dobot_port_serial(port, expected_serial=DOBOT_ARM_USB_SERIALS[side])
+    raw = open_dobot_serial_no_reset(port)
+    try:
+        lim0 = controller_frame_limits(float(expected_bias[0]), float(expected_bias[2]))
+        transport = DobotUSBTransport(raw, lim0, allow_writes=True, mode="hardware",
+                                      commissioning_checklist=_single_step_checklist())
+        _, _, sn_raw = transport._transact(CMD_GET_DEVICE_SN, rw=False, is_queued=False)
+        sn = sn_raw.rstrip(b"\x00").decode("ascii", errors="replace")
+        if sn != DOBOT_ARM_EEPROM_DEVICE_SN[side]:
+            raise SafetyFault(f"EEPROM SN {sn!r} != expected for {side}")
+        before = transport.read_alarms_raw()
+        if before.has_alarm:
+            transport._transact(CMD_CLEAR_ALL_ALARMS_STATE, rw=True, is_queued=False)
+            time.sleep(0.3)
+        after = transport.read_alarms_raw()
+        pose = transport.read_pose_raw()
+        return {"before": list(before.active_indices), "after": list(after.active_indices),
+                "after_text": list(after.descriptions), "pose": _pose_dict(pose)}
+    finally:
         if getattr(raw, "is_open", False):
             raw.close()
 

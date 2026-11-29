@@ -494,3 +494,58 @@ def test_resume_treats_an_empty_square_hidden_by_a_leaning_piece_as_empty():
     g.hiding = lambda sq, expected, seen: (0.0, None)                    # nothing leaning over it: a real piece
     out, filled = g.fill_hidden(placement, tags)
     assert out[chess.F1] == CLS["white"] and not filled
+
+
+def test_a_latched_alarm_is_cleared_and_a_pushed_arm_goes_home_before_a_move(monkeypatch):
+    """2026-11-29 17:13: COM6 pushed by hand while parked -> alarm 73 latched, every resume paused; then the move started
+    0.8 mm low and hit the Z floor. Now: alarm cleared, arm back to the park pose; an alarm that comes back stops."""
+    from types import SimpleNamespace
+    import pytest
+    import chess_robot_hardware.robot_game as rg
+    import chess_robot_hardware.guarded_motion as gm
+    from chess_robot_hardware.safety import SafetyFault
+    g = rg.Game.__new__(rg.Game); g.logs = []; g.log = lambda kind, **kw: g.logs.append(kind)
+    home = {"x_mm": 67.5, "y_mm": -10.6, "z_mm": -1.3}
+    g.arms = {"right": SimpleNamespace(c={"name": "COM6"}, home=home)}
+    g.travel_z = lambda arm: 20.0; g.effector = SimpleNamespace(off=lambda: []); g.vertical = lambda a, b: []
+    st = {"alarm": True, "pose": {"x_mm": 76.7, "y_mm": 6.4, "z_mm": -2.1}}; moved = []
+    def program(side, steps, execute=False, name="", **kw):
+        if st["alarm"]:
+            raise SafetyFault("Active Dobot hardware alarms (73,): ('Parallelogram negative limit alarm',)")
+        if execute:
+            moved.append(name)
+        return {"start_pose": st["pose"]}
+    g.program = program
+    g.come_home = lambda side, at, z, name: (moved.append(name), st.update(pose=dict(home)))
+    def clear(side, port=None):
+        st["alarm"] = False; return {"before": [73], "after": [], "after_text": [], "pose": st["pose"]}
+    monkeypatch.setattr(gm, "clear_alarms", clear)
+    g.ready_arm("right")
+    assert "alarm_cleared" in g.logs and "arm_recovered_home" in g.logs and moved == ["recover_lift", "recover_home"]
+    moved.clear(); g.ready_arm("right"); assert moved == []                    # parked: nothing to do
+    st["alarm"] = True
+    monkeypatch.setattr(gm, "clear_alarms", lambda side, port=None: {"before": [73], "after": [73],
+                                                                     "after_text": ["Parallelogram negative limit alarm"], "pose": {}})
+    with pytest.raises(SafetyFault, match="unlock button"):
+        g.ready_arm("right")
+
+
+def test_an_arm_that_restarted_mid_game_is_recalibrated_from_where_it_stands(monkeypatch):
+    """2026-11-29 17:13: COM6 restarted mid-game (uptime 540 s vs 5.5 h): J1 zero moved 13.6 deg, alarm 73, recovery
+    drove it to the OLD park coordinates, picks missed. Now: alarm cleared, present pose = park, camera recalibration."""
+    from types import SimpleNamespace
+    import chess_robot_hardware.robot_game as rg
+    import chess_robot_hardware.guarded_motion as gm
+    g = rg.Game.__new__(rg.Game); g.logs = []; g.log = lambda kind, **kw: g.logs.append(kind); g.show = lambda **kw: None
+    g.disabled = set(); g._uptimes = {"right": 19546.0, "left": 19533.0}
+    g.arms = {s: SimpleNamespace(c={"name": n}, home={"x_mm": 67.5, "y_mm": -10.6, "z_mm": -1.3}) for s, n in (("right", "COM6"), ("left", "COM5"))}
+    g.read_uptimes = lambda skip=(): {s: u for s, u in {"right": 540.0, "left": 20117.0}.items() if s not in skip}
+    new_pose = {"x_mm": 76.7, "y_mm": 6.4, "z_mm": -2.1}
+    g.program = lambda side, steps, execute=False, name="", **kw: {"start_pose": new_pose}
+    calls = []; g.recalibrate = lambda side, up, rebooted: calls.append((side, up, rebooted))
+    monkeypatch.setattr(gm, "clear_alarms", lambda side, port=None: {"before": [73], "after": [], "after_text": [], "pose": new_pose})
+    assert g.check_midgame_reboot() is True
+    assert calls == [("right", 540.0, True)] and g.arms["right"].home == new_pose and "midgame_reboot" in g.logs
+    assert g.arms["left"].home["x_mm"] == 67.5                                  # COM5 did not restart: untouched
+    calls.clear(); g.read_uptimes = lambda skip=(): {s: u for s, u in {"right": 560.0, "left": 20140.0}.items() if s not in skip}
+    assert g.check_midgame_reboot() is False and calls == []                     # no new restart

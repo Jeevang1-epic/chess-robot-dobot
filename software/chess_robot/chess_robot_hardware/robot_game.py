@@ -37,6 +37,7 @@ from .robot_demo import (BOARD_IS_DEFAULT, BOARD_NAME, CFG_PATH, PORT, SQUARE_MM
 from .safety import SafetyFault
 
 OTHER = {"right": "left", "left": "right"}
+HOME_TOL_MM = 0.5            # park pose check before a move (0.8 mm low hit the Z floor; a verified park is < 0.1)
 CONFIRM_WORDS = ("ok", "yes", "y", "done")
 
 
@@ -842,6 +843,7 @@ class Game(Demo):
 
     # ---------- execution ----------
     def transfer(self, side, src_xy, dst_xy, tag, label):
+        self.ready_arm(side)                          # parked exactly where every relative move starts, no alarm
         eff = self.effector; arm = self.arms[side]
         top = self.tag_top.get(tag, float(self.cfg["cube_top_mm"]))
         tz = self.travel_z_for(top, self.travel_z(arm)); H = tz + eff.height_offset
@@ -1733,11 +1735,72 @@ class Game(Demo):
         res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="recover_read")
         p = res["start_pose"]; cur = np.array([p["x_mm"], p["y_mm"]]); z = p["z_mm"]
         home = np.array([arm.home["x_mm"], arm.home["y_mm"]]); hz = arm.home["z_mm"]
-        if np.linalg.norm(cur - home) < 1.0 and abs(z - hz) < 1.0:
+        if np.linalg.norm(cur - home) < HOME_TOL_MM and abs(z - hz) < HOME_TOL_MM:
             return
         self.program(side, self.effector.off() + (self.vertical(z, tz) if z < tz else []), execute=True, name="recover_lift", fast=True)
         self.come_home(side, cur, max(z, tz), "recover_home")
-        self.log("arm_recovered_home", arm=arm.c["name"])
+        self.log("arm_recovered_home", arm=arm.c["name"], was=[round(float(v), 1) for v in (*cur, z)])
+
+    def check_midgame_reboot(self, only=None):
+        """True when an arm restarted during the game and was recalibrated. 2026-11-29 17:13: COM6 restarted mid-game
+        (uptime 540 s against 5.5 h): its J1 zero moved 13.6 deg, alarm 73 latched, the recovery drove it to the OLD
+        park coordinates and every pick missed. Now: alarm cleared, the arm's present place taken as its park pose (it
+        did not move, its angle zero did), camera J1 sweep as at a start after a power cycle."""
+        last = getattr(self, "_uptimes", None)
+        if not last:
+            return False
+        sides = [s for s in ((only,) if only else ("right", "left")) if s not in self.disabled and s in last]
+        try:
+            ups = self.read_uptimes(skip=[s for s in ("right", "left") if s not in sides])
+        except Exception as exc:                                   # never stop a move for this check
+            self.log("uptime_read_failed", reason=str(exc)); return False
+        done = False
+        for side, up in ups.items():
+            prev = last.get(side); self._uptimes[side] = up
+            if prev is None or up >= prev - 5.0:
+                continue
+            from .guarded_motion import clear_alarms
+            name = self.arms[side].c["name"]
+            print(f"\n{name} RESTARTED during the game (power or USB glitch): clearing its alarm and re-calibrating it "
+                  "with the camera (it turns a little at its park place) - hands off", flush=True)
+            self.log("midgame_reboot", arm=name, uptime_s=round(up), before_s=round(prev))
+            self.show(title=f"{name} restarted - re-calibrating", banner="ROBOT MOVING - hands off the board",
+                      banner_color=(0, 120, 255))
+            r = clear_alarms(side, port=PORT[side])
+            self.log("alarm_cleared", arm=name, before=r["before"], after=r["after"], pose=r["pose"])
+            if r["after"]:
+                raise SafetyFault(f"{name} restarted and its alarm {r['after_text']} stays: hold the unlock button on its "
+                                  "forearm, move it to its park pose (cup about 12 cm in front of the base), then type C")
+            res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="readpose_after_restart")
+            self.arms[side].home = res["start_pose"]                 # same place, new angle zero
+            self.rebooted = set(getattr(self, "rebooted", set())) | {side}
+            self.recalibrate(side, up, rebooted=True)
+            print(f"{name} re-calibrated - continuing", flush=True)
+            done = True
+        return done
+
+    def ready_arm(self, side):
+        """Before an arm moves: no latched alarm, and it stands exactly at its park pose - every program is relative to
+        it. 2026-11-29 17:13: COM6 was pushed by hand while parked (J1 13.6 deg): alarm 73 (parallelogram limit) stayed
+        latched and every resume paused again; after it cleared, the move started 0.8 mm low and hit the Z floor."""
+        try:
+            self.go_home(side)
+            return
+        except SafetyFault as exc:
+            if "Active Dobot hardware alarms" not in str(exc):
+                raise
+        from .guarded_motion import clear_alarms
+        name = self.arms[side].c["name"]
+        if self.check_midgame_reboot(only=side):          # restarted: alarm cleared, new park pose, recalibrated
+            return
+        r = clear_alarms(side, port=PORT[side])
+        self.log("alarm_cleared", arm=name, before=r["before"], after=r["after"], pose=r["pose"])
+        if r["after"]:
+            raise SafetyFault(f"{name} alarm {r['after_text']} comes straight back: the arm is pressed against a limit. Hold "
+                              f"the unlock button on its forearm, move it back to its park pose (cup about 12 cm in front of "
+                              f"the base, a few cm up), let go, then type C")
+        print(f"  {name}: alarm {r['before']} cleared by itself - the arm goes back to its park pose", flush=True)
+        self.go_home(side)
 
     # ---------- operator commands (terminal) ----------
     def start_console(self):
@@ -1818,9 +1881,10 @@ class Game(Demo):
         self.show(banner="PAUSED - see terminal; C to continue", banner_color=(0, 0, 255))
         for side in [s for s in ("right", "left") if s not in self.disabled]:
             try:
-                self.go_home(side)
+                self.ready_arm(side)
             except Exception as e2:
                 self.log("recover_failed", arm=self.arms[side].c["name"], reason=str(e2))
+                print(f"  {self.arms[side].c['name']}: {e2}", flush=True)
         self.paused = True
 
     def camera_ok(self):
@@ -2093,6 +2157,8 @@ class Game(Demo):
                     self.show(highlight=[(mv.from_square, (255, 200, 0)), (mv.to_square, (255, 200, 0))])
                     self.save_state(board, tags); (self.run_dir / "game.pgn").write_text(str(game) + "\n", encoding="utf-8")
                     continue
+                if not a.plan_only:
+                    self.check_midgame_reboot()                     # an arm restarted while the human played?
                 full = [s for s in ("right", "left") if s not in self.disabled and self.free_slot(s) is None]
                 if full and not a.plan_only:
                     who = " and ".join(self.arms[s].c["name"] for s in full)
