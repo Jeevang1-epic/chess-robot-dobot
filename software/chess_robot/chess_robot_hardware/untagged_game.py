@@ -782,7 +782,10 @@ class UntaggedGame(Game):
                 done = {q for _, x, y in legs[:i] for q in (x, y) if isinstance(q, int)}
                 self.wait_board_clear(self._move_sq | near(done), expected=label_vector(occupancy(board)))
             self._before = self.top_or_none()                       # arms at home: reference for the pick check
-            while not self.collect and float(self.probs(2)[a][want]) < 0.5:
+            relay = i > 0 and legs[i - 1][2] == a          # the robot itself just put this piece there
+            # 2026-11-29 18:29: the queen stood on the relay square c4 (piece seen 0.96) but read as the wrong colour, and
+            # COM5's leg gave up - for a relay leg "a piece is there" is enough
+            while not self.collect and (float(1.0 - self.probs(2)[a][CLS["empty"]]) if relay else float(self.probs(2)[a][want])) < 0.5:
                 c = self.changes_since_reference() if i == 0 else None
                 if c is not None and c[a] < KNOCK_CHANGE_MIN:        # no real change there (a hidden / misread piece)
                     self.log("classifier_doubt_static", squares=[chess.square_name(a)], note="source of the robot move")
