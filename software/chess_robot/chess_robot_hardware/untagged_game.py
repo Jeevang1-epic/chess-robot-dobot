@@ -461,6 +461,14 @@ class UntaggedGame(Game):
         nb = [q for q, c in expected.items() if q != sq and (seen == "empty" or CLASSES[int(c)] == seen)]
         return self.occluded_share(sq, nb)
 
+    def _hidden_now(self, e, expected):
+        """A start-check error explained by neighbours leaning over the square (read as their colour, or empty)."""
+        try:
+            sq, exp, seen = self.parse_error(e)
+        except (IndexError, ValueError):
+            return False
+        return exp != seen and self.hiding(sq, expected, seen)[0] >= OCCLUDED_MIN
+
     def _left_hidden(self, e, expected, left):
         try:
             sq, exp, seen = self.parse_error(e)
@@ -590,6 +598,12 @@ class UntaggedGame(Game):
             errors, on = self._check_once(board, tags, label)
             if label.startswith("start"):
                 static = []                     # a new game: nothing is excused (a leftover piece also looks "unchanged")
+                if board.move_stack:            # a resumed game: squares hidden behind neighbours as at the resume
+                    exp0 = tag_colors(tags)     # (2026-11-29: f1 behind the e1 king asked for OK at every start)
+                    hid = [e for e in errors if self._hidden_now(e, exp0)]
+                    if hid:
+                        self.log("start_doubt_occluded", squares=[e.split(":")[0] for e in hid])
+                        errors = [e for e in errors if e not in hid]
             else:
                 errors, static = self.split_static(errors, self._move_sq)
                 exp_occ = tag_colors(tags)
