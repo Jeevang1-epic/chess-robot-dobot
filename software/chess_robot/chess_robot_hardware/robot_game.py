@@ -54,7 +54,8 @@ PROMOTED_TAGS = list(range(PROMOTED_TAG_MIN, PROMOTED_TAG_MIN + 16))   # promote
 SPARE_QUEEN_XY = {"white": (185.0, 35.0), "black": (-185.0, -35.0)}
 CAL_RMS_MAX_MM = 1.5        # camera J1 sweep fit accepted up to this (COM6 0.19-0.27 mm; COM5 1.22 mm on 2026-11-27 at the
                             # image edge; a wrongly detected cup gives many mm) - picks tolerate a few mm
-PICK_EXTRA_RETRY_MM = 2.0   # third pick try this much below the retry (2026-11-27: new place, first picks missed high)
+PICK_EXTRA_RETRY_MM = 2.0
+PICK_SHIFT_MM = 4.0          # retries also try this far to each side / in / out (cup missed the top plate)   # third pick try this much below the retry (2026-11-27: new place, first picks missed high)
 CAL_MOTION_GREY = 25        # J1 sweep: a cup circle must lie where the photo changed this much against the other two
 J1_ZERO_SEARCH_DEG = 45.0   # J1 zero after a power cycle: -10 deg on 2026-11-21, +33 deg on 2026-11-23
 CAPTURE_MARGIN_CP = 50     # take a reachable capture that full-strength analysis rates >= 0.5 pawn better
@@ -80,7 +81,7 @@ def piece_tops(cfg):
     return {pt: float(v) for pt, v in vals.items()}
 
 
-PARK_MIN_R_MM = 62.0       # parked closer than this, the Dobot's own planner can refuse the first move out
+PARK_MIN_R_MM = 55.0       # parked closer than this, the Dobot's own planner can refuse the first move out
 BOARD_RAISE_MAX_MM = 15.0
 BOARD_RAISE_MIN_MM = -10.0     # negative: the robots stand higher than the board surface the heights were taught on (dock)
 
@@ -251,6 +252,9 @@ class Game(Demo):
                     raise
                 self.disable_helper(side, exc); continue
             sp = res["start_pose"]; arm.home = sp; r = math.hypot(sp["x_mm"], sp["y_mm"])
+            cal_run = any(getattr(getattr(self, "args", None), k, None) for k in ("reach_check", "teach", "pick_test"))
+            if r < PARK_MIN_R_MM and (side == helper or cal_run):   # helper / a check of the other arm: go without it
+                self.disable_helper(side, f"parked too close to its base (flange r={r:.0f} mm)"); continue
             if r < PARK_MIN_R_MM:
                 # 2026-11-28: both arms parked at r ~50 mm; the first straight move out raised the Dobot's
                 # 'Plan/interpolation singularity alarm' (COM6), which then needs the arm moved by hand
@@ -829,7 +833,15 @@ class Game(Demo):
         src_c, dst_c = src + corr, dst + corr
         # pick and place in one go (no pull-back to look at the source); the pick is checked from the home pose, where
         # the arm hides nothing. A missed pick left the piece on its square and the cup released nothing: go again deeper.
-        for attempt, z in enumerate((pick_z, retry_z, retry_z - PICK_EXTRA_RETRY_MM)):   # 3 tries, each deeper
+        u_r = src / max(float(np.linalg.norm(src)), 1.0); u_t = np.array([-u_r[1], u_r[0]])
+        tries = [(pick_z, np.zeros(2)), (retry_z, np.zeros(2)), (retry_z, u_t * PICK_SHIFT_MM), (retry_z, -u_t * PICK_SHIFT_MM),
+                 (retry_z, -u_r * PICK_SHIFT_MM), (retry_z - PICK_EXTRA_RETRY_MM, u_r * PICK_SHIFT_MM)]
+        # 2026-11-28: knight on d4 (28 cm out) missed 3x at the right height - the cup came down beside its top plate;
+        # the retries now also look a few mm to each side and in / out (each checked by the camera)
+        dst0 = dst_c.copy()
+        for attempt, (z, shift) in enumerate(tries):
+            src_c = src + corr + shift
+            dst_c = dst0 + shift          # the arm is off by about -shift around here: place with the same shift
             pz = place_z if self.tops else z
             if attempt > 0:
                 if vs:
@@ -860,9 +872,11 @@ class Game(Demo):
             if not self.piece_still_at(tag, src_xy):
                 break
         else:
-            raise SafetyFault(f"pick failed ({label}, tag {tag}) after 3 tries, each deeper: the piece is still on its square")
+            raise SafetyFault(f"pick failed ({label}, tag {tag}) after {len(tries)} tries (deeper and {PICK_SHIFT_MM:.0f} mm to "
+                              "each side): the piece is still on its square")
         place_z = pz
         self.log("transfer", arm=arm.c["name"], tag=tag, hover_correction_mm=corr.round(2).tolist(), pick_z=round(z, 2),
+                 pick_shift_mm=[round(float(v), 1) for v in shift], tries=attempt + 1,
                  place_z=round(place_z, 2),
                  effector=eff.name)
 
@@ -1194,7 +1208,7 @@ class Game(Demo):
             self.venue_setup(stale, ups); return
         self.correct_camera()
         if getattr(a, "teach", None) or getattr(a, "pick_test", None):
-            side = self.cfg.get("single_arm") or "right"
+            side = self.cfg.get("single_arm") or getattr(a, "pick_side", None) or "right"
             if a.teach:
                 self.teach_calibration(side, [q.strip() for q in a.teach.split(",") if q.strip()], ups)
             if a.pick_test:
@@ -1295,12 +1309,13 @@ class Game(Demo):
         """Start position on the board: each piece goes to an empty square and back (pick, carry, place, camera
         check), e.g. e1:e3 g1:f3 d2:d4. A missed pick is reported and the next pair tried."""
         tags = start_tags(); ok = 0
-        for a, b in pairs:
+        for pr in pairs:
+            a, b, once = pr[0], pr[1], len(pr) > 2 and pr[2] == "once"      # e.g. d1:d4:once = only there, not back
             sa, sb = chess.parse_square(a), chess.parse_square(b); tag = tags.get(sa)
             if tag is None:
                 print(f"  {a}: no piece there in the start position - skipped", flush=True); continue
-            for src, dst in ((sa, sb), (sb, sa)):
-                pc = chess.Board().piece_at(sa)
+            for src, dst in (((sa, sb),) if once else ((sa, sb), (sb, sa))):
+                pc = chess.Board().piece_at(sa) or chess.Piece(chess.QUEEN, chess.WHITE)
                 if not self.can(side, src, pc) or not self.can(side, dst, pc):
                     print(f"  {chess.square_name(src)}->{chess.square_name(dst)}: out of reach for the arm - skipped", flush=True)
                     break
@@ -2051,6 +2066,7 @@ def main() -> int:
     ap.add_argument("--classifier", default=None, help="--no-tags: square classifier (default .runtime/piece_model/latest.pt)")
     ap.add_argument("--teach", default="",
                     help="Hand-taught calibration: squares the operator puts the cup on, e.g. b2,g2,c5,f5")
+    ap.add_argument("--pick-side", choices=("right", "left"), default=None, help="arm for --pick-test / --teach (default COM6)")
     ap.add_argument("--pick-test", default="",
                     help="Start position: each piece to an empty square and back, e.g. e1:e3,g1:f3,d2:d4")
     ap.add_argument("--reach-squares", default="", help="reach check on these squares only, e.g. d4,e4,c5 (empty ones)")

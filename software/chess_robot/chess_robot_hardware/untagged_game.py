@@ -48,6 +48,8 @@ CAMERA_RECHECK_SQUARES = 3   # -> the camera may have been knocked: register it 
 SHADOW_ACCEPT_P = 0.9        # ... and accept the change as shadow / light when every one reads as expected this surely
                              # (2026-11-27: a shadow over c1-e1 / a2-c2 paused a game for 60 s with nothing moved)
 KEEP_CONFIRMED = True        # keep every confirmed position as a labelled training frame (keep_confirmed)
+KNOCK_CHANGE_MIN = 25.0      # a square the robot did not touch changed this much: a piece was knocked
+ARRIVAL_CHANGE_MIN = 8.0     # grey change of a move's destination that shows a piece arrived there
 HIDDEN_DEST_MIN = 0.5        # a move's destination must be this hidden before a camera 'empty' there is overruled
 RESUME_MAX_FILLS = 2         # a resume may take at most this many hidden squares on trust
 OCCLUDED_MIN = 0.25          # share of a square's centre hidden behind neighbouring pieces before the camera's "empty" is
@@ -454,6 +456,24 @@ class UntaggedGame(Game):
             doubted.append(e)
         return real, doubted
 
+    def arrivals_by_change(self, errors, expected):
+        """The move's own destination read 'empty' although its image changed strongly since the last confirmed
+        position (a piece arrived) while every source square of the move reads empty as expected (2026-11-28: 1. e4
+        placed dead centre, white pawn on a light square at 23 ms exposure read 'empty' - the game paused)."""
+        c = self.changes_since_reference()
+        if c is None or not self._move_sq:
+            return []
+        out = []
+        for e in errors:
+            try:
+                sq, exp, seen = self.parse_error(e)
+            except (IndexError, ValueError):
+                continue
+            if sq in self._move_sq and exp != "empty" and seen == "empty" and sq in expected and c[sq] >= ARRIVAL_CHANGE_MIN:
+                out.append(e)
+        others = [e for e in errors if e not in out]
+        return out if len(others) == 0 else []
+
     def hidden_arrivals(self, errors, expected):
         """The errors that are the move's own destination read 'empty' (or the colour of the pieces hiding it) while
         hidden behind neighbouring pieces (share >= HIDDEN_DEST_MIN) and whose visible rest changed since the last
@@ -479,6 +499,13 @@ class UntaggedGame(Game):
             if vis.mean() < 0.1 or float(np.mean(d[vis] > 12)) >= 0.3:
                 out.append(e)
         return out
+
+    def unexplained_hard(self, board, p, touched=frozenset()):
+        """unexplained(), without squares nobody touched whose picture barely changed (misreads, see KNOCK_CHANGE_MIN)."""
+        un = self.unexplained(board, p); c = self.changes_since_reference()
+        if c is None:
+            return un
+        return [q for q in un if chess.parse_square(q) in touched or c[chess.parse_square(q)] >= KNOCK_CHANGE_MIN]
 
     def unexplained(self, board, p):
         """Squares where the camera disagrees with this position and that are NOT explained by a piece hidden behind
@@ -530,6 +557,23 @@ class UntaggedGame(Game):
                 if hidden:
                     self.log("classifier_doubt_occluded", squares=[e.split(":")[0] for e in hidden][:8],
                              note="hidden behind neighbouring pieces from this camera side; the visible rest is unchanged")
+                seen_arrive = self.arrivals_by_change(errors, exp_occ)
+                if seen_arrive:
+                    self.log("destination_seen_by_change", squares=[e.split(":")[0] for e in seen_arrive],
+                             note="the classifier reads the move's destination empty (white on a light square in bright "
+                                  "light), but the piece left its square and the destination image changed: it arrived")
+                    errors = [e for e in errors if e not in seen_arrive]
+                c_all = self.changes_since_reference()
+                if c_all is not None:
+                    # squares the robot did not touch: a misread there stops the game only with a clear picture change
+                    # (a knocked piece); small changes come from the neighbouring move square / the arm parking again
+                    # (2026-11-28 overhead camera: d1 under the parked arm 4.6, c2 next to d2 15.0 - both pieces there)
+                    soft = [e for e in errors if chess.parse_square(e.split(":")[0]) not in self._move_sq
+                            and c_all[chess.parse_square(e.split(":")[0])] < KNOCK_CHANGE_MIN]
+                    if soft:
+                        self.log("classifier_doubt_untouched", squares=[e.split(":")[0] for e in soft],
+                                 changes=[round(float(c_all[chess.parse_square(e.split(':')[0])]), 1) for e in soft])
+                        errors = [e for e in errors if e not in soft]
                 arrived = self.hidden_arrivals(errors, exp_occ)
                 if arrived and len(arrived) == len(errors):
                     self.log("destination_hidden_accepted", squares=[e.split(":")[0] for e in arrived],
@@ -619,7 +663,7 @@ class UntaggedGame(Game):
             self._before = self.top_or_none()                       # arms at home: reference for the pick check
             while not self.collect and float(self.probs(2)[a][want]) < 0.5:
                 c = self.changes_since_reference() if i == 0 else None
-                if c is not None and c[a] < STATIC_MAX:              # nothing changed there: a classifier doubt
+                if c is not None and c[a] < KNOCK_CHANGE_MIN:        # no real change there (a hidden / misread piece)
                     self.log("classifier_doubt_static", squares=[chess.square_name(a)], note="source of the robot move")
                     break
                 if time.time() > t_end:
@@ -822,6 +866,15 @@ class UntaggedGame(Game):
     def infer(self, board, probs):
         """infer_move, but a square the camera misreads because it hides behind neighbouring pieces (side camera) does
         not turn the reading into a 'mismatch' (2026-11-27: after 5. Bc4 the knight on d4 read 'white' for good)."""
+        c = self.changes_since_reference() if hasattr(getattr(self, "vision", None), "T") else None
+        if c is not None:
+            # a square whose picture did not change since the last confirmed position keeps its known piece: only the
+            # squares the human really touched decide the move (2026-11-28: g2 / e4 / b8 misread in bright light made
+            # 1...Nc6 a 'mismatch')
+            probs = np.array(probs, float, copy=True); exp = label_vector(occupancy(board))
+            for sq in chess.SQUARES:
+                if c[sq] < STATIC_MAX:
+                    probs[sq] = 0.0; probs[sq][exp[sq]] = 1.0
         mv, info = infer_move(board, probs)
         if info["status"] == "mismatch" and hasattr(getattr(self, "vision", None), "T"):
             b = board.copy()
@@ -857,11 +910,16 @@ class UntaggedGame(Game):
     def _resync(self, board, tags, pending):
         p = self.probs(4)
         was_wrong, self._mismatch = getattr(self, "_mismatch", None), None
-        if not self.unexplained(board, p):
+        if not self.unexplained_hard(board, p):
             return board, tags, True
         if pending is not None:
             b2 = board.copy(); b2.push(pending); t2 = self.apply_tags(board, pending, tags)
-            if not self.unexplained(b2, p):
+            un = self.unexplained_hard(b2, p, touched=frozenset(move_squares(board, pending)))
+            c = self.changes_since_reference()
+            if un and c is not None and all(chess.parse_square(q) == pending.to_square and c[pending.to_square] >= ARRIVAL_CHANGE_MIN
+                                           and np.asarray(p)[pending.from_square].argmax() == CLS["empty"] for q in un):
+                self.log("resync_destination_seen_by_change", square=chess.square_name(pending.to_square)); un = []
+            if not un:
                 self.log("resync_move_completed", move=pending.uci()); return b2, t2, True
             if getattr(getattr(self, "args", None), "mode", "dual") == "human":
                 mv = self.confirmed_move(b2)

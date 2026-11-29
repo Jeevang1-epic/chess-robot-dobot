@@ -261,7 +261,8 @@ def test_lasting_board_mismatch_while_paused_rechecks_the_camera_once(monkeypatc
     p = np.eye(3)[label_vector(occupancy(b))].copy()
     for q in (chess.D3, chess.F3, chess.H3, chess.G6):       # 2026-11-27: empty squares read as occupied
         p[q] = [0.1, 0.8, 0.1]
-    g = game(); g.probs = lambda frames=4: p; g._mismatch = None
+    ch = np.zeros(64); ch[[chess.D3, chess.F3, chess.H3, chess.G6]] = 40.0      # those squares' pictures really changed
+    g = game(ch); g.probs = lambda frames=4: p; g._mismatch = None
     calls = []; g.recheck_camera = lambda: calls.append(1) or True
     clock = iter([0.0, 3.0, 9.0, 12.0, 20.0]); monkeypatch.setattr(ug.time, "time", lambda: next(clock))
     results = [g._resync(b, {}, None)[2] for _ in range(5)]

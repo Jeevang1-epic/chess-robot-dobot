@@ -26,9 +26,12 @@ from chess_robot_hardware.piece_vision import SQ_MM  # noqa: E402
 from chess_robot_hardware.robot_demo import BOARD_NAME, CFG_PATH, open_camera_with_retry  # noqa: E402
 
 OVER_ARM_MM = 180.0
+CUP_SIDE_MIN_MM = 300.0         # camera this far sideways from each parked cup: it sees the cup beside the servo box
+                                # (2026-11-28: straight above the arms the box hid the cups - calibration went 40 mm off)
 BOARD_BORDER_MM = 18.0          # printed border round the squares (both folding boards ~18 mm)
 PARKED_CUP_R_MM = 124.0         # parked cup: ~124 mm from the base axis towards the board, ~90 mm above it
 PARKED_CUP_Z_MM = 90.0
+SNAPSHOT = None                 # --snapshot PATH: the window picture saved every 3 s (remote help)
 BOARD_SEARCH_S = 1.5            # the board-only pose (chessboard detector) is slower: at most every 1.5 s
 
 
@@ -95,14 +98,18 @@ def main():
                     if not inside(cup):
                         problems.append(f"{n}'s parked cup outside the picture: turn / move the camera towards {n}")
                     d = float(np.hypot(*(c[:2] - a)))
+                    cup_xy = a + toward * PARKED_CUP_R_MM; dc = float(np.hypot(*(c[:2] - cup_xy)))
                     if d < OVER_ARM_MM:
                         problems.append(f"TOO CLOSE above {n} ({d:.0f} mm): move the camera towards a board side")
+                    elif dc < CUP_SIDE_MIN_MM:
+                        problems.append(f"{n}'s cup seen from above ({dc:.0f} mm sideways, need {CUP_SIDE_MIN_MM:.0f}): "
+                                        "move the camera towards the a-file or h-file side of the board")
                 if c[2] < 900:
                     problems.append("camera low: raise it (~1.2-1.3 m)")
                 if problems:
                     lines += problems[:3]; colour = (0, 0, 255)
                 else:
-                    lines.append("OK: whole board and parked cup in view, clear of the Dobot - keep the camera here"); colour = (0, 200, 0)
+                    lines.append("OK: whole board in view, both parked cups seen from the side - keep the camera here"); colour = (0, 200, 0)
             else:
                 lines.append("board not found: show 3 markers, or the empty board / start position fully in view")
             for i, tx in enumerate(lines):
@@ -111,6 +118,8 @@ def main():
             cv2.imshow(win, cv2.resize(show, (1296, 972)))
             if time.time() - last_print > 3.0:
                 print(" | ".join(lines), flush=True); last_print = time.time()
+                if SNAPSHOT:
+                    cv2.imwrite(SNAPSHOT, cv2.resize(show, (1037, 778)))
             k = cv2.waitKey(30) & 0xFF
             if k in (ord("q"), 27) or cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
                 break
@@ -119,4 +128,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--snapshot" in sys.argv:
+        SNAPSHOT = sys.argv[sys.argv.index("--snapshot") + 1]
     main()
