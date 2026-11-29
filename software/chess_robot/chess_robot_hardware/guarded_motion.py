@@ -363,6 +363,41 @@ def clear_alarms(side, port=None, expected_bias=(0.0, 0.0, 0.0)) -> dict:
             raw.close()
 
 
+
+def unwind_rotation(side, out_dir, port=None) -> dict | None:
+    """The cup rotation R = J1 + J4 is past the +-140 deg bound (every program refuses to start there): turn the wrist
+    back to J4 = 0, nothing else. Only a wrist turn TOWARDS the bound is allowed, from at most 165 deg. 2026-11-29
+    17:51: a calibration wrist try left COM6 at R 152 and the next start stopped. None when R was already inside."""
+    import dataclasses
+    from argparse import Namespace
+    global controller_frame_limits
+    port = port or ("COM5" if side == "left" else "COM6")
+    verify_dobot_port_serial(port, expected_serial=DOBOT_ARM_USB_SERIALS[side])
+    raw = open_dobot_serial_no_reset(port)
+    try:
+        tr = DobotUSBTransport(ReadOnlySerialGuard(raw), controller_frame_limits(0.0, 0.0), allow_writes=False,
+                               mode="readonly_check")
+        pose = _pose_dict(tr.read_pose_raw())
+    finally:
+        raw.close()
+    r, j4 = float(pose["r_deg"]), float(pose["j4_deg"])
+    if abs(r) <= 140.0:
+        return None
+    if abs(r) > 165.0 or abs(r - j4) >= abs(r):
+        raise SafetyFault(f"cup rotation R={r:.0f} deg: turning the wrist back does not bring it inside - set it by hand")
+    out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
+    prog = out / "unwind_program.json"
+    prog.write_text(json.dumps({"steps": [{"type": "wrist", "dj4": -j4}], "coord_speed_mm_s": 40, "joint_speed_deg_s": 30,
+                                "ratio_pct": 50}), encoding="utf-8")
+    normal = controller_frame_limits
+    controller_frame_limits = lambda br, bz: dataclasses.replace(normal(br, bz), j4_bounds_deg=(-170.0, 170.0))  # noqa: E731
+    try:
+        return run(Namespace(arm_side=side, port=port, program=str(prog), output=str(out / "unwind"), execute=True,
+                             confirm_go="GO", expected_bias=[0.0, 0.0, 0.0], min_lift_for_rotation_mm=0.0, snap_dir=None))
+    finally:
+        controller_frame_limits = normal
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm-side", choices=("left", "right"), required=True)

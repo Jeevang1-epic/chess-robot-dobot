@@ -288,11 +288,21 @@ class Game(Demo):
             if side in self.disabled:                          # one-Dobot board: the other arm is not used at all
                 continue
             try:
+                res, alarm = None, None
                 try:
                     res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="readpose")
                 except SafetyFault as exc:
-                    if "Active Dobot hardware alarms" not in str(exc):
+                    if "outside rotation bounds" in str(exc):
+                        # a stopped calibration left the wrist turned past the cup-rotation bound (17:51): turn it back
+                        from .guarded_motion import unwind_rotation
+                        unwind_rotation(side, self.run_dir / f"unwind_{side}", port=PORT[side])
+                        self.log("wrist_unwound", arm=arm.c["name"]); print(f"{arm.c['name']}: wrist turned back", flush=True)
+                        res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="readpose")
+                    elif "Active Dobot hardware alarms" in str(exc):
+                        alarm = exc
+                    else:
                         raise
+                if res is None and alarm is not None:
                     # 2026-11-29 17:40: after switching on, COM6 came up with alarm 73 (parallelogram limit) and the
                     # game stopped at start - clear it (no motion); an alarm that stays = the arm is really at a limit
                     from .guarded_motion import clear_alarms
@@ -301,7 +311,7 @@ class Game(Demo):
                     if r["after"]:
                         raise SafetyFault(f"{arm.c['name']}: alarm {r['after_text']} stays after clearing - hold the unlock "
                                           "button on its forearm, move the cup about 12 cm in front of the base and a few "
-                                          "cm up, let go, then start again") from exc
+                                          "cm up, let go, then start again") from alarm
                     print(f"{arm.c['name']}: Dobot alarm {r['before']} cleared", flush=True)
                     res = self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="readpose")
             except Exception as exc:                       # e.g. its USB cable is out
