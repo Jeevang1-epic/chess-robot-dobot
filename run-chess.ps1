@@ -20,6 +20,7 @@
     setup            Run once at a new place (venue) or after moving the camera / a Dobot base: registers the camera
                      on the EMPTY board, saves it, checks the light, calibrates both arms (they move) and reports
                      which squares the arms reach and how to move a base if needed.
+    roscon           The venue in one go: camera check (aim), set-up, then a new human-vs-robot game (-Guide, -RobotSkill pass on).
     aim              Camera check (no robot motion): green OK when the camera is placed right; tells you how far it is
                      from the tested place (distance, height, tilt) and which way to move it. -SaveReference stores it.
     reach-check      EMPTY board: the arm's cup visits every square at pick height (~3 cm above the board) and
@@ -49,7 +50,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo", "robot-game", "play", "setup", "venue-train", "reach-check", "aim")]
+    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo", "robot-game", "play", "setup", "venue-train", "reach-check", "aim", "roscon")]
     [string]$Mode = "doctor",
     [ValidateSet("big", "small")]
     [string]$Board = "big",              # play / setup / reach-check: big = 279 mm board (default), small = 240 mm board, one Dobot
@@ -94,6 +95,22 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($Mode -eq "roscon") {
+    # the venue in one command: camera check (close the window with q when it is green), set-up (empty board ->
+    # start position -> GO), then a new human-vs-robot game
+    $Self = Join-Path $PSScriptRoot "run-chess.ps1"
+    Write-Host "1/3 Camera check: move the camera until the text is green OK, then press q in the window" -ForegroundColor Cyan
+    & powershell -ExecutionPolicy Bypass -File $Self aim -Board $Board
+    Write-Host "2/3 Set-up: follow the questions (empty board, start position, GO)" -ForegroundColor Cyan
+    & powershell -ExecutionPolicy Bypass -File $Self setup -Board $Board
+    if ($LASTEXITCODE -ne 0) { Write-Host "Set-up stopped - fix what it says and run this again" -ForegroundColor Red; exit $LASTEXITCODE }
+    Write-Host "3/3 Game: you play Black against the robot" -ForegroundColor Cyan
+    $Skill = if ($PSBoundParameters.ContainsKey("RobotSkill")) { $RobotSkill } else { 20 }
+    $GameArgs = @("play", "-NewGame", "-RobotSkill", "$Skill", "-Board", $Board)
+    if ($Guide) { $GameArgs += "-Guide" }
+    & powershell -ExecutionPolicy Bypass -File $Self @GameArgs
+    exit $LASTEXITCODE
+}
 if ($Mode -eq "play") {
     # human vs robot with real pieces, no AprilTags (the production mode): COM6 = White robot, you = Black
     $Mode = "robot-game"; $NoTags = [switch]$true; $Human = [switch]$true
