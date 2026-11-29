@@ -661,4 +661,4 @@ def test_the_offset_retries_keep_finding_is_used_everywhere(monkeypatch):
     g.remember_pick("right", sxy(chess.C1), np.array([2.0, -3.4]), retried=True)
     assert g.learned_correction("right", sxy(chess.H4)) is None                 # one retry: not yet
     g.remember_pick("right", sxy(chess.F4), np.array([0.4, -4.0]), retried=True)
-    assert np.allclose(g.learned_correction("right", sxy(chess.H3)), [1.2, -3.7])
+    assert np.allclose(g.learned_correction("right", sxy(chess.H1)), [1.2, -3.7])        # far from both
