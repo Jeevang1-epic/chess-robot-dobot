@@ -20,6 +20,8 @@
     setup            Run once at a new place (venue) or after moving the camera / a Dobot base: registers the camera
                      on the EMPTY board, saves it, checks the light, calibrates both arms (they move) and reports
                      which squares the arms reach and how to move a base if needed.
+    aim              Camera check (no robot motion): green OK when the camera is placed right; tells you how far it is
+                     from the tested place (distance, height, tilt) and which way to move it. -SaveReference stores it.
     reach-check      EMPTY board: the arm's cup visits every square at pick height (~3 cm above the board) and
                      reports per square: reached or which limit stops it, joint angles J1-J3, distance, camera error.
     -Board small     play / setup / reach-check on the 240 mm board (30 mm squares, one Dobot COM6) with its own
@@ -47,7 +49,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo", "robot-game", "play", "setup", "venue-train", "reach-check")]
+    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo", "robot-game", "play", "setup", "venue-train", "reach-check", "aim")]
     [string]$Mode = "doctor",
     [ValidateSet("big", "small")]
     [string]$Board = "big",              # play / setup / reach-check: big = 279 mm board (default), small = 240 mm board, one Dobot
@@ -87,7 +89,8 @@ param(
     [switch]$GripperTest,                # robot-game: open/close the gripper on both arms (no arm motion), then stop
     [switch]$NoTags,                     # robot-game: pieces without AprilTags (camera square classifier; GPU environment)
     [switch]$Collect,                    # robot-game -NoTags: robots play and record labelled frames to train the classifier
-    [string]$Classifier = ""             # play / setup: square classifier model (default .runtime\piece_model\latest.pt)
+    [string]$Classifier = "",            # play / setup: square classifier model (default .runtime\piece_model\latest.pt)
+    [switch]$SaveReference               # aim: store the current camera place as the tested reference
 )
 
 $ErrorActionPreference = "Stop"
@@ -103,6 +106,16 @@ $ReachCheck = $false
 if ($Mode -eq "reach-check") {
     # EMPTY board: the cup visits every square at pick height; reach, joint angles and distances per square
     $Mode = "robot-game"; $NoTags = [switch]$true; $Human = [switch]$true; $ReachCheck = $true
+}
+if ($Mode -eq "aim") {
+    # camera verification (no robot command): green OK = whole board + both parked cups seen from the side, tilt /
+    # height / distance in range; says how far it is from the tested place and which way to move it. q = quit.
+    if ($Board -eq "small") { $env:CHESS_BOARD = "small" }
+    $AimPy = Join-Path $PSScriptRoot ".runtime\so101-venv\Scripts\python.exe"
+    $AimArgs = @((Join-Path $PSScriptRoot "software\chess_robot\tools\aim_camera.py"))
+    if ($SaveReference) { $AimArgs += "--save-reference" }
+    & $AimPy @AimArgs
+    exit $LASTEXITCODE
 }
 if ($Mode -eq "venue-train") {
     # dataset from every recording (skips the ones already built), then fine-tune the current model on all of it

@@ -33,7 +33,7 @@ import numpy as np
 
 from .piece_vision import MARGIN_SQ, PX_PER_SQ, SQ_MM, CLASSES, CLS, BoardCamera, infer_move, label_vector, occupancy, square_centre_px
 from .robot_demo import REPO, SIDE_OF, square_xy, tag_identity
-from .robot_game import SLOTS, Game
+from .robot_game import SLOTS, Game, parse_typed_move
 from .safety import SafetyFault
 
 WARP_WH = (1296, 972)        # the classifier was trained on half-resolution frames: classify at that size
@@ -58,6 +58,7 @@ LEAN_PIECE_H_MM = 55.0       # piece height used for the picture a piece throws 
 LEAN_PIECE_R_MM = 20.0       # half-width of a piece picture (25 mm cube on a round base, with its edge blur)
 HIDDEN_UNCHANGED_MIN = 0.8   # share of the visible rest of a hidden square that must look as before (grey change < 12)
 STATIC_MAX = 2.0             # a square whose image changed less than this since the last confirmed position is "unchanged"
+PICK_GONE_CHANGE = 10.0      # pick check: source changed this much (nudge 3.6-4.7, real pick 15-60) -> may be picked
 PICK_SURE_THERE = 0.05       # pick check: classifier P(empty) below this = the piece is surely still on its square
 PICK_MEAN_DIFF_MIN = 3.0     # collect mode: piece gone when the square centre's mean grey level change is at least this
                              # (measured 2026-11-21: black pawn lifted off dark c7 5.7; untouched squares 0.4-1.7;
@@ -616,7 +617,7 @@ class UntaggedGame(Game):
         on = {t: (sq, square_xy(sq), 0.0) for sq, t in tags.items()}      # pieces are placed at the square centres
         return errors, on
 
-    def piece_still_at(self, tag, src_xy):
+    def piece_still_at(self, tag, src_xy, dst_xy=None):
         if max(abs(float(v)) for v in src_xy) > 4 * SQ_MM:        # off the board (spare queen): the camera cannot judge
             self.log("pick_check_skipped", xy=[round(float(v), 1) for v in src_xy], note="off the board; checked on the target")
             return False
@@ -631,11 +632,28 @@ class UntaggedGame(Game):
         frac = self.square_changed(sq, self._before, now) if now is not None else 0.0
         self.log("pick_check", square=chess.square_name(sq), mean_change=round(frac, 2), classifier_empty=round(p_empty, 2))
         if p_empty < PICK_SURE_THERE:
+            # 2026-11-29 pick test, side camera: Ng1-f3 and h2-h4 were made at the first try, but the neighbour leaning
+            # over the empty source (f1 bishop over g1, g2 pawn over h2) kept the classifier at "there"; the arm then
+            # went 5 more times. A large change of the source AND a piece arriving at the target = it was picked.
+            if frac >= PICK_GONE_CHANGE and self.arrived_at(dst_xy, now):
+                self.log("pick_check_source_hidden", square=chess.square_name(sq), mean_change=round(frac, 2),
+                         note="classifier still sees a piece (neighbour leaning over it) but the piece arrived at the target")
+                return False
             # the classifier is sure the piece still stands there: the image change was the cup nudging it, not a pick
             # (2026-11-27: knight b8 / pawn c2 nudged by a missed pick, change 3.6-4.7, read as picked, never moved)
             return True
         # gone when either sees it: a wrong "gone" is caught by the check after the move (the source is a move square)
         return p_empty < 0.5 and frac < PICK_MEAN_DIFF_MIN
+
+    def arrived_at(self, dst_xy, now):
+        """After a transfer: did the target square change like a piece put down there? Off the board (capture slot):
+        the camera cannot judge, True."""
+        if dst_xy is None or max(abs(float(v)) for v in dst_xy) > 4 * SQ_MM:
+            return True
+        if now is None or self._before is None:
+            return False
+        dq = min(chess.SQUARES, key=lambda s: float(np.hypot(*(np.asarray(square_xy(s)) - np.asarray(dst_xy)))))
+        return self.square_changed(dq, self._before, now) >= ARRIVAL_CHANGE_MIN
 
     def execute(self, board, move, legs, tags, ply):
         self._board_now = board                                # the near-base clearance check needs the position
@@ -695,12 +713,26 @@ class UntaggedGame(Game):
             self.show(highlight=[])
         self.show(title=f"YOUR MOVE ({side})", lines=self.status_lines(board, guide), banner=None)
         self.log("human_turn", side=side, guide=bool(guide))
+        if hasattr(self, "cmds"):
+            print(f"YOUR MOVE ({side}): make it on the board. Camera not seeing it? type it here (e.g. e7e5 or Nf6) + Enter",
+                  flush=True)
+        self.typed = None                                   # an answer typed during the robot's move is not this move
         prev, since, illegal = None, time.time(), False
         illegal_since, rechecked = None, False
         while True:
             c = self.poll_commands() if hasattr(self, "cmds") else None
             if c:
                 self.cmds.put(c); return None
+            t = self.take_typed()
+            if t:
+                mv = parse_typed_move(board, t)
+                if mv is None:
+                    print(f"'{t}' is not a legal move for {side} here - type it like e7e5 or Nf6", flush=True)
+                else:
+                    self.log("human_move_typed", move=mv.uci(), note="typed by the operator, camera not needed")
+                    print(f"Your move {board.san(mv)} taken as typed (make sure it is on the board)", flush=True)
+                    self.show(banner=None); self.set_reference()
+                    return mv
             mv, info = self.infer(board, self.probs(2))
             key = (info["status"], mv, tuple(info["disagree"]))
             if key != prev:
@@ -729,7 +761,8 @@ class UntaggedGame(Game):
                 sq = " ".join(info["disagree"][:6]) or "(two moves look alike)"
                 self.show(banner=f"Board does not match a legal move: {sq}", banner_color=(0, 0, 255))
                 self.log("illegal_move", squares=info["disagree"], status=info["status"], runner_up=info.get("runner_up"))
-                print(f"Board does not match a legal move - check squares {sq} (put the piece back or finish the move)", flush=True)
+                print(f"Board does not match a legal move - check squares {sq} (put the piece back or finish the move; "
+                      "or type the move you made, e.g. e7e5)", flush=True)
             time.sleep(0.3)
 
     def recheck_camera(self):

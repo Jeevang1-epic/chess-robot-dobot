@@ -72,7 +72,7 @@ class SimGame(UntaggedGame):
         prof = {**self.cfg["profile"], **(self.cfg.get("fast_profile", {}) if fast else {})}
         return self.world.run(side, steps, z_floor=z_floor, profile=prof, speed_mm_s=float(prof["coord_speed_mm_s"]))
 
-    def piece_still_at(self, tag, src_xy):
+    def piece_still_at(self, tag, src_xy, dst_xy=None):
         return self.world.name_at(src_xy, 10.0) is not None
 
 

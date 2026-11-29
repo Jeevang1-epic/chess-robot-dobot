@@ -33,6 +33,38 @@ PARKED_CUP_R_MM = 124.0         # parked cup: ~124 mm from the base axis towards
 PARKED_CUP_Z_MM = 90.0
 SNAPSHOT = None                 # --snapshot PATH: the window picture saved every 3 s (remote help)
 BOARD_SEARCH_S = 1.5            # the board-only pose (chessboard detector) is slower: at most every 1.5 s
+# Tested camera set-up (2026-11-29 lab, big board: every square read, both arms calibrated, picks OK). config
+# "camera_reference" overrides it; `aim_camera.py --save-reference` stores the current camera pose there.
+REFERENCE = {"side_mm": 612.0, "along_mm": -121.0, "height_mm": 1281.0, "tilt_deg": 27.0}
+TILT_OK = (15.0, 38.0)          # from vertical: < 15 = nearly overhead (cups hidden), > 38 = pieces hide each other
+HEIGHT_OK = (1050.0, 1500.0)
+PX_PER_SQUARE_MIN = 90.0        # full-resolution pixels per square at the board centre (tested: ~139)
+REF_TOL_MM = 120.0              # within this of the tested position: green "as tested"
+
+
+def geometry(T, K):
+    """Camera position (board frame, mm), tilt of the optical axis from vertical, where it meets the board, pixels
+    per square at the board centre."""
+    c = -T[:3, :3].T @ T[:3, 3] * 1000.0; z = T[:3, :3].T @ np.array([0.0, 0.0, 1.0])
+    tilt = float(np.degrees(np.arccos(np.clip(-z[2], -1.0, 1.0))))
+    hit = c[:2] + z[:2] * (-c[2] / z[2]) if abs(z[2]) > 1e-6 else c[:2]
+    pxsq = float(K[0, 0] * SQ_MM / max(np.linalg.norm(c), 1.0))
+    return c, tilt, hit, pxsq
+
+
+def reference_advice(c, tilt, ref):
+    """Lines that bring the camera back to the tested set-up (the camera may sit on either side of the board)."""
+    side_now, along_now = abs(c[0]), c[1] * (1 if c[0] < 0 else -1)
+    d_side = side_now - ref["side_mm"]; d_h = c[2] - ref["height_mm"]; d_al = along_now - ref["along_mm"]
+    tips = []
+    if abs(d_side) > 50:
+        tips.append(f"move {abs(d_side) / 10:.0f} cm {'towards' if d_side > 0 else 'away from'} the board")
+    if abs(d_h) > 50:
+        tips.append(f"{'lower' if d_h > 0 else 'raise'} {abs(d_h) / 10:.0f} cm")
+    if abs(d_al) > 80:
+        tips.append(f"slide {abs(d_al) / 10:.0f} cm along the board")
+    far = float(np.sqrt(d_side ** 2 + d_h ** 2 + d_al ** 2))
+    return far, tips
 
 
 def main():
@@ -46,6 +78,7 @@ def main():
     win = f"AIM CAMERA ({BOARD_NAME} board) - q = quit"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL); cv2.resizeWindow(win, 1296, 972)
     T = np.array(cfg["camera_T_board"], float); last_print = 0.0; last_search = 0.0; source = None
+    ref = dict(REFERENCE, **(cfg.get("camera_reference") or {})); last_geo = None
     e = 4 * SQ_MM + BOARD_BORDER_MM
     try:
         while True:
@@ -75,8 +108,11 @@ def main():
                 pose = T                                                      # last board pose between searches
             if pose is not None:
                 T = pose
-                c = -T[:3, :3].T @ T[:3, 3] * 1000.0
+                c, tilt, hit, pxsq = geometry(T, K)
                 lines.append(f"camera at x {c[0]:+.0f} mm, y {c[1]:+.0f} mm, height {c[2]:.0f} mm (board centre = 0) - from {source}")
+                lines.append(f"distance {np.linalg.norm(c) / 1000:.2f} m, tilt {tilt:.0f} deg, aimed {np.hypot(*hit) / 10:.0f} cm "
+                             f"from the centre, {pxsq:.0f} px/square  (tested: 1.43 m, 27 deg, 139 px)")
+                last_geo = (c, tilt, hit, pxsq)
                 R, t = T[:3, :3], T[:3, 3]
                 rvec = cv2.Rodrigues(R)[0]
 
@@ -104,10 +140,22 @@ def main():
                     elif dc < CUP_SIDE_MIN_MM:
                         problems.append(f"{n}'s cup seen from above ({dc:.0f} mm sideways, need {CUP_SIDE_MIN_MM:.0f}): "
                                         "move the camera towards the a-file or h-file side of the board")
-                if c[2] < 900:
-                    problems.append("camera low: raise it (~1.2-1.3 m)")
+                if c[2] < HEIGHT_OK[0]:
+                    problems.append(f"camera low ({c[2] / 10:.0f} cm): raise it to ~{ref['height_mm'] / 10:.0f} cm")
+                elif c[2] > HEIGHT_OK[1]:
+                    problems.append(f"camera high ({c[2] / 10:.0f} cm): lower it to ~{ref['height_mm'] / 10:.0f} cm")
+                if tilt > TILT_OK[1]:
+                    problems.append(f"looks too flat ({tilt:.0f} deg): pieces hide each other - raise it or move it closer")
+                if pxsq < PX_PER_SQUARE_MIN:
+                    problems.append(f"too far ({pxsq:.0f} px/square, need {PX_PER_SQUARE_MIN:.0f}): move it closer")
+                if np.hypot(*hit) > 120:
+                    problems.append(f"aimed {np.hypot(*hit) / 10:.0f} cm off the board centre: turn it to the centre")
+                far, tips = reference_advice(c, tilt, ref)
                 if problems:
                     lines += problems[:3]; colour = (0, 0, 255)
+                elif far > REF_TOL_MM and tips:
+                    lines.append(f"OK to use ({far / 10:.0f} cm from the tested place; to match it: {', '.join(tips)})")
+                    colour = (0, 200, 0)
                 else:
                     lines.append("OK: whole board in view, both parked cups seen from the side - keep the camera here"); colour = (0, 200, 0)
             else:
@@ -125,9 +173,20 @@ def main():
                 break
     finally:
         cap.release(); cv2.destroyAllWindows()
+    if SAVE_REFERENCE and last_geo is not None:
+        c, tilt, _, _ = last_geo
+        cfg = json.loads(CFG_PATH.read_text())
+        cfg["camera_reference"] = {"side_mm": round(abs(float(c[0]))), "along_mm": round(float(c[1]) * (1 if c[0] < 0 else -1)),
+                                   "height_mm": round(float(c[2])), "tilt_deg": round(tilt, 1),
+                                   "saved": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        CFG_PATH.write_text(json.dumps(cfg, indent=2))
+        print(f"Saved this camera place as the tested reference: {cfg['camera_reference']}", flush=True)
 
+
+SAVE_REFERENCE = False
 
 if __name__ == "__main__":
+    SAVE_REFERENCE = "--save-reference" in sys.argv
     if "--snapshot" in sys.argv:
         SNAPSHOT = sys.argv[sys.argv.index("--snapshot") + 1]
     main()

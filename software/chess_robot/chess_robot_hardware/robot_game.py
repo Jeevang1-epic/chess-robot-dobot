@@ -37,6 +37,40 @@ from .robot_demo import (BOARD_IS_DEFAULT, BOARD_NAME, CFG_PATH, PORT, SQUARE_MM
 from .safety import SafetyFault
 
 OTHER = {"right": "left", "left": "right"}
+CONFIRM_WORDS = ("ok", "yes", "y", "done")
+
+
+def looks_typed(text):
+    """Operator text that is not a game command but an answer: a move (e7e5, Nf6, O-O) or OK / DONE."""
+    import re
+    t = (text or "").strip()
+    if t.lower() in CONFIRM_WORDS:
+        return True
+    return bool(re.fullmatch(r"[a-hA-H][1-8][a-hA-H][1-8][qrbnQRBN]?", t) or
+                re.fullmatch(r"([oO0]-[oO0](-[oO0])?|[KQRBNkqrbn]?[a-h]?[1-8]?x?[a-h][1-8](=?[QRBNqrbn])?)[+#]?", t))
+
+
+def parse_typed_move(board, text):
+    """A legal move from operator text (UCI e7e5 or SAN Nf6 / exd5 / O-O, any letter case), or None. The camera may
+    not read a move at a hard venue (glare, steep angle): typing it always works."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    cands = [t, t.lower()]
+    low = t.lower().replace("0", "o")
+    if low in ("o-o", "o-o-o", "o-o+", "o-o-o+", "o-o#", "o-o-o#"):
+        cands.insert(0, low.upper())
+    if t[0] in "kqrnb":                      # lower-case piece letter (b = pawn on the b-file first, then bishop)
+        cands.append(t[0].upper() + t[1:])
+    for s in cands:
+        for parse in (board.parse_uci, board.parse_san):
+            try:
+                mv = parse(s)
+            except ValueError:
+                continue
+            if mv in board.legal_moves:
+                return mv
+    return None
 STATE_PATH = REPO / ".runtime" / "robot_game_state.json"
 SLOTS = {"right": [(-185.0, -140.0), (185.0, -140.0), (-185.0, -105.0), (185.0, -105.0), (-185.0, -70.0), (185.0, -70.0),
                    (-185.0, -175.0), (185.0, -175.0), (-220.0, -105.0), (220.0, -105.0), (-220.0, -70.0), (220.0, -70.0)],
@@ -869,7 +903,7 @@ class Game(Demo):
                 self.program(side, steps, execute=True, z_floor=min(z, pz), name=f"{label}_pick_place{attempt + 1}")
                 end = dst_c
             self.come_home(side, end, tz, f"{label}_home{attempt + 1}")
-            if not self.piece_still_at(tag, src_xy):
+            if not self.piece_still_at(tag, src_xy, dst_xy=dst_xy):
                 break
         else:
             raise SafetyFault(f"pick failed ({label}, tag {tag}) after {len(tries)} tries (deeper and {PICK_SHIFT_MM:.0f} mm to "
@@ -936,7 +970,7 @@ class Game(Demo):
             raise SafetyFault(f"{label}: near the base the piece can only be carried {lift_mm:.0f} mm high, the way out needs "
                               f"{need:.0f} mm")
 
-    def piece_still_at(self, tag, src_xy):
+    def piece_still_at(self, tag, src_xy, dst_xy=None):
         """After a pick: is the piece still standing at its source (pick missed)?"""
         seen = self.vision.pieces(self.vision.grab())
         return tag in seen and math.dist(seen[tag], src_xy) < 10.0
@@ -1646,7 +1680,7 @@ class Game(Demo):
                     line = input()
                 except EOFError:
                     return
-                self.cmds.put(line.strip().lower())
+                self.cmds.put(line.strip())             # case kept: typed SAN moves (Nf6 vs b-pawn moves)
         threading.Thread(target=reader, daemon=True).start()
         print(self.MENU, flush=True)
 
@@ -1654,6 +1688,11 @@ class Game(Demo):
                 "e": "end", "end": "end", "stop": "end", "quit": "end", "q": "end",
                 "n": "restart", "new": "restart", "restart": "restart", "new game": "restart"}
     MENU = "Controls: P = pause   C = continue   N = new game   E = end   (type the letter + Enter, or press it in the camera window)"
+
+    def take_typed(self):
+        """The operator's last typed move / OK / DONE (once), or None."""
+        t = getattr(self, "typed", None); self.typed = None
+        return t
 
     def poll_commands(self):
         """Process terminal / window commands; blocks while paused. Returns None, 'end' or 'restart'."""
@@ -1673,7 +1712,12 @@ class Game(Demo):
                 c = "end"
             cmd = self.COMMANDS.get((c or "").strip().lower())
             if c and not cmd:
-                print(f"Unknown command '{c}'. {self.MENU}", flush=True)
+                if looks_typed(c):              # a move / OK / DONE: kept for the step that waits for it
+                    self.typed = c.strip(); self.log("operator_typed", text=self.typed)
+                    if self.paused and self.typed.lower() in CONFIRM_WORDS:
+                        cmd = "resume"          # OK / DONE after a problem also continues the game
+                else:
+                    print(f"Unknown command '{c}'. {self.MENU}  (or type a move like e7e5, or OK / DONE)", flush=True)
             if cmd == "end":
                 self.log("operator_end"); print("ENDING the game (saved; run without -NewGame to continue it later).", flush=True)
                 return "end"
@@ -1927,7 +1971,26 @@ class Game(Demo):
                     board_new, tags_new, ok = self.resync(board, tags, pending)
                 except SafetyFault as exc:
                     self.pause_on_fault(exc, "board re-check"); continue
+                if not ok:                                          # the operator may settle it by typing (camera unsure)
+                    t = (self.take_typed() or "").strip().lower()
+                    if t in ("ok", "yes", "y"):
+                        board_new, tags_new, ok = board, tags, True
+                        self.log("operator_confirmed_board", note="as before the interrupted move", move=pending.uci())
+                        print(f"OK: board taken as before {pending.uci()} - the robot chooses its move again", flush=True)
+                    elif t == "done":
+                        board_new, tags_new, ok = self._after(board, pending), self.apply_tags(board, pending, tags), True
+                        self.log("operator_confirmed_move", move=pending.uci())
+                        print(f"DONE: {board.san(pending)} taken as made on the board", flush=True)
+                    elif t:
+                        print(f"'{t}' not used here: type OK (board as before {board.san(pending)}) or DONE "
+                              f"({board.san(pending)} completed by hand)", flush=True)
+                    if ok and hasattr(self, "set_reference"):
+                        self.set_reference()
                 if not ok:
+                    if not waiting:
+                        print(f"  Camera cannot confirm the board. Fix the pieces, or type  DONE  if {board.san(pending)} "
+                              f"is now complete on the board, or  OK  if the board is as before it (piece put back).",
+                              flush=True)
                     waiting = True; time.sleep(2.0); continue       # re-check until the pieces are fixed
                 if waiting:
                     waiting = False; self.show(banner=None); print("Board matches now - continuing", flush=True)
@@ -1998,7 +2061,7 @@ class Game(Demo):
                 new_tags = self.apply_tags(board, mv, tags)
                 if a.plan_only:
                     board.push(mv); tags = new_tags; continue
-                t0 = time.time(); pending = mv
+                t0 = time.time(); pending = mv; self.typed = None   # an answer typed earlier is not for this move
                 self.execute(board, mv, legs, tags, ply)
                 errors, on = self.check(self._after(board, mv), new_tags, f"ply{ply:02d}_{mv.uci()}")
                 if errors and human_color is not None:

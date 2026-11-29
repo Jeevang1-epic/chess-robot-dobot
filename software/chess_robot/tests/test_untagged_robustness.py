@@ -390,3 +390,56 @@ def test_human_move_is_read_although_a_square_stays_hidden():
         p[sq] = 0.0; p[sq, c] = 1.0
     mv, info = g.infer(b, p)
     assert mv == chess.Move.from_uci("d7d6") and info["status"] == "ok", info
+
+
+# ---------- typed fallback (venue: glare / steep camera angle) ----------
+def _console_game():
+    from argparse import Namespace
+    g = game(); g.paused = False; g.collect = False; g.args = Namespace(guide=False)
+    g.cam = Namespace(key_cmds=queue.Queue(), quit_requested=False)
+    g.status_lines = lambda board, extra=None: []
+    g.probs = lambda n=1: None
+    g.infer = lambda board, p: (None, {"status": "ok", "disagree": []})     # camera sees nothing happen
+    return g
+
+
+def test_typed_move_is_taken_when_the_camera_does_not_see_it():
+    from chess_robot_hardware.robot_game import parse_typed_move
+    b = chess.Board(); b.push_uci("e2e4")
+    for text, uci in (("e7e5", "e7e5"), ("E7E5", "e7e5"), ("Nf6", "g8f6"), ("nf6", "g8f6"), ("b6", "b7b6"), ("d5", "d7d5")):
+        assert parse_typed_move(b, text) == chess.Move.from_uci(uci)
+    assert parse_typed_move(b, "e2e4") is None and parse_typed_move(b, "Ke2") is None and parse_typed_move(b, "ok") is None
+    c = chess.Board("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1")
+    assert parse_typed_move(c, "o-o") == parse_typed_move(c, "0-0") == chess.Move.from_uci("e8g8")
+    assert parse_typed_move(c, "O-O-O") == chess.Move.from_uci("e8c8")
+    g = _console_game(); g.cmds.put("xx9"); g.cmds.put("e5e4"); g.cmds.put("Nf6")
+    assert g.wait_human_move(b, None, {}) == chess.Move.from_uci("g8f6")
+    assert "human_move_typed" in g.logs and "reference" in g.logs
+
+
+def test_commands_still_work_and_ok_after_a_problem_continues():
+    g = _console_game(); g.cmds.put("E")
+    assert g.poll_commands() == "end"
+    g = _console_game(); g.paused = True; g.cmds.put("DONE")
+    assert g.poll_commands() is None and not g.paused and g.take_typed() == "DONE" and g.take_typed() is None
+    g = _console_game(); g.cmds.put("hello")
+    assert g.poll_commands() is None and g.take_typed() is None              # not a move: only "unknown command"
+
+
+def test_a_made_pick_with_a_hidden_source_is_not_repeated():
+    """2026-11-29 pick test: Ng1-f3 made at the first try, but the f1 bishop leaning over g1 (side camera) kept the
+    classifier at 'there' (P(empty) 0.0, change 15.6); the arm went 5 more times. A big source change plus a piece
+    arriving at the target = picked. A nudge (small change) or nothing arriving still means: try again."""
+    from chess_robot_hardware.piece_vision import square_xy as sxy
+    g = game(); g.collect = False
+    p = np.zeros((64, 3)); p[:, 0] = 1.0; p[chess.G1] = [0.0, 0.0, 1.0]
+    g.probs = lambda frames=1: p
+    g._before = np.zeros((576, 576), np.uint8); g.top_or_none = lambda: g._before
+    ch = {chess.G1: 15.6, chess.F3: 30.0}
+    g.square_changed = lambda sq, a, b: ch.get(sq, 0.0)
+    assert g.piece_still_at(114, sxy(chess.G1), dst_xy=sxy(chess.F3)) is False
+    assert "pick_check_source_hidden" in g.logs
+    ch[chess.F3] = 1.0                                                  # nothing arrived: the pick missed
+    assert g.piece_still_at(114, sxy(chess.G1), dst_xy=sxy(chess.F3)) is True
+    ch[chess.F3] = 30.0; ch[chess.G1] = 4.65                            # only nudged
+    assert g.piece_still_at(114, sxy(chess.G1), dst_xy=sxy(chess.F3)) is True
