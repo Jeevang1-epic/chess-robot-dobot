@@ -20,6 +20,7 @@
     setup            Run once at a new place (venue) or after moving the camera / a Dobot base: registers the camera
                      on the EMPTY board, saves it, checks the light, calibrates both arms (they move) and reports
                      which squares the arms reach and how to move a base if needed.
+    restore-model    Put the previous piece model back (the newest latest_before_*.pt, or -Classifier <file>).
     roscon           The venue in one go: camera check (aim), set-up, then a new human-vs-robot game (-Guide, -RobotSkill pass on).
     aim              Camera check (no robot motion): green OK when the camera is placed right; tells you how far it is
                      from the tested place (distance, height, tilt) and which way to move it. -SaveReference stores it.
@@ -50,7 +51,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo", "robot-game", "play", "setup", "venue-train", "reach-check", "aim", "roscon")]
+    [ValidateSet("doctor", "calibrate", "camera-only", "dry-run", "supervised-test", "autonomous-game", "robot-demo", "robot-game", "play", "setup", "venue-train", "reach-check", "aim", "roscon", "restore-model")]
     [string]$Mode = "doctor",
     [ValidateSet("big", "small")]
     [string]$Board = "big",              # play / setup / reach-check: big = 279 mm board (default), small = 240 mm board, one Dobot
@@ -95,6 +96,20 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($Mode -eq "restore-model") {
+    # put the previous piece model back (the one a training replaced): the newest latest_before_*.pt, or the file
+    # given with -Classifier; the model being replaced is kept as latest_replaced_<time>.pt
+    $Dir = Join-Path $PSScriptRoot ".runtime\piece_model"
+    $Src = if ($Classifier) { (Resolve-Path $Classifier -ErrorAction Stop).Path } else {
+        (Get-ChildItem $Dir -Filter "latest_before_*.pt" | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName }
+    if (-not $Src) { throw "no backup model (latest_before_*.pt) in $Dir" }
+    $Cur = Join-Path $Dir "latest.pt"
+    $Keep = Join-Path $Dir ("latest_replaced_{0}.pt" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
+    Copy-Item $Cur $Keep; Copy-Item $Src $Cur -Force
+    Write-Host "Restored the piece model from $Src (the replaced one is kept as $Keep)" -ForegroundColor Green
+    Write-Host "Restore the code too:  git checkout before-home-training-20261129   (back to main:  git checkout main)" -ForegroundColor Cyan
+    exit 0
+}
 if ($Mode -eq "roscon") {
     # the venue in one command: camera check (close the window with q when it is green), set-up (empty board ->
     # start position -> GO), then a new human-vs-robot game

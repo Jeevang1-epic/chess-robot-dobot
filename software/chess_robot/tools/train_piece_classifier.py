@@ -120,6 +120,10 @@ def venue_light(x):
     dark = x * gain
     dark = dark + torch.randn_like(x) * torch.empty(n, 1, 1, 1, device=dev).uniform_(0.0, 0.03) * (dark / 0.5).clamp(min=1e-4).sqrt()
     x = torch.where(pick(0.35), dark, x)
+    # too bright: exposure gain 1.4-2.6, clipped like a saturated sensor (2026-11-29: exposure turned up to 60 ms,
+    # white pieces on light squares washed out)
+    bright = (x * torch.exp(torch.empty(n, 1, 1, 1, device=dev).uniform_(math.log(1.4), math.log(2.6)))).clamp(0, 1)
+    x = torch.where(pick(0.2), bright, x)
     # shadow edge across the crop: one side 30-70 % of the light
     a = torch.rand(n, 1, 1, device=dev) * 2 * math.pi; lo = 0.3 + 0.4 * torch.rand(n, 1, 1, device=dev)
     s = ((torch.cos(a) * (xx - 0.5) + torch.sin(a) * (yy - 0.5)) * (2 + 6 * torch.rand(n, 1, 1, device=dev)) + 0.5).clamp(0, 1)
