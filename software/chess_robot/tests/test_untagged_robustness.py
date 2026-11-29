@@ -611,3 +611,21 @@ def test_a_half_finished_capture_is_recognised():
     p[chess.D4] = 0.0; p[chess.D4][CLS["black"]] = 1.0                     # knight still there: not done
     assert g.capture_leg_done(b, mv) is False
     assert g.capture_leg_done(b, chess.Move.from_uci("g1f3")) is False     # not a capture
+
+
+def test_a_still_change_far_from_the_move_does_not_hold_the_robot(monkeypatch):
+    """2026-11-29 18:15: something on a6 held Qxd4 (d1, d4) for 60 s and paused the game."""
+    import chess_robot_hardware.untagged_game as ug
+    monkeypatch.setattr(ug.time, "sleep", lambda s: None)
+    c = np.zeros(64); c[chess.A6] = 30.0
+    g = game(c); g._move_sq = frozenset({chess.D1, chess.D4})
+    g.top_or_none = lambda: np.zeros((576, 576), np.uint8); g.top_grey = lambda: np.zeros((576, 576), np.uint8)
+    g.pieces_as_expected = lambda sq, exp: False
+    g.wait_board_clear(g._move_sq, expected=np.zeros(64, int))
+    assert "far_change_ignored" in g.logs
+    c[chess.A6] = 0.0; c[chess.D2] = 30.0; g.logs.clear()                  # next to the move: still waits
+    monkeypatch.setattr(ug, "CLEAR_WAIT_S", 0.0)
+    import pytest
+    from chess_robot_hardware.safety import SafetyFault
+    with pytest.raises(SafetyFault):
+        g.wait_board_clear(g._move_sq, expected=np.zeros(64, int))

@@ -426,6 +426,15 @@ class UntaggedGame(Game):
                     return
             else:
                 quiet_since = None
+            far = intruders and all(min(chess.square_distance(q, m) for m in (self._move_sq or allowed or {q})) >= 2
+                                    for q in intruders)
+            if far and not moving and quiet_since and time.time() - quiet_since >= SHADOW_CHECK_S:
+                # 2026-11-29 18:15: a change on a6 (nowhere near Qxd4) held the robot 60 s and paused the game. Far from
+                # every square of the move the arm does not touch it; a really knocked piece is still caught by the
+                # board check after the move
+                self.log("far_change_ignored", squares=[chess.square_name(q) for q in intruders][:8])
+                self.show(banner=None)
+                return
             if time.time() - t0 > CLEAR_WAIT_S and intruders and not moving:
                 raise SafetyFault("something changed on the board at " + " ".join(chess.square_name(q) for q in intruders[:6])
                                   + ": put the pieces back as they were (or remove the object), then type C")
@@ -666,6 +675,13 @@ class UntaggedGame(Game):
             if not errors:
                 self.set_reference(); self._move_sq = frozenset(); self._left_sq = frozenset(); self.keep_confirmed(board, label)
                 return [], on
+            if (not label.startswith("start") and getattr(getattr(self, "args", None), "mode", "") == "human"
+                    and not any(chess.parse_square(e.split(":")[0]) in self._move_sq for e in errors)
+                    and self.confirmed_move(board) is not None):
+                # 2026-11-29: the human answered right after the robot's move; the check waited up to 10 s before the
+                # caller took that move - the robot's own squares are fine, so hand it over now
+                self.log("human_replied_during_check", squares=[e.split(":")[0] for e in errors][:6])
+                return errors, on
             if time.time() > t_end:
                 if not (label.startswith("start") and hasattr(self, "cmds")):
                     return errors, on
