@@ -787,7 +787,9 @@ class UntaggedGame(Game):
             # 2026-11-29 18:29: the queen stood on the relay square c4 (piece seen 0.96) but read as the wrong colour, and
             # COM5's leg gave up - for a relay leg "a piece is there" is enough
             while not self.collect and (float(1.0 - self.probs(2)[a][CLS["empty"]]) if relay else float(self.probs(2)[a][want])) < 0.5:
-                c = self.changes_since_reference() if i == 0 else None
+                # 30 Nov 18:19: Bxa6 leg 2 - the f1 bishop (hidden behind the leaning e1 king) "not seen", game paused.
+                # Any leg whose source no earlier leg touched: unchanged there = the piece is there (pick check verifies)
+                c = self.changes_since_reference() if not relay else None
                 if c is not None and c[a] < KNOCK_CHANGE_MIN:        # no real change there (a hidden / misread piece)
                     self.log("classifier_doubt_static", squares=[chess.square_name(a)], note="source of the robot move")
                     break
@@ -1084,7 +1086,10 @@ class UntaggedGame(Game):
             b2 = board.copy(); b2.push(pending); t2 = self.apply_tags(board, pending, tags)
             un = self.unexplained_hard(b2, p, touched=frozenset(move_squares(board, pending)))
             c = self.changes_since_reference()
-            if un and c is not None and all(chess.parse_square(q) == pending.to_square and c[pending.to_square] >= ARRIVAL_CHANGE_MIN
+            # never for a capture: there the change can be the captured piece leaving (30 Nov 18:20: Bxa6 taken as made
+            # while the bishop still stood on f1 - the game then thought its bishop was on a6)
+            if un and c is not None and not board.is_capture(pending) and all(
+                    chess.parse_square(q) == pending.to_square and c[pending.to_square] >= ARRIVAL_CHANGE_MIN
                                            and np.asarray(p)[pending.from_square].argmax() == CLS["empty"] for q in un):
                 self.log("resync_destination_seen_by_change", square=chess.square_name(pending.to_square)); un = []
             if not un:
