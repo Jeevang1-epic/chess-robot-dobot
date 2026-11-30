@@ -237,7 +237,15 @@ class Demo:
         ns = Namespace(arm_side=side, port=PORT[side], program=str(pf), output=str(self.run_dir / f"exec_{self.n_prog:03d}_{side}_{name}"),
                        snap_dir=None, expected_bias=[0.0, 0.0, 0.0], min_lift_for_rotation_mm=0.0,
                        execute=execute, confirm_go="GO" if execute else "")
-        return run_program(ns)
+        try:
+            return run_program(ns)
+        except SafetyFault:
+            raise
+        except (OSError, ValueError) as exc:
+            # 2026-11-30: both Dobots dropped off USB mid-move (serial "Access is denied") and the game CRASHED. A lost
+            # port pauses the game instead: replug, then C (a Dobot that restarted is recalibrated by itself)
+            raise SafetyFault(f"{PORT[side]} USB connection lost ({type(exc).__name__}: {str(exc)[:80]}) - check its USB "
+                              "cable / hub and power, replug, then type C") from exc
 
     # ---------- checks ----------
     def preflight(self):

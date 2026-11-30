@@ -940,8 +940,14 @@ class Game(Demo):
         tries = [(pick_z, np.zeros(2)), (retry_z, -u_t * PICK_SHIFT_MM), (retry_z, u_t * PICK_SHIFT_MM), (retry_z, np.zeros(2)),
                  (retry_z, -u_r * PICK_SHIFT_MM), (retry_z - PICK_EXTRA_RETRY_MM, u_r * PICK_SHIFT_MM),
                  (retry_z, -u_t * W), (retry_z, u_t * W)]
+        def safe(pt, zz):                        # inside the joint limits with a margin (30 Nov: f1 inward retry, J2 -5.03)
+            try:
+                j = arm.kin.ik_mm(float(pt[0]), float(pt[1]), float(zz), 0.0)
+            except Exception:
+                return False
+            return j[1] >= -4.0 and j[1] <= 84.0 and -59.0 <= j[2] - j[1] <= 84.0
         tries = tries[:1] + [(zz, sh) for zz, sh in tries[1:]
-                             if all(arm._ik_ok(src + corr + sh, h) for h in (zz, tz)) and arm._ik_ok(dst + corr + sh, tz)]
+                             if all(safe(src + corr + sh, h) for h in (zz, tz)) and safe(dst + corr + sh, tz)]
         # 2026-11-28: knight on d4 (28 cm out) missed 3x at the right height - the cup came down beside its top plate;
         # the retries now also look a few mm to each side and in / out (each checked by the camera)
         dst0 = dst_c.copy()
@@ -955,7 +961,8 @@ class Game(Demo):
                 if vs:
                     to_source(f"{label}_to_src{attempt + 1}")
                 else:
-                    self.program(side, self.lateral(home, out) + self.vertical(hz, tz) + self.lateral(out, src_c),
+                    # the same base-avoiding way as the first try (30 Nov: a straight line to f1 bent J2 past -5 deg)
+                    self.program(side, self.lateral(home, out) + self.vertical(hz, tz) + self.lateral_at(arm, out, src_c, tz),
                                  execute=True, name=f"{label}_to_src{attempt + 1}", fast=True)
             if vs:                     # in low, pick, out low, up (the program starts at the low height)
                 S = vs[1]
@@ -1016,19 +1023,29 @@ class Game(Demo):
             self._board_now = prev
         return None
 
+    @staticmethod
+    def joints_ok(arm, pt, z):
+        """Point reachable at height z with a margin to the Dobot joint limits (J2 -5..85, J3-J2 -60..85)."""
+        try:
+            j = arm.kin.ik_mm(float(pt[0]), float(pt[1]), float(z), 0.0)
+        except Exception:
+            return False
+        return -4.5 <= j[1] <= 84.5 and -59.5 <= j[2] - j[1] <= 84.5
+
     def lateral_at(self, arm, a, b, z, depth=0):
         """Lateral steps a -> b at height z; near the base a straight line between two reachable points can pass where
         the arm cannot stay that high (2026-11-28 sim: castling e1 -> g1 at travel height, J2 -5.01 deg), so the way is
         bent outward through a midpoint where it can (one-Dobot boards only, near_base_lift_out)."""
         a, b = np.asarray(a, float), np.asarray(b, float)
-        if not self.cfg.get("near_base_lift_out") or all(arm._ik_ok(a + (b - a) * k / 20.0, z) for k in range(21)):
+        if all(self.joints_ok(arm, a + (b - a) * k / 20.0, z) for k in range(21)):
             return self.lateral(a, b)
+        # 30 Nov (big board): a pick retry from the park pose to f1 bent J2 to -5.03 deg - bent ways on both boards
         if depth >= 3:
             raise SafetyFault(f"no way at height {z:.0f} mm from {np.round(a)} to {np.round(b)} (too close to the base)")
         m = (a + b) / 2.0; r = float(np.linalg.norm(m))
         for extra in np.arange(10.0, 160.0, 10.0):
             mo = m * (r + extra) / max(r, 1.0)
-            if arm._ik_ok(mo, z):
+            if self.joints_ok(arm, mo, z):
                 return self.lateral_at(arm, a, mo, z, depth + 1) + self.lateral_at(arm, mo, b, z, depth + 1)
         raise SafetyFault(f"no way at height {z:.0f} mm from {np.round(a)} to {np.round(b)} (too close to the base)")
 
