@@ -395,7 +395,7 @@ class Game(Demo):
             return None
         return float(tot[i]), float(D[i]), float(S[i]), float(L[i]), pick
 
-    def recalibrate(self, side, uptime_s, rebooted, force_radial=None):
+    def recalibrate(self, side, uptime_s, rebooted, force_radial=None, max_move_mm=25.0):
         """Camera J1 sweep of one arm; fits base position + yaw with the measured tool length held fixed.
 
         Search space: J1 zero offset (+-25 deg after a power cycle, +-4 deg otherwise) x straight base slide along
@@ -446,6 +446,12 @@ class Game(Demo):
             for dj, fr in frames.items():
                 cv2.imwrite(str(self.run_dir / "snapshots" / f"cal_{arm.c['name']}_w{wview:+.0f}_{dj:+.0f}.png"), fr)
             result = self.sweep_search(frames, (h["j1_deg"], yaw0, ax0, fwd, tool, rf, H), dmax)
+            if result is not None and max_move_mm is not None and math.hypot(result[2], result[3]) > max_move_mm:
+                # 30 Nov 13:34: a wrong cup match said COM5's base moved 40 mm; every pick then missed. In a game the
+                # bases do not move: a big jump is a wrong match - try the next view (set-up allows real moves)
+                self.log("sweep_jump_rejected", arm=arm.c["name"], wrist_deg=wview,
+                         base_shift_mm=round(math.hypot(result[2], result[3]), 1))
+                result = None
             self.log("sweep_try", arm=arm.c["name"], wrist_deg=wview, found=result is not None,
                      worst_px=None if result is None else round(float(max(v[0] for v in result[4].values())), 1))
             if result is not None:
@@ -1794,7 +1800,7 @@ class Game(Demo):
         for side in [s for s in ("right", "left") if s not in self.disabled]:
             self.show(title=f"Calibrating {self.arms[side].c['name']} (camera sweep)")
             try:
-                self.recalibrate(side, ups[side], rebooted=True)
+                self.recalibrate(side, ups[side], rebooted=True, max_move_mm=None)
             except SafetyFault as exc:
                 if side == "right":
                     raise                                   # the robot's own arm (White) is required

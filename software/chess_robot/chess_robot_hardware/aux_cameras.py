@@ -36,6 +36,12 @@ class AuxCameras(threading.Thread):
             cap = cv2.VideoCapture(src, cv2.CAP_DSHOW) if isinstance(src, int) else cv2.VideoCapture(src)
             if not cap.isOpened():
                 cap.release(); return None
+            if isinstance(src, int):
+                # small compressed video: a webcam's default (1080p uncompressed) shares the USB with the pole camera
+                # and starved it (30 Nov: identical calibration photos, COM6 not calibrated with a 3rd camera)
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, REC_WH[0]); cap.set(cv2.CAP_PROP_FRAME_HEIGHT, REC_WH[1])
+                cap.set(cv2.CAP_PROP_FPS, 10)
             for _ in range(15):                                  # first frames are often empty or black
                 ok, f = cap.read()
                 if not ok or f is None or not f.size:
