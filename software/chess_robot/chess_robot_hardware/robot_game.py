@@ -87,7 +87,7 @@ PROMOTED_TAGS = list(range(PROMOTED_TAG_MIN, PROMOTED_TAG_MIN + 16))   # promote
 # overrides): White's beside the h-file just past the middle, reached by COM5 that also reaches rank 8 (bases 8 cm
 # from the squares); Black's mirrored for COM6. Clear of the capture slots.
 SPARE_QUEEN_XY = {"white": (185.0, 35.0), "black": (-185.0, -35.0)}
-CAL_RMS_MAX_MM = 2.5        # camera J1 sweep fit accepted up to this (COM6 0.19-0.27 mm; COM5 1.22 mm on 2026-11-27 at the
+CAL_RMS_MAX_MM = 3.0        # camera J1 sweep fit accepted up to this (COM6 0.19-0.27 mm; COM5 1.22 mm on 2026-11-27 at the
                             # image edge; a wrongly detected cup gives many mm) - picks tolerate a few mm
 PICK_EXTRA_RETRY_MM = 2.0
 PICK_WIDE_SHIFT_MM = 8.0     # last retries: a piece put down off-centre by hand
@@ -689,7 +689,9 @@ class Game(Demo):
                     # 2026-11-27: black on the new board's very dark squares needed 18 ms instead of 7.8)
                     tuned = True; print(f"Camera unsure about {' '.join(wrong)}: trying other exposures...", flush=True)
                     self.tune_exposure_by_pieces(); continue
-                if tuned and hasattr(self, "probs") and time.time() - t0 > 12.0 and len(wrong) <= 16:
+                if (tuned or len(wrong) <= 4) and hasattr(self, "probs") and time.time() - t0 > 10.0 and len(wrong) <= 16:
+                    # 30 Nov: f1 / g1 flickered (pieces leaning over them), the exposure retune never ran and the start
+                    # waited forever - a few doubted squares are offered to the operator after 10 s
                     # a new board / camera angle the classifier does not know yet: the operator confirms the start
                     # position (2026-11-27 small board: 8-13 squares of Black's back ranks doubted from the side)
                     ans = input(f"Camera unsure about {len(wrong)} squares ({' '.join(wrong[:12])}). Is the board in the "
