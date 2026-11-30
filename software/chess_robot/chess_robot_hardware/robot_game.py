@@ -87,7 +87,7 @@ PROMOTED_TAGS = list(range(PROMOTED_TAG_MIN, PROMOTED_TAG_MIN + 16))   # promote
 # overrides): White's beside the h-file just past the middle, reached by COM5 that also reaches rank 8 (bases 8 cm
 # from the squares); Black's mirrored for COM6. Clear of the capture slots.
 SPARE_QUEEN_XY = {"white": (185.0, 35.0), "black": (-185.0, -35.0)}
-CAL_RMS_MAX_MM = 1.5        # camera J1 sweep fit accepted up to this (COM6 0.19-0.27 mm; COM5 1.22 mm on 2026-11-27 at the
+CAL_RMS_MAX_MM = 2.5        # camera J1 sweep fit accepted up to this (COM6 0.19-0.27 mm; COM5 1.22 mm on 2026-11-27 at the
                             # image edge; a wrongly detected cup gives many mm) - picks tolerate a few mm
 PICK_EXTRA_RETRY_MM = 2.0
 PICK_WIDE_SHIFT_MM = 8.0     # last retries: a piece put down off-centre by hand
