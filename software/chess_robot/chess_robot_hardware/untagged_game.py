@@ -57,6 +57,7 @@ OCCLUDED_MIN = 0.25          # share of a square's centre hidden behind neighbou
 LEAN_PIECE_H_MM = 55.0       # piece height used for the picture a piece throws onto the squares behind it
 LEAN_PIECE_R_MM = 20.0       # half-width of a piece picture (25 mm cube on a round base, with its edge blur)
 HIDDEN_UNCHANGED_MIN = 0.8   # share of the visible rest of a hidden square that must look as before (grey change < 12)
+STATIC_DOUBT_MAX = 6.0       # human move: an old doubt away from the move that changed less than this is excused
 STATIC_MAX = 2.0             # a square whose image changed less than this since the last confirmed position is "unchanged"
 HUMAN_STILL_S = 0.5          # human move taken after the board was still this long (2026-11-29 demo speed: was 1.5 s)
 PICK_SURE_THERE = 0.05       # pick check: classifier P(empty) below this = the piece is surely still on its square
@@ -900,7 +901,19 @@ class UntaggedGame(Game):
         if c is None:
             return None
         squares = move_squares(board, mv); bad = [chess.parse_square(n) for n in info["disagree"]]
-        if bad and all(q not in squares and c[q] < STATIC_MAX for q in bad) and all(c[q] >= STATIC_MAX for q in squares):
+        b2 = board.copy(); b2.push(mv)
+        exp = {q: CLS["white" if pc.color else "black"] for q, pc in b2.piece_map().items()}
+
+        def excused(q):
+            # 30 Nov 15:32-15:36: f1 / g1 misread since Nf3 (leaning pieces, a captured knight beside g1) blocked the
+            # human's h4-h3 for 4 minutes - an old doubt away from the move is excused when it barely changed or when
+            # pieces lean over it in the picture
+            if q in squares:
+                return False
+            if c[q] < STATIC_DOUBT_MAX:
+                return True
+            return max(self.hiding(q, exp, seen)[0] for seen in ("empty", "white", "black")) >= OCCLUDED_MIN
+        if bad and all(excused(q) for q in bad) and all(c[q] >= STATIC_MAX for q in squares):
             self.log("classifier_doubt_static", squares=info["disagree"][:8], note=f"human move {mv.uci()} accepted")
             return mv
         return None

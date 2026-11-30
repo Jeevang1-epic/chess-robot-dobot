@@ -88,7 +88,7 @@ def test_human_move_accepted_despite_a_static_doubt_elsewhere():
 
 def test_human_move_refused_when_the_doubtful_square_changed_or_the_move_did_not():
     b = chess.Board(); mv = chess.Move.from_uci("e2e4"); info = {"status": "mismatch", "margin": 6.0, "disagree": ["h7"]}
-    c = np.zeros(64); c[chess.E2] = c[chess.E4] = 25.0; c[chess.H7] = 2 * STATIC_MAX      # hand / piece really at h7
+    c = np.zeros(64); c[chess.E2] = c[chess.E4] = 25.0; c[chess.H7] = 10.0                # hand / piece really at h7
     assert game(c).judge_human_move(b, mv, info) is None
     c = np.zeros(64); c[chess.E2] = 25.0                                                  # to-square unchanged
     assert game(c).judge_human_move(b, mv, info) is None

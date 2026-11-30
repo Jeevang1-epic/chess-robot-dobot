@@ -2043,7 +2043,9 @@ class Game(Demo):
                 c = "end"
             if c and c.strip().lower() in self.BRIGHT_KEYS:
                 f = self.BRIGHT_STEP if self.BRIGHT_KEYS[c.strip().lower()] > 0 else 1.0 / self.BRIGHT_STEP
-                self.apply_exposure(float(self.cfg.get("camera_exposure_us", 10000.0)) * f, "operator key")
+                # keys stay within 3-25 ms (30 Nov: Up held to 60 ms washed the board out)
+                us = float(np.clip(float(self.cfg.get("camera_exposure_us", 10000.0)) * f, 3000.0, 25000.0))
+                self.apply_exposure(us, "operator key")
                 continue
             cmd = self.COMMANDS.get((c or "").strip().lower())
             if c and not cmd:
