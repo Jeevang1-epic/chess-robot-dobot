@@ -910,6 +910,11 @@ class UntaggedGame(Game):
             # 30 Nov 15:32-15:36: f1 / g1 misread since Nf3 (leaning pieces, a captured knight beside g1) blocked the
             # human's h4-h3 for 4 minutes - an old doubt away from the move is excused when it barely changed or when
             # pieces lean over it in the picture
+            if q == mv.to_square and not board.is_capture(mv):
+                # 30 Nov 18:46: g7-g6 was the clear best guess, but the pawn on g6 hid behind its leaning neighbours.
+                # The target may be hidden when it visibly changed and the from-square changed too
+                return (c[q] >= STATIC_MAX and c[mv.from_square] >= STATIC_MAX
+                        and max(self.hiding(q, exp, seen)[0] for seen in ("empty", "white", "black")) >= OCCLUDED_MIN)
             if q in squares:
                 return False
             if c[q] < STATIC_DOUBT_MAX:

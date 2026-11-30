@@ -675,3 +675,17 @@ def test_extra_cameras_never_hold_up_the_game(tmp_path):
     disp = np.zeros((972, 1296, 3), np.uint8); th = np.full((THUMB_WH[1], THUMB_WH[0], 3), 200, np.uint8)
     out = paste_thumbnails(disp, [th, th])
     assert out[60, 1200].sum() > 0 and out[60, 100].sum() == 0
+
+
+def test_a_human_move_whose_target_hides_behind_leaning_pieces_is_taken():
+    """30 Nov 18:46: g7-g6 was the best guess but g6 hid behind its leaning neighbours - the human waited a minute."""
+    b = chess.Board(); b.push_uci("e2e4"); mv = chess.Move.from_uci("g7g6")
+    info = {"status": "mismatch", "margin": 6.0, "disagree": ["g6"]}
+    c = np.zeros(64); c[chess.G7] = 30.0; c[chess.G6] = 12.0
+    g = game(c); g.hiding = lambda sq, expected, seen: (1.0 if sq == chess.G6 else 0.0, None)
+    assert g.judge_human_move(b, mv, info) == mv
+    g.hiding = lambda sq, expected, seen: (0.0, None)                      # not hidden: a real doubt, wait
+    assert g.judge_human_move(b, mv, info) is None
+    c2 = np.zeros(64); c2[chess.G6] = 12.0                                 # from-square unchanged: nothing moved
+    g2 = game(c2); g2.hiding = lambda sq, expected, seen: (1.0, None)
+    assert g2.judge_human_move(b, mv, info) is None
