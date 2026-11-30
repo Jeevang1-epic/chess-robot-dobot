@@ -72,6 +72,14 @@ def pose_from_anchor_centres(K, dist, anchor_px, anchors_mm, T_guess):
     if len(ids) >= 4:
         ok, rvec, tvec = cv2.solvePnP(obj, img, K, dist, flags=cv2.SOLVEPNP_IPPE)
     ok, rvec, tvec = cv2.solvePnP(obj, img, K, dist, rvec, tvec, True, flags=cv2.SOLVEPNP_ITERATIVE)
+    if len(ids) >= 4:
+        # 30 Nov 18:31: a spare printed marker 42 on a paper beside the board was read instead of the real one - the
+        # pose came out 16-24 cm off and every start stopped. A marker far from where the others put it is dropped.
+        err = np.linalg.norm(cv2.projectPoints(obj, rvec, tvec, K, dist)[0].reshape(-1, 2) - img, axis=1)
+        if float(err.max()) > 15.0:
+            keep = [i for i in range(len(ids)) if i != int(err.argmax())]
+            r0 = cv2.Rodrigues(T_guess[:3, :3])[0]; t0 = T_guess[:3, 3].reshape(3, 1).copy()
+            ok, rvec, tvec = cv2.solvePnP(obj[keep], img[keep], K, dist, r0, t0, True, flags=cv2.SOLVEPNP_ITERATIVE)
     T = np.eye(4); T[:3, :3] = cv2.Rodrigues(rvec)[0]; T[:3, 3] = tvec.ravel()
     return T
 
