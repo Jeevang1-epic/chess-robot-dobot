@@ -840,8 +840,21 @@ class Game(Demo):
         pc = board.piece_at(s)
         can = lambda sd, q, p=pc: self.can(sd, q, p)                    # noqa: E731 - reach for the moving piece
         mid = np.add(square_xy(s), square_xy(t)) / 2
+        path = set(chess.SquareSet(chess.between(s, t)))
+        colour = (chess.square_file(s) + chess.square_rank(s)) % 2
+
+        def looks_legal(q):
+            # 30 Nov: a bishop was handed over on a square of the other colour - legal-looking hand-over squares first:
+            # on the move's own line, then (bishop) its own colour, then the rest; nearest to the middle within each
+            if q in path:
+                return 0
+            diag = abs(chess.square_file(s) - chess.square_file(t)) == abs(chess.square_rank(s) - chess.square_rank(t))
+            same_colour = (chess.square_file(q) + chess.square_rank(q)) % 2 == colour
+            if pc is not None and same_colour and (pc.piece_type == chess.BISHOP or (pc.piece_type == chess.QUEEN and diag)):
+                return 1
+            return 2
         relays = sorted((sq for sq in chess.SQUARES if sq not in occupied and sq not in (s, t)
-                         and can(mover, sq) and can(other, sq)), key=lambda q: math.dist(square_xy(q), mid))
+                         and can(mover, sq) and can(other, sq)), key=lambda q: (looks_legal(q), math.dist(square_xy(q), mid)))
         if can(mover, s) and can(mover, t):
             main = [(mover, s, t)]
         elif can(mover, s) and can(other, t) and relays:
