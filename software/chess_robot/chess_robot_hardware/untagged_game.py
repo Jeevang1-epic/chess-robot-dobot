@@ -627,7 +627,7 @@ class UntaggedGame(Game):
             errors, on = self._check_once(board, tags, label)
             if label.startswith("start"):
                 static = []                     # a new game: nothing is excused (a leftover piece also looks "unchanged")
-                if board.move_stack:            # a resumed game: squares hidden behind neighbours as at the resume
+                if True:                        # new or resumed game: squares hidden behind leaning neighbours
                     exp0 = tag_colors(tags)     # (2026-11-29: f1 behind the e1 king asked for OK at every start)
                     hid = [e for e in errors if self._hidden_now(e, exp0)]
                     if hid:
@@ -697,7 +697,7 @@ class UntaggedGame(Game):
                     c = self.cmds.get(timeout=1.0)
                 except Exception:
                     c = None
-                if c and c.strip().lower() in ("ok", "y", "yes"):
+                if c and c.strip().lower() in ("ok", "y", "yes", "go"):
                     self.log("operator_confirmed_board", squares=[e.split(":")[0] for e in errors][:8])
                     self.show(banner=None); self.set_reference(); return [], on
                 if c:

@@ -677,7 +677,12 @@ class Game(Demo):
             self.show(title="NEW GAME - set up the start position", lines=["checking all 32 pieces..."])
             last = None; t0 = time.time(); tuned = False; same_wrong, same_since = None, time.time()
             while True:
-                ok, wrong, hidden = self.compare(self.scan_union(), start_tags())
+                placement = self.scan_union()
+                if hasattr(self, "fill_hidden"):
+                    # 30 Nov: f1 / g1 behind the leaning e1 king and knights asked for OK at every new game - squares the
+                    # pieces lean over (from this camera side) count as their start piece, as at a resume
+                    placement, _ = self.fill_hidden(placement, start_tags())
+                ok, wrong, hidden = self.compare(placement, start_tags())
                 if ok:
                     break
                 if wrong != same_wrong:                 # still being set up: the wrong squares change
@@ -696,7 +701,7 @@ class Game(Demo):
                     # position (2026-11-27 small board: 8-13 squares of Black's back ranks doubted from the side)
                     ans = input(f"Camera unsure about {len(wrong)} squares ({' '.join(wrong[:12])}). Is the board in the "
                                 "start position? Type OK + Enter to start, Enter to keep checking: ").strip().lower()
-                    if ans in ("ok", "y", "yes", "start"):
+                    if ans in ("ok", "y", "yes", "start", "go"):          # 30 Nov: GO typed here was ignored
                         self.log("operator_confirmed_start", squares=wrong); break
                     t0 = time.time()
                 msg = (f"Put these pieces on their start squares: {' '.join(wrong)}" if wrong
