@@ -527,6 +527,21 @@ class Game(Demo):
                 print("WARNING: none of the table markers 40-43 is readable - checking the camera on the board alone", flush=True)
                 self.log("camera_no_markers")
         else:
+            if len(anchor_px) >= 4:
+                # 30 Nov 18:31: a spare printed marker 42 on a paper beside the board was read instead of the real one:
+                # "camera moved 157 mm", every start stopped. The marker that disagrees with the other three is dropped.
+                keys = list(anchor_px)
+                def resid(ks):
+                    a, b = [cam.ray(anchor_px[k], 0.0) for k in ks], [np.asarray(ref[str(k)], float) for k in ks]
+                    th0, t0 = rigid_fit_2d(a, b); R = np.array([[math.cos(th0), -math.sin(th0)], [math.sin(th0), math.cos(th0)]])
+                    return [float(np.linalg.norm(R @ np.asarray(p) + t0 - q)) for p, q in zip(a, b)]
+                r_all = resid(keys)
+                if max(r_all) > 15.0:
+                    best = min(keys, key=lambda k: max(resid([q for q in keys if q != k])))
+                    if max(resid([q for q in keys if q != best])) <= 8.0:
+                        self.log("camera_marker_ignored", marker=int(best), note="disagrees with the other markers")
+                        print(f"Table marker {best} ignored (it does not agree with the others - a spare marker in view?)", flush=True)
+                        anchor_px = {k: v for k, v in anchor_px.items() if k != best}
             th, t = rigid_fit_2d([cam.ray(uv, 0.0) for uv in anchor_px.values()], [ref[str(k)] for k in anchor_px])
         if not anchor_px and full_pose:
             how = None
