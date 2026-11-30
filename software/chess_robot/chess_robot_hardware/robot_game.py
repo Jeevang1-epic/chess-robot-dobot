@@ -93,7 +93,7 @@ PICK_EXTRA_RETRY_MM = 2.0
 PICK_WIDE_SHIFT_MM = 8.0     # last retries: a piece put down off-centre by hand
 PICK_SHIFT_MM = 4.0          # retries also try this far to each side / in / out (cup missed the top plate)   # third pick try this much below the retry (2026-11-27: new place, first picks missed high)
 CAL_MOTION_GREY = 25        # J1 sweep: a cup circle must lie where the photo changed this much against the other two
-J1_ZERO_SEARCH_DEG = 45.0   # J1 zero after a power cycle: -10 deg on 2026-11-21, +33 deg on 2026-11-23
+J1_ZERO_SEARCH_DEG = 90.0   # J1 zero after a power cycle: -10 deg (21 Nov), +33 (23 Nov), ~-57 (30 Nov)
 CAPTURE_MARGIN_CP = 50     # take a reachable capture that full-strength analysis rates >= 0.5 pawn better
 
 
