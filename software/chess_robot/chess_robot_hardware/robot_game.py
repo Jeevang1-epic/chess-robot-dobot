@@ -1905,6 +1905,22 @@ class Game(Demo):
             done = True
         return done
 
+    def start_aux_cameras(self):
+        """Extra cameras (laptop / phone / USB): shown + recorded only, never waited for. Started after the start-up
+        calibration (30 Nov: while they were opening they starved the pole camera - identical sweep photos, COM6 not
+        calibrated) in their own thread, after the pole camera so they can never take it."""
+        a = self.args
+        if getattr(a, "no_aux_cams", False) or getattr(self.cam, "aux", None) is not None:
+            return
+        try:
+            from .aux_cameras import AuxCameras
+            ac = self.cfg.get("aux_cameras") or {}
+            self.cam.aux = AuxCameras(self.run_dir, indices=ac.get("indices", (0, 1, 2, 3)), urls=ac.get("urls", ()),
+                                      fps=float(ac.get("fps", 5.0)), log=self.log)
+            self.cam.aux.start()
+        except Exception as exc:                              # never stop a game for an extra camera
+            self.log("aux_cameras_failed", reason=str(exc))
+
     def ready_arm(self, side):
         """Before an arm moves: no latched alarm, and it stands exactly at its park pose - every program is relative to
         it. 2026-11-29 17:13: COM6 was pushed by hand while parked (J1 13.6 deg): alarm 73 (parallelogram limit) stayed
@@ -2146,18 +2162,6 @@ class Game(Demo):
         from .live_view import LiveCamera, LiveVision
         self.cam = LiveCamera(self.cfg, self.run_dir, show_window=not a.no_window, record=not a.plan_only)
         self.cam.start()
-        if not a.plan_only and not getattr(a, "no_aux_cams", False) and not any(
-                getattr(a, k, None) for k in ("setup", "teach", "pick_test", "reach_check")):
-            # extra cameras (laptop / phone / USB): shown + recorded only, never waited for (opened in their own thread,
-            # after the pole camera so they can never take it)
-            try:
-                from .aux_cameras import AuxCameras
-                ac = self.cfg.get("aux_cameras") or {}
-                self.cam.aux = AuxCameras(self.run_dir, indices=ac.get("indices", (0, 1, 2, 3)), urls=ac.get("urls", ()),
-                                          fps=float(ac.get("fps", 5.0)), log=self.log)
-                self.cam.aux.start()
-            except Exception as exc:                          # never stop a game for an extra camera
-                self.log("aux_cameras_failed", reason=str(exc))
         self.vision = LiveVision(self.cfg, self.cam)
         self.vision.tag_h = dict(self.tag_top)          # real pieces: each tag at its piece's height (empty for cubes)
         self.show(title="Chess Robot - starting", lines=["checking arms and board..."])
@@ -2222,6 +2226,7 @@ class Game(Demo):
                 if a.calibrate_only or a.calibrate_board:
                     self.log("calibration_done"); return
                 self.start_console()
+                self.start_aux_cameras()                           # only now: the calibration photos are taken
             while True:                                            # one pass per game (restart starts a new pass)
                 game = chess.pgn.Game(); game.setup(chess.Board()); node = game
                 for m in board.move_stack:
