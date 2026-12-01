@@ -2301,7 +2301,14 @@ class Game(Demo):
             for e in engines.values():
                 e.quit()
             game.headers["Result"] = board.result() if board.is_game_over() else "*"
-            (self.run_dir / "game.pgn").write_text(str(game) + "\n", encoding="utf-8")
+            try:
+                pgn_text = str(game) + "\n"
+            except Exception:  # noqa: BLE001 - rebuild from board.move_stack so camera/video cleanup always runs
+                fb = chess.pgn.Game(); fb.headers.update(game.headers); fb_n = fb
+                for m in board.move_stack:
+                    fb_n = fb_n.add_variation(m)
+                pgn_text = str(fb) + "\n"
+            (self.run_dir / "game.pgn").write_text(pgn_text, encoding="utf-8")
             self.log("end", fen=board.fen(), pgn=str(self.run_dir / "game.pgn"),
                      video=str(self.cam.video_path) if getattr(self, "cam", None) and self.cam.video_path else None)
             time.sleep(1.5)
@@ -2359,8 +2366,8 @@ class Game(Demo):
                     waiting = True; time.sleep(2.0); continue       # re-check until the pieces are fixed
                 if waiting:
                     waiting = False; self.show(banner=None); print("Board matches now - continuing", flush=True)
-                if len(board_new.move_stack) > len(board.move_stack):
-                    node = node.add_variation(pending)
+                for m in board_new.move_stack[len(board.move_stack):]:
+                    node = node.add_variation(m)
                 board, tags, pending = board_new, tags_new, None
                 self.save_state(board, tags)
             if board.is_game_over():
