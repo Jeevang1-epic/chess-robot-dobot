@@ -24,6 +24,7 @@ by the change of the source square in the camera image (before / after), and any
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import time
 
 import chess
@@ -31,7 +32,7 @@ import chess.engine
 import cv2
 import numpy as np
 
-from .piece_vision import MARGIN_SQ, PX_PER_SQ, SQ_MM, CLASSES, CLS, BoardCamera, infer_move, label_vector, occupancy, square_centre_px
+from .piece_vision import MARGIN_SQ, PX_PER_SQ, SQ_MM, CLASSES, CLS, BoardCamera, infer_move, label_vector, occupancy, square_centre_px, square_crops
 from .robot_demo import REPO, SIDE_OF, square_xy, tag_identity
 from .robot_game import SLOTS, Game, parse_typed_move
 from .safety import SafetyFault
@@ -102,6 +103,18 @@ class UntaggedGame(Game):
     _ref = None                       # top view at the last confirmed position (classifier doubts are judged against it)
     _move_sq = frozenset()            # squares the robot move being checked changes (never excused)
     _before = None                    # top view before a pick (pick confirmation by the image change)
+    _last_frame = None                # latest WARP_WH BGR frame from probs() (reused by snapshots / keep_confirmed)
+    _last_top = None                  # latest warped top-down grey frame from probs() (avoids redundant grab() calls)
+    _reuse_last = False               # inside _reuse_last_capture(): reuse _last_top/_last_frame instead of re-grabbing
+
+    @contextmanager
+    def _reuse_last_capture(self):
+        prev = getattr(self, "_reuse_last", False)
+        self._reuse_last = True
+        try:
+            yield
+        finally:
+            self._reuse_last = prev
 
     def __init__(self, args):
         super().__init__(args)
@@ -133,9 +146,14 @@ class UntaggedGame(Game):
         cam = self.board_cam(); out = []
         for _ in range(frames):
             f = self.vision.grab()
-            if (f.shape[1], f.shape[0]) != WARP_WH:
-                f = cv2.resize(f, WARP_WH, interpolation=cv2.INTER_AREA)
-            out.append(self.clf.board_probs(f, cam))
+            small_f = self.small(f)
+            w = cam.warp(small_f)
+            self._last_frame = small_f
+            self._last_top = cv2.cvtColor(w, cv2.COLOR_BGR2GRAY)
+            if hasattr(self.clf, "probs_from_crops"):
+                out.append(self.clf.probs_from_crops(square_crops(w)))
+            else:
+                out.append(self.clf.board_probs(small_f, cam))
         return np.mean(out, axis=0)
 
     def scan(self):
@@ -343,7 +361,8 @@ class UntaggedGame(Game):
                 "camera": "hik", "intrinsics_path": self.cfg["intrinsics_path"], "camera_T_board": np.asarray(self.vision.T).tolist(),
                 "pose_source": "robot game, every confirmed position", "game_run": self.run_dir.name, "frames": []}
             name = f"{len(meta['frames']):03d}_{label}.jpg"
-            cv2.imwrite(str(d / name), self.small(self.vision.grab()), [cv2.IMWRITE_JPEG_QUALITY, 95])
+            im = self._last_frame if (self._reuse_last and self._last_frame is not None) else self.small(self.vision.grab())
+            cv2.imwrite(str(d / name), im, [cv2.IMWRITE_JPEG_QUALITY, 95])
             fens = {f["fen"]: f["position"] for f in meta["frames"]}
             meta["frames"].append({"file": name, "fen": board.fen(), "position": fens.get(board.fen(), len(fens)),
                                    "camera_T_board": np.asarray(self.vision.T).tolist()})
@@ -368,6 +387,8 @@ class UntaggedGame(Game):
 
     def top_or_none(self):
         """Top view, or None without a usable camera geometry (unit tests with stand-in cameras)."""
+        if self._reuse_last and self._last_top is not None:
+            return self._last_top
         v = getattr(self, "vision", None)
         if v is None or not hasattr(v, "T") or not hasattr(v, "grab"):
             return None
@@ -382,7 +403,8 @@ class UntaggedGame(Game):
         drift), or None without a reference."""
         if self._ref is None:
             return None
-        now = self.top_grey(); c = np.array([self.square_changed(q, self._ref, now) for q in chess.SQUARES])
+        now = self._last_top if (self._reuse_last and self._last_top is not None) else self.top_grey()
+        c = np.array([self.square_changed(q, self._ref, now) for q in chess.SQUARES])
         return c - float(np.median(c))
 
     def pieces_as_expected(self, squares, expected):
@@ -396,15 +418,18 @@ class UntaggedGame(Game):
         changed since the last confirmed position (a hand resting on the board, an object, a nudged piece).
         With `expected` ((64,) labels of the position): squares that changed but still clearly show the expected
         pieces after SHADOW_CHECK_S of stillness are a shadow / light change: accepted, the game goes on."""
-        if self.top_or_none() is None:
+        self._last_top = None
+        prev = self.top_or_none()
+        if prev is None:
             return
-        t0 = time.time(); told = False; prev = self.top_grey(); still_since = None; quiet_since = None
+        t0 = time.time(); told = False; still_since = None; quiet_since = None
         m = int(MARGIN_SQ * PX_PER_SQ)                     # motion counts over the squares only, not the table margin
         while True:
             time.sleep(0.1); cur = self.top_grey()      # (was 0.25: robot answers sooner)
             moving = float(np.mean(np.abs(cur[m:-m, m:-m].astype(np.int16) - prev[m:-m, m:-m].astype(np.int16)))) > BOARD_STILL_MAX
-            prev = cur
-            c = self.changes_since_reference()
+            prev = cur; self._last_top = cur
+            with self._reuse_last_capture():
+                c = self.changes_since_reference()
             intruders = [] if c is None else [q for q in chess.SQUARES if q not in allowed and c[q] >= INTRUDER_MIN]
             if not moving and not intruders:
                 still_since = still_since or time.time()
@@ -625,57 +650,58 @@ class UntaggedGame(Game):
         t_end = time.time() + wait_clear_s; told = False
         while True:
             errors, on = self._check_once(board, tags, label)
-            if label.startswith("start"):
-                static = []                     # a new game: nothing is excused (a leftover piece also looks "unchanged")
-                if True:                        # new or resumed game: squares hidden behind leaning neighbours
-                    exp0 = tag_colors(tags)     # (2026-11-29: f1 behind the e1 king asked for OK at every start)
-                    hid = [e for e in errors if self._hidden_now(e, exp0)]
-                    if hid:
-                        self.log("start_doubt_occluded", squares=[e.split(":")[0] for e in hid])
-                        errors = [e for e in errors if e not in hid]
-            else:
-                errors, static = self.split_static(errors, self._move_sq)
-                exp_occ = tag_colors(tags)
-                errors, hidden = self.split_occluded(errors, exp_occ, protected=self._move_sq)
-                if hidden:
-                    self.log("classifier_doubt_occluded", squares=[e.split(":")[0] for e in hidden][:8],
-                             note="hidden behind neighbouring pieces from this camera side; the visible rest is unchanged")
-                seen_arrive = self.arrivals_by_change(errors, exp_occ)
-                if seen_arrive:
-                    self.log("destination_seen_by_change", squares=[e.split(":")[0] for e in seen_arrive],
-                             note="the classifier reads the move's destination empty (white on a light square in bright "
-                                  "light), but the piece left its square and the destination image changed: it arrived")
-                    errors = [e for e in errors if e not in seen_arrive]
-                c_all = self.changes_since_reference()
-                if c_all is not None:
-                    # squares the robot did not touch: a misread there stops the game only with a clear picture change
-                    # (a knocked piece); small changes come from the neighbouring move square / the arm parking again
-                    # (2026-11-28 overhead camera: d1 under the parked arm 4.6, c2 next to d2 15.0 - both pieces there)
-                    soft = [e for e in errors if chess.parse_square(e.split(":")[0]) not in self._move_sq
-                            and c_all[chess.parse_square(e.split(":")[0])] < KNOCK_CHANGE_MIN]
-                    if soft:
-                        self.log("classifier_doubt_untouched", squares=[e.split(":")[0] for e in soft],
-                                 changes=[round(float(c_all[chess.parse_square(e.split(':')[0])]), 1) for e in soft])
-                        errors = [e for e in errors if e not in soft]
-                left = getattr(self, "_left_sq", frozenset())
-                gone_hidden = [e for e in errors if self._left_hidden(e, exp_occ, left)]
-                if gone_hidden:
-                    # 2026-11-29: Bf1 picked (it arrived on c4), but the e1 king leaning over f1 keeps it 'white'
-                    self.log("source_left_hidden_accepted", squares=[e.split(":")[0] for e in gone_hidden],
-                             note="the piece was picked from there (it arrived at its target); a neighbour hides the square")
-                    errors = [e for e in errors if e not in gone_hidden]
-                arrived = self.hidden_arrivals(errors, exp_occ)
-                if arrived and len(arrived) == len(errors):
-                    self.log("destination_hidden_accepted", squares=[e.split(":")[0] for e in arrived],
-                             note="the piece left its square (pick check), no other square changed, the destination is "
-                                  "hidden behind neighbours from this camera side and its visible rest changed")
-                    errors = []
-            if static:
-                self.log("classifier_doubt_static", squares=[e.split(":")[0] for e in static][:8],
-                         note="classifier disagrees, but nothing changed there since the last confirmed position")
-            if not errors:
-                self.set_reference(); self._move_sq = frozenset(); self._left_sq = frozenset(); self.keep_confirmed(board, label)
-                return [], on
+            with self._reuse_last_capture():
+                if label.startswith("start"):
+                    static = []                     # a new game: nothing is excused (a leftover piece also looks "unchanged")
+                    if True:                        # new or resumed game: squares hidden behind leaning neighbours
+                        exp0 = tag_colors(tags)     # (2026-11-29: f1 behind the e1 king asked for OK at every start)
+                        hid = [e for e in errors if self._hidden_now(e, exp0)]
+                        if hid:
+                            self.log("start_doubt_occluded", squares=[e.split(":")[0] for e in hid])
+                            errors = [e for e in errors if e not in hid]
+                else:
+                    errors, static = self.split_static(errors, self._move_sq)
+                    exp_occ = tag_colors(tags)
+                    errors, hidden = self.split_occluded(errors, exp_occ, protected=self._move_sq)
+                    if hidden:
+                        self.log("classifier_doubt_occluded", squares=[e.split(":")[0] for e in hidden][:8],
+                                 note="hidden behind neighbouring pieces from this camera side; the visible rest is unchanged")
+                    seen_arrive = self.arrivals_by_change(errors, exp_occ)
+                    if seen_arrive:
+                        self.log("destination_seen_by_change", squares=[e.split(":")[0] for e in seen_arrive],
+                                 note="the classifier reads the move's destination empty (white on a light square in bright "
+                                      "light), but the piece left its square and the destination image changed: it arrived")
+                        errors = [e for e in errors if e not in seen_arrive]
+                    c_all = self.changes_since_reference()
+                    if c_all is not None:
+                        # squares the robot did not touch: a misread there stops the game only with a clear picture change
+                        # (a knocked piece); small changes come from the neighbouring move square / the arm parking again
+                        # (2026-11-28 overhead camera: d1 under the parked arm 4.6, c2 next to d2 15.0 - both pieces there)
+                        soft = [e for e in errors if chess.parse_square(e.split(":")[0]) not in self._move_sq
+                                and c_all[chess.parse_square(e.split(":")[0])] < KNOCK_CHANGE_MIN]
+                        if soft:
+                            self.log("classifier_doubt_untouched", squares=[e.split(":")[0] for e in soft],
+                                     changes=[round(float(c_all[chess.parse_square(e.split(':')[0])]), 1) for e in soft])
+                            errors = [e for e in errors if e not in soft]
+                    left = getattr(self, "_left_sq", frozenset())
+                    gone_hidden = [e for e in errors if self._left_hidden(e, exp_occ, left)]
+                    if gone_hidden:
+                        # 2026-11-29: Bf1 picked (it arrived on c4), but the e1 king leaning over f1 keeps it 'white'
+                        self.log("source_left_hidden_accepted", squares=[e.split(":")[0] for e in gone_hidden],
+                                 note="the piece was picked from there (it arrived at its target); a neighbour hides the square")
+                        errors = [e for e in errors if e not in gone_hidden]
+                    arrived = self.hidden_arrivals(errors, exp_occ)
+                    if arrived and len(arrived) == len(errors):
+                        self.log("destination_hidden_accepted", squares=[e.split(":")[0] for e in arrived],
+                                 note="the piece left its square (pick check), no other square changed, the destination is "
+                                      "hidden behind neighbours from this camera side and its visible rest changed")
+                        errors = []
+                if static:
+                    self.log("classifier_doubt_static", squares=[e.split(":")[0] for e in static][:8],
+                             note="classifier disagrees, but nothing changed there since the last confirmed position")
+                if not errors:
+                    self.set_reference(); self._move_sq = frozenset(); self._left_sq = frozenset(); self.keep_confirmed(board, label)
+                    return [], on
             if (not label.startswith("start") and getattr(getattr(self, "args", None), "mode", "") == "human"
                     and not any(chess.parse_square(e.split(":")[0]) in self._move_sq for e in errors)
                     and self.confirmed_move(board) is not None):
@@ -706,8 +732,13 @@ class UntaggedGame(Game):
             self.log("waiting_for_clear_view", squares=[e.split(":")[0] for e in errors][:8]); time.sleep(1.5)
 
     def _check_once(self, board, tags, label):
-        fr = self.vision.grab(); cv2.imwrite(str(self.run_dir / "snapshots" / f"{label}.jpg"), cv2.resize(fr, WARP_WH))
+        self._last_frame = None; self._last_top = None
         p = self.probs(2); exp = tag_colors(tags); y = p.argmax(1)
+        snap = self._last_frame
+        if snap is None and hasattr(getattr(self, "vision", None), "grab"):
+            snap = self.small(self.vision.grab())
+        if snap is not None:
+            cv2.imwrite(str(self.run_dir / "snapshots" / f"{label}.jpg"), snap)
         errors = [f"{sq}: expected {CLASSES[label_vector(exp)[chess.parse_square(sq)]]}, camera sees "
                   f"{CLASSES[y[chess.parse_square(sq)]]}" for sq in disagree(exp, p)]
         on = {t: (sq, square_xy(sq), 0.0) for sq, t in tags.items()}      # pieces are placed at the square centres
@@ -719,12 +750,16 @@ class UntaggedGame(Game):
             return False
         sq = min(chess.SQUARES, key=lambda s: float(np.hypot(*(np.asarray(square_xy(s)) - np.asarray(src_xy)))))
         if self.collect:
+            self._last_top = None
             p_empty = float(self.probs(1)[sq][CLS["empty"]])
-            frac = self.square_changed(sq, self._before, self.top_grey())
+            now = self._last_top if self._last_top is not None else self.top_grey()
+            frac = self.square_changed(sq, self._before, now)
             self.log("pick_check", square=chess.square_name(sq), mean_change=round(frac, 2), classifier_empty=round(p_empty, 2))
             return frac < PICK_MEAN_DIFF_MIN
+        self._last_top = None
         p_empty = float(self.probs(1)[sq][CLS["empty"]])
-        now = self.top_or_none() if self._before is not None else None
+        with self._reuse_last_capture():
+            now = self.top_or_none() if self._before is not None else None
         frac = self.square_changed(sq, self._before, now) if now is not None else 0.0
         self.log("pick_check", square=chess.square_name(sq), mean_change=round(frac, 2), classifier_empty=round(p_empty, 2))
         if p_empty < PICK_SURE_THERE:
@@ -778,18 +813,25 @@ class UntaggedGame(Game):
             if tag is None:
                 raise SafetyFault(f"leg {i + 1}: no piece expected on {chess.square_name(a)}")
             want = COLOR_CLS[tag_identity(tag)[0]]; t_end = time.time() + 8.0
+            self._last_top = None
             if not self.collect:
                 # squares next to the robot's own earlier legs changed with them (the captured piece leaned into them)
                 done = {q for _, x, y in legs[:i] for q in (x, y) if isinstance(q, int)}
                 self.wait_board_clear(self._move_sq | near(done), expected=label_vector(occupancy(board)))
-            self._before = self.top_or_none()                       # arms at home: reference for the pick check
+            with self._reuse_last_capture():
+                self._before = self.top_or_none()                       # arms at home: reference for the pick check
             relay = i > 0 and legs[i - 1][2] == a          # the robot itself just put this piece there
             # 2026-11-29 18:29: the queen stood on the relay square c4 (piece seen 0.96) but read as the wrong colour, and
             # COM5's leg gave up - for a relay leg "a piece is there" is enough
-            while not self.collect and (float(1.0 - self.probs(2)[a][CLS["empty"]]) if relay else float(self.probs(2)[a][want])) < 0.5:
+            while not self.collect:
+                self._last_top = None
+                p_src = self.probs(2)[a]
+                if (float(1.0 - p_src[CLS["empty"]]) if relay else float(p_src[want])) >= 0.5:
+                    break
                 # 30 Nov 18:19: Bxa6 leg 2 - the f1 bishop (hidden behind the leaning e1 king) "not seen", game paused.
                 # Any leg whose source no earlier leg touched: unchanged there = the piece is there (pick check verifies)
-                c = self.changes_since_reference() if not relay else None
+                with self._reuse_last_capture():
+                    c = self.changes_since_reference() if not relay else None
                 if c is not None and c[a] < KNOCK_CHANGE_MIN:        # no real change there (a hidden / misread piece)
                     self.log("classifier_doubt_static", squares=[chess.square_name(a)], note="source of the robot move")
                     break
@@ -844,7 +886,10 @@ class UntaggedGame(Game):
                     print(f"Your move {board.san(mv)} taken as typed (make sure it is on the board)", flush=True)
                     self.show(banner=None); self.set_reference()
                     return mv
-            mv, info = self.infer(board, self.probs(2))
+            self._last_top = None
+            p = self.probs(1)
+            with self._reuse_last_capture():
+                mv, info = self.infer(board, p)
             key = (info["status"], mv, tuple(info["disagree"]))
             if key != prev:
                 prev, since = key, time.time()
@@ -856,9 +901,12 @@ class UntaggedGame(Game):
                     illegal = False
                     self.show(banner="Position restored - your move", banner_color=(0, 140, 0)); self.log("illegal_undone")
                 time.sleep(0.3); continue
-            accepted = self.judge_human_move(board, mv, info)
+            with self._reuse_last_capture():
+                accepted = self.judge_human_move(board, mv, info)
             if accepted is not None:
-                self.show(banner=None); self.set_reference()
+                self.show(banner=None)
+                with self._reuse_last_capture():
+                    self.set_reference()
                 return accepted
             if time.time() - since < 4.0:                   # unclear (hand in view, piece in the hand): keep looking
                 time.sleep(0.2); continue
@@ -1053,7 +1101,10 @@ class UntaggedGame(Game):
         for i in range(reads):
             if i:
                 time.sleep(gap_s)
-            mv, info = self.infer(board, self.probs(frames))
+            self._last_top = None
+            p = self.probs(frames)
+            with self._reuse_last_capture():
+                mv, info = self.infer(board, p)
             if info["status"] != "ok" or mv is None or (first is not None and mv != first):
                 return None
             first = mv
@@ -1069,28 +1120,34 @@ class UntaggedGame(Game):
             return False
         b = board.copy(); b.remove_piece_at(mv.to_square)
         try:
+            self._last_top = None
             p = self.probs(4)
         except Exception:
             return False
         if float(p[mv.to_square][CLS["empty"]]) < 0.5:
             return False
-        return not self.unexplained_hard(b, p, touched=frozenset({mv.to_square}))
+        with self._reuse_last_capture():
+            return not self.unexplained_hard(b, p, touched=frozenset({mv.to_square}))
 
     def resync(self, board, tags, pending):
         b, t, ok = self._resync(board, tags, pending)
         if ok:
-            self.set_reference()
+            with self._reuse_last_capture():
+                self.set_reference()
         return b, t, ok
 
     def _resync(self, board, tags, pending):
+        self._last_top = None
         p = self.probs(4)
         was_wrong, self._mismatch = getattr(self, "_mismatch", None), None
-        if not self.unexplained_hard(board, p):
-            return board, tags, True
+        with self._reuse_last_capture():
+            if not self.unexplained_hard(board, p):
+                return board, tags, True
         if pending is not None:
             b2 = board.copy(); b2.push(pending); t2 = self.apply_tags(board, pending, tags)
-            un = self.unexplained_hard(b2, p, touched=frozenset(move_squares(board, pending)))
-            c = self.changes_since_reference()
+            with self._reuse_last_capture():
+                un = self.unexplained_hard(b2, p, touched=frozenset(move_squares(board, pending)))
+                c = self.changes_since_reference()
             # never for a capture: there the change can be the captured piece leaving (30 Nov 18:20: Bxa6 taken as made
             # while the bishop still stood on f1 - the game then thought its bishop was on a6)
             if un and c is not None and not board.is_capture(pending) and all(
