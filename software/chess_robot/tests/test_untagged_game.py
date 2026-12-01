@@ -130,3 +130,82 @@ def test_board_check_names_wrong_squares_and_pick_check(monkeypatch, tmp_path):
     from chess_robot_hardware.robot_demo import square_xy
     assert g.piece_still_at(t[chess.D2], square_xy(chess.D2))           # d2 occupied: pick missed
     assert not g.piece_still_at(t[chess.E4], square_xy(chess.E4))       # e4 empty now: piece lifted
+
+
+def test_resync_with_early_human_reply_keeps_pgn_valid(tmp_path):
+    """2026-12-01 09:09:25 crash: resync found pending Nc3 + early human Nc6, PGN only recorded Nc3, then Nb4 crashed str(game)."""
+    from argparse import Namespace
+    import chess.pgn
+
+    b, t = after("e2e4 a7a5")
+    game = chess.pgn.Game(); node = game
+    for m in b.move_stack:
+        node = node.add_variation(m)
+
+    g = make(); g.run_dir = tmp_path
+    g.args = Namespace(plan_only=False, max_plies=6, think_s=0.1, mode="human", guide=False)
+    g.disabled = set(); g.free_slot = lambda s: 0; g.camera_ok = lambda: True
+    g.poll_commands = lambda: None; g.check_midgame_reboot = lambda: False
+    g.status_lines = lambda board, extra=None: []; g.save_state = lambda *a, **kw: None
+    g.pause_on_fault = lambda exc, where: None
+
+    robot_choices = iter([
+        (chess.Move.from_uci("b1c3"), [("right", chess.B1, chess.C3)], []),
+        (chess.Move.from_uci("d2d4"), [("right", chess.D2, chess.D4)], []),
+    ])
+    g.choose = lambda eng, board, think_s, analysis=None: next(robot_choices)
+
+    exec_calls = {"n": 0}
+    def fake_execute(board, mv, legs, tags, ply):
+        exec_calls["n"] += 1
+        if exec_calls["n"] == 1:
+            raise SafetyFault("simulated check fault after b1c3")
+        return g.apply_tags(board, mv, tags)
+    g.execute = fake_execute
+    g.check = lambda board, tags, label: ([], {})
+
+    def fake_resync(board, tags, pending):
+        b2 = board.copy(); t2 = g.apply_tags(b2, pending, tags); b2.push(pending)
+        early = chess.Move.from_uci("b8c6")
+        t3 = g.apply_tags(b2, early, t2); b2.push(early)
+        return b2, t3, True
+    g.resync = fake_resync
+    g.wait_human_move = lambda board, tags, engines: chess.Move.from_uci("c6b4")
+
+    res = g.run_game(b, t, game, node, {chess.WHITE: None}, {chess.WHITE: "White", chess.BLACK: "You"}, chess.BLACK)
+    assert res == "end"
+    pgn_text = (tmp_path / "game.pgn").read_text(encoding="utf-8")
+    assert "1. e4 a5 2. Nc3 Nc6 3. d4 Nb4" in pgn_text
+
+
+def test_check_reuses_frame_without_redundant_grabs(monkeypatch, tmp_path):
+    """Post-move check() should grab only for probs(2), reusing the captured frame for snapshots, reference, and keep_confirmed."""
+    import chess_robot_hardware.untagged_game as ug
+
+    fake_clock(monkeypatch)
+    monkeypatch.setattr(ug, "REPO", tmp_path)
+    monkeypatch.setattr(ug, "KEEP_CONFIRMED", True)
+    b, t = after("e2e4")
+    g = make(); g.run_dir = tmp_path / "run_20261201_090000"; (g.run_dir / "snapshots").mkdir(parents=True)
+    g.cfg = {"intrinsics_path": "fake.json"}
+
+    grabs = {"n": 0}
+    frame = np.zeros((972, 1296, 3), np.uint8)
+    warped = np.zeros((576, 576, 3), np.uint8)
+
+    class FakeVision:
+        T = np.eye(4)
+        def grab(self):
+            grabs["n"] += 1
+            return frame
+
+    g.vision = FakeVision()
+    g.board_cam = lambda: type("BC", (), {"warp": lambda self, im: warped})()
+    g.clf = type("Clf", (), {"probs_from_crops": lambda self, crops: probs_of(b)})()
+    g._ref = np.zeros((576, 576), np.uint8)
+
+    errors, _ = g.check(b, t, "ply01_e2e4")
+    assert errors == []
+    assert grabs["n"] == 2
+    assert (g.run_dir / "snapshots" / "ply01_e2e4.jpg").exists()
+    assert g._ref is not None
