@@ -45,7 +45,8 @@ class LiveCamera(threading.Thread):
         self.aux = None                                  # optional extra cameras (aux_cameras.py)
 
     # ---------- thread ----------
-    def run(self):
+    def _grab_loop(self):
+        """Dedicated camera reader: drains frames at native camera FPS, never blocked by MP4 encoding or GUI."""
         try:
             last_ok = time.time()
             while not self.stop_flag:
@@ -64,18 +65,37 @@ class LiveCamera(threading.Thread):
                         except Exception as exc:               # noqa: BLE001 - keep trying while the game waits
                             print(f"camera reopen failed: {exc}", flush=True); time.sleep(2.0)
                         last_ok = time.time()
-                    time.sleep(0.03)
+                    time.sleep(0.01)
                     continue
                 last_ok = time.time()
                 with self.lock:
                     self.frame = f
                     self.count += 1
+        except Exception as exc:  # keep the reason for the game loop
+            self.error = exc
+
+    def run(self):
+        grabber = threading.Thread(target=self._grab_loop, daemon=True)
+        grabber.start()
+        try:
+            last_shown = 0
+            next_write = 0.0
+            write_period = 1.0 / max(float(self.fps), 1.0)
+            while not self.stop_flag:
+                with self.lock:
+                    c, f = self.count, self.frame
+                if f is None or c == last_shown:
+                    time.sleep(0.01)
+                    continue
+                last_shown = c
                 disp = self.render(f)
-                if self.video_path is not None:
+                now = time.monotonic()
+                if self.video_path is not None and now >= next_write:
                     if self.writer is None:
                         self.writer = cv2.VideoWriter(str(self.video_path), cv2.VideoWriter_fourcc(*"mp4v"), self.fps,
                                                       (disp.shape[1], disp.shape[0]))
                     self.writer.write(disp)
+                    next_write = now + write_period
                 if self.show_window:
                     try:
                         cv2.imshow(WINDOW, disp)
@@ -102,6 +122,8 @@ class LiveCamera(threading.Thread):
         except Exception as exc:  # keep the reason for the game loop
             self.error = exc
         finally:
+            self.stop_flag = True
+            grabber.join(timeout=3.0)
             if self.writer is not None:
                 self.writer.release()
             self.cap.release()
