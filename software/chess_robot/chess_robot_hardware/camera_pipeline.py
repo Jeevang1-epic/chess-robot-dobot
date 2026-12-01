@@ -3650,7 +3650,9 @@ class MvsIndustrialCameraCapture:
             cam.MV_CC_SetEnumValue("AcquisitionMode", 2)  # Continuous
             cam.MV_CC_SetEnumValue("TriggerMode", 0)  # Off
             if hasattr(cam, "MV_CC_SetImageNodeNum"):
-                cam.MV_CC_SetImageNodeNum(8)
+                cam.MV_CC_SetImageNodeNum(3)
+            if hasattr(cam, "MV_CC_SetGrabStrategy"):
+                cam.MV_CC_SetGrabStrategy(1)  # MV_GrabStrategy_LatestImagesOnly (must be set BEFORE StartGrabbing)
             if self.requested_exposure_us is not None:
                 cam.MV_CC_SetEnumValue("ExposureAuto", 0)
                 cam.MV_CC_SetFloatValue(

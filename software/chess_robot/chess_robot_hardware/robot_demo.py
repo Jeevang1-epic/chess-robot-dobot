@@ -69,9 +69,6 @@ def open_camera_with_retry(cfg, attempts=10):
                                              exposure_time_us=float(cfg.get("camera_exposure_us", 10000.0)))
             ok, _ = cap.read()
             if ok:
-                cam = getattr(cap, "_cam", None)
-                if cam is not None and hasattr(cam, "MV_CC_SetGrabStrategy"):
-                    cam.MV_CC_SetGrabStrategy(1)  # latest image only: frames are live, not buffered
                 return cap
             cap.release()
         except Exception as exc:
