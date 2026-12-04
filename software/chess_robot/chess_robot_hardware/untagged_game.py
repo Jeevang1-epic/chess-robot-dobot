@@ -422,7 +422,7 @@ class UntaggedGame(Game):
         prev = self.top_or_none()
         if prev is None:
             return
-        t0 = time.time(); told = False; still_since = None; quiet_since = None
+        t0 = time.time(); told = False; still_since = None; quiet_since = None; motion_since = None
         m = int(MARGIN_SQ * PX_PER_SQ)                     # motion counts over the squares only, not the table margin
         while True:
             time.sleep(0.1); cur = self.top_grey()      # (was 0.25: robot answers sooner)
@@ -431,6 +431,14 @@ class UntaggedGame(Game):
             with self._reuse_last_capture():
                 c = self.changes_since_reference()
             intruders = [] if c is None else [q for q in chess.SQUARES if q not in allowed and c[q] >= INTRUDER_MIN]
+            # ROSCon 4 Dec: the hall (people passing, lights) kept "motion" over the board for 14-80 s although nothing
+            # was on the arm's way - after 1 s, go unless a square on / next to the move squares is changed
+            near = [q for q in intruders if min(chess.square_distance(q, m) for m in (self._move_sq or allowed or {q})) <= 1]
+            if not near and time.time() - t0 >= 1.0:
+                self.log("motion_ignored", moving=moving, far_squares=[chess.square_name(q) for q in intruders][:8])
+                if told:
+                    self.show(banner=None)
+                return
             if not moving and not intruders:
                 still_since = still_since or time.time()
                 if time.time() - still_since >= 0.3:       # 2026-11-29 demo speed: was 0.6
@@ -444,9 +452,10 @@ class UntaggedGame(Game):
                 print(f"HANDS OFF THE BOARD - the robot waits ({where})", flush=True)
                 self.show(banner="HANDS OFF THE BOARD - robot waiting", banner_color=(0, 0, 255))
                 self.log("waiting_for_clear_board", squares=[chess.square_name(q) for q in intruders][:8], moving=moving); told = True
-            if intruders and not moving and expected is not None:
-                quiet_since = quiet_since or time.time()
-                if time.time() - quiet_since >= SHADOW_CHECK_S and self.pieces_as_expected(intruders, expected):
+            if intruders and not moving:                # (ROSCon 4 Dec: was only with `expected`, so the far-change
+                quiet_since = quiet_since or time.time()    # rule below never ran and the game paused after 60 s)
+                if expected is not None and time.time() - quiet_since >= SHADOW_CHECK_S \
+                        and self.pieces_as_expected(intruders, expected):
                     self.log("light_change_accepted", squares=[chess.square_name(q) for q in intruders][:8])
                     self.set_reference(); self.show(banner=None)
                     return
@@ -461,7 +470,8 @@ class UntaggedGame(Game):
                 self.log("far_change_ignored", squares=[chess.square_name(q) for q in intruders][:8])
                 self.show(banner=None)
                 return
-            if time.time() - t0 > CLEAR_WAIT_S and intruders and not moving:
+            if time.time() - t0 > CLEAR_WAIT_S and intruders and not moving and quiet_since \
+                    and time.time() - quiet_since >= SHADOW_CHECK_S + 1.0:     # far / shadow rules above get their turn first
                 raise SafetyFault("something changed on the board at " + " ".join(chess.square_name(q) for q in intruders[:6])
                                   + ": put the pieces back as they were (or remove the object), then type C")
 
@@ -908,6 +918,20 @@ class UntaggedGame(Game):
                 with self._reuse_last_capture():
                     self.set_reference()
                 return accepted
+            # ROSCon 4 Dec: legal moves (f7f6, g8h6, b7b6) refused because only the arrival square read unsure; the
+            # move itself was the camera's best / second guess. Board still 4 s and every doubtful square belongs to
+            # that move -> take it.
+            ds = set(info.get("disagree") or []) if time.time() - since >= 1.0 else set()
+            for cand in (mv.uci() if mv is not None else None, info.get("runner_up")):
+                if not cand or not ds:
+                    continue
+                m = chess.Move.from_uci(cand)
+                if m in board.legal_moves and ds <= {chess.square_name(m.from_square), chess.square_name(m.to_square)}:
+                    self.log("human_move_doubt_accepted", move=cand, squares=sorted(ds))
+                    self.show(banner=None)
+                    with self._reuse_last_capture():
+                        self.set_reference()
+                    return m
             if time.time() - since < 4.0:                   # unclear (hand in view, piece in the hand): keep looking
                 time.sleep(0.2); continue
             if illegal and not rechecked and len(info["disagree"]) >= CAMERA_RECHECK_SQUARES \

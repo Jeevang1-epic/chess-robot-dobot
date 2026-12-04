@@ -1288,6 +1288,7 @@ class Game(Demo):
         squares = [q for q in squares if arm.reachable(*square_xy(q))[0]]
         self.show(title=f"Calibrating {arm.c['name']} over {len(squares)} squares (no suction)", banner="ROBOT MOVING - hands off the board")
         pts, cur, view = [], home, None
+        gate = int(self.cfg.get("bcal_gate_px", 70))    # wider: find the cup when the turn left the arm squares off (ROSCon 4 Dec)
         self.program(side, self.vertical(hz, tz), execute=True, name="bcal_up")
         for k, q in enumerate(squares):
             f = arm.b2f(*square_xy(q))
@@ -1297,12 +1298,12 @@ class Game(Demo):
                 j4 = float(self.program(side, [{"type": "wait", "s": 0.1}], execute=False, name="bcal_j4")["start_pose"]["j4_deg"])
                 for dr in [d for d in (0.0, 120.0, -120.0, 90.0, -90.0) if abs(j4 + d) <= 135.0]:   # stay inside J4 +-140
                     if dr: self.program(side, [{"type": "wrist", "dj4": dr}, {"type": "wait", "s": 0.4}], execute=True, name="bcal_wrist")
-                    if self.vision.cup(self.vision.grab(), self.vision.project(*arm.f2b(*f), H), gate_px=70) is not None:
+                    if self.vision.cup(self.vision.grab(), self.vision.project(*arm.f2b(*f), H), gate_px=gate) is not None:
                         view = dr; break
                     if dr: self.program(side, [{"type": "wrist", "dj4": -dr}], execute=True, name="bcal_wrist_back")
                 if view is None:
                     view = 0.0; self.log("board_cal_cup_hidden", arm=arm.c["name"])
-            fr = self.vision.grab(); cup = self.vision.cup(fr, self.vision.project(*arm.f2b(*f), H), gate_px=70)
+            fr = self.vision.grab(); cup = self.vision.cup(fr, self.vision.project(*arm.f2b(*f), H), gate_px=gate)
             cv2.imwrite(str(self.run_dir / "snapshots" / f"bcal_{arm.c['name']}_{chess.square_name(q)}.jpg"), cv2.resize(fr, (1296, 972)))
             if cup is not None:
                 pts.append((f.copy(), self.vision.ray(cup, H)))
@@ -1622,7 +1623,8 @@ class Game(Demo):
                 if squares is not None and chess.square(f, r) not in squares:
                     continue
                 c = w[m + (7 - r) * P + 16:m + (8 - r) * P - 16, m + f * P + 16:m + (f + 1) * P - 16]
-                (dark if (f + r) % 2 == 0 else light).append(float(np.median(c)))
+                from .board_registration import is_dark
+                (dark if is_dark(f, r) else light).append(float(np.median(c)))
         if not light or not dark:
             return {"light": 0.0, "dark": 0.0, "verdict": "no empty squares to measure"}
         L, D = float(np.median(light)), float(np.median(dark))
@@ -1832,17 +1834,18 @@ class Game(Demo):
         """Set-up steps 3-4: both arms calibrated against the camera, coverage report, start position read."""
         if input("3/4  Both arms will now move (calibration, about 2 minutes). Type GO and press Enter: ").strip().upper() != "GO":
             return
-        for side in [s for s in ("right", "left") if s not in self.disabled]:
+        only = self.cfg.get("setup_only_arm")       # "left": re-measure COM5 alone, COM6 kept (ROSCon 4 Dec)
+        for side in [s for s in ("right", "left") if s not in self.disabled and (not only or s == only)]:
             self.show(title=f"Calibrating {self.arms[side].c['name']} (camera sweep)")
             try:
-                self.recalibrate(side, ups[side], rebooted=True, max_move_mm=None)
+                self.recalibrate(side, ups[side], rebooted=True, max_move_mm=self.cfg.get("setup_max_move_mm"))
             except SafetyFault as exc:
                 if side == "right":
                     raise                                   # the robot's own arm (White) is required
                 print(f"  {self.arms[side].c['name']} NOT calibrated: {exc}\n  -> the camera must see its parked suction cup "
                       "(move the camera / arm), then run the set-up again. Continuing with COM6.", flush=True)
                 self.disabled = set(self.disabled) | {side}; self.log("setup_arm_failed", arm=self.arms[side].c["name"], reason=str(exc))
-        for side in [s for s in ("right", "left") if s not in self.disabled]:
+        for side in [s for s in ("right", "left") if s not in self.disabled and (not only or s == only)]:
             try:
                 self.calibrate_board(side)
             except SafetyFault as exc:      # only a refinement: the J1 sweep calibration stands (2026-11-27: cup hidden)
@@ -2063,8 +2066,9 @@ class Game(Demo):
                 c = "end"
             if c and c.strip().lower() in self.BRIGHT_KEYS:
                 f = self.BRIGHT_STEP if self.BRIGHT_KEYS[c.strip().lower()] > 0 else 1.0 / self.BRIGHT_STEP
-                # keys stay within 3-25 ms (30 Nov: Up held to 60 ms washed the board out)
-                us = float(np.clip(float(self.cfg.get("camera_exposure_us", 10000.0)) * f, 3000.0, 25000.0))
+                # keys stay within 3-80 ms (30 Nov: Up held to 60 ms washed the board out in the lab; 4 Dec ROSCon:
+                # the dark hall needs 45 ms, and the old 25 ms cap made Up darken the picture)
+                us = float(np.clip(float(self.cfg.get("camera_exposure_us", 10000.0)) * f, 3000.0, 80000.0))
                 self.apply_exposure(us, "operator key")
                 continue
             cmd = self.COMMANDS.get((c or "").strip().lower())

@@ -43,9 +43,26 @@ def corner_warp_px(i, j):
     return (MARGIN_SQ + i) * PX_PER_SQ - 0.5, (MARGIN_SQ + 8 - j) * PX_PER_SQ - 0.5
 
 
+_DARK_PARITY = None
+
+
+def dark_parity():
+    """0: a1 is a dark square (a normal board). 1: the board lies with its colours the other way round (dark square
+    on White's right) - config "board_colours_flipped": true (2026-12-04 ROSCon: the board could not be turned)."""
+    global _DARK_PARITY
+    if _DARK_PARITY is None:
+        try:
+            import json
+            from .board_profile import CFG_PATH
+            _DARK_PARITY = 1 if json.loads(CFG_PATH.read_text()).get("board_colours_flipped") else 0
+        except Exception:
+            _DARK_PARITY = 0
+    return _DARK_PARITY
+
+
 def is_dark(f, r):
-    """a1 is a dark square."""
-    return (f + r) % 2 == 0
+    """a1 is a dark square (or light on a board laid down with its colours flipped)."""
+    return (f + r) % 2 == dark_parity()
 
 
 # ---------- anchors ----------
@@ -102,7 +119,7 @@ def coarse_shift_mm(cam: BoardCamera, frame, max_mm=COARSE_MAX_MM):
         for dv in range(-r, r + 1):
             fu = (xx - du) / px - MARGIN_SQ; fv = 8 - ((yy - dv) / px - MARGIN_SQ)      # file / rank coordinates
             inside = (fu > 0.15) & (fu < 7.85) & (fv > 0.15) & (fv < 7.85) & (np.abs(fu - np.round(fu)) > 0.15) & (np.abs(fv - np.round(fv)) > 0.15)
-            pat = np.where((np.floor(fu) + np.floor(fv)) % 2 == 0, -1.0, 1.0)          # dark = -1
+            pat = np.where((np.floor(fu) + np.floor(fv)) % 2 == dark_parity(), -1.0, 1.0)   # dark = -1
             a = small[inside]; b = pat[inside]
             if a.size < 100:
                 continue
