@@ -2,7 +2,7 @@
 from the table markers 40-43 (3 or more seen) or - without measured markers, e.g. a new board - from the board itself
 (start position set up, or the empty board).
 
-  .runtime\\so101-venv\\Scripts\\python.exe software/chess_robot/tools/aim_camera.py               (big board)
+  python software/chess_robot/tools/aim_camera.py               (big board)
   set CHESS_BOARD=small  then the same command                                                    (small board)
   (q or Esc in the window = quit)
 

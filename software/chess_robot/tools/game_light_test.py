@@ -2,7 +2,7 @@ r"""Game-level light test of square classifiers: the recorded Dobot game photos 
 recording.json), the whole board darkened / recoloured / glared / blurred, each move read with the game's own
 infer_move. Read-only.
 
-  .runtime\so101-venv\Scripts\python.exe software/chess_robot/tools/game_light_test.py ^
+  python software/chess_robot/tools/game_light_test.py ^
       current=.runtime/piece_model/latest.pt new=.runtime/piece_model/<folder>/best.pt
 
 Per recorded move: RIGHT (the move is read, status ok), PAUSE (ambiguous / mismatch: the game waits or asks), WRONG

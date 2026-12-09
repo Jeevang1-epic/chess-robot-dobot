@@ -1,4 +1,4 @@
-"""Model-supplied URDF FK/IK. No assumed SO-101 dimensions or zero offsets."""
+"""Model-supplied URDF FK/IK."""
 
 import hashlib
 import xml.etree.ElementTree as ET
@@ -12,7 +12,7 @@ from .safety import SafetyFault
 class URDFKinematics:
     """Serial fixed/revolute chain with position + tool-axis IK (five constraints).
 
-    Joint inputs here are radians in URDF coordinates, NOT LeRobot degrees.
+    Joint inputs here are radians in URDF coordinates, not servo degrees.
     Servo zero/direction calibration is a separate measured mapping.
     This solver provides no whole-robot collision certificate.
     """
@@ -138,7 +138,7 @@ class URDFKinematics:
 
 
 class ServoMapping:
-    """q_urdf = direction * radians(lerobot_degrees - measured_zero_degrees)."""
+    """q_urdf = direction * radians(servo_degrees - measured_zero_degrees)."""
 
     def __init__(self, zero_degrees, directions):
         self.zero, self.sign = vector(zero_degrees, 5), vector(directions, 5)

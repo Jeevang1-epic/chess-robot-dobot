@@ -5,13 +5,20 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "chess-robot-hardware"
 version = "0.1.0"
-description = "Offline chess manipulation and explicit SO-101 transport contracts"
-requires-python = ">=3.12"
-dependencies = ["chess>=1.11.2", "chess-robot-core>=0.1.0", "numpy>=2.2.0", "scipy>=1.15.0"]
+description = "Autonomous dual-arm Dobot Magician chess robot control, vision, and game orchestration"
+requires-python = ">=3.11"
+dependencies = [
+    "chess>=1.11.2",
+    "chess-robot-core>=0.1.0",
+    "numpy>=2.0.0",
+    "opencv-contrib-python>=4.10.0",
+    "pyserial>=3.5",
+    "scipy>=1.13.0",
+]
 
 [project.optional-dependencies]
-test = ["pytest==8.4.2"]
-hardware = ["lerobot[feetech,core_scripts]==0.6.1"]
+vision = ["torch>=2.2.0", "torchvision>=0.17.0"]
+test = ["pytest>=8.0.0"]
 
 [project.scripts]
 chess-hardware = "chess_robot_hardware.cli:main"

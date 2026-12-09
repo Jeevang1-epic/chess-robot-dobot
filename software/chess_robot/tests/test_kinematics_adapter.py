@@ -1,19 +1,11 @@
-from types import SimpleNamespace
 import numpy as np
 import pytest
 from chess_robot_hardware.kinematics import URDFKinematics, ServoMapping
-from chess_robot_hardware.lerobot_adapter import (
-    LeRobotTransport,
-    KEYS,
-    decode_positions,
-)
-from chess_robot_hardware.safety import SafetyFault
+from chess_robot_hardware.safety import Limits, SafetyFault
 from chess_robot_hardware.model_path import cartesian_segment
-from chess_robot_hardware.safety import Limits
 
 
 def chain_xml():
-    # An explicit mathematical fixture, never advertised as an SO-101 model.
     links = "".join(f'<link name="l{i}"/>' for i in range(6))
     joints = ""
     for i, axis in enumerate(["0 0 1", "0 1 0", "0 1 0", "0 1 0", "1 0 0"]):
@@ -108,7 +100,6 @@ def test_model_path_requires_collision_evidence(collision):
     )
     start = np.r_[np.rad2deg([0.2, -0.3, 0.5, -0.4, 0.1]), 50.0]
     pose = model.fk(mapping.to_model(start[:5]))
-    # A stationary geometric segment isolates collision-callback admission.
     checker = {
         "clear": lambda q: True,
         "collision": lambda q: False,
@@ -168,115 +159,3 @@ def test_model_cartesian_nonzero_displacement():
         < 1e-6
     )
     assert path.times_s[-1] > 0 and path.positions[-1][5] == 50
-
-
-class FakeLeRobot:
-    # Matches the verified official API. No serial object is created.
-    is_connected = True
-    is_calibrated = True
-    action_features = dict.fromkeys(KEYS, float)
-    config = SimpleNamespace(use_degrees=True)
-
-    def __init__(self):
-        self.q = dict(zip(KEYS, [0, 0, 30, 0, 0, 100]))
-        self.writes = []
-
-    def get_observation(self):
-        return dict(self.q)
-
-    def send_action(self, action):
-        self.writes.append(dict(action))
-        self.q = dict(action)
-        return dict(action)
-
-
-def test_default_never_writes(fixture):
-    robot = FakeLeRobot()
-    port = LeRobotTransport(robot, fixture[1], clock=lambda: 1)
-    obs = port.read()
-    assert obs.provenance == "host_serial_read_interval_not_device_timestamp"
-    with pytest.raises(SafetyFault):
-        port.write(obs.positions, observed=obs, period_s=0.02)
-    assert robot.writes == []
-
-
-def test_fake_driver_official_contract(fixture):
-    robot = FakeLeRobot()
-    port = LeRobotTransport(robot, fixture[1], allow_writes=True, clock=lambda: 1)
-    obs = port.read()
-    target = list(obs.positions)
-    target[0] += 0.01
-    assert port.write(target, observed=obs, period_s=0.02) == dict(zip(KEYS, target))
-    assert port.read().positions == tuple(target)
-
-
-def test_no_silent_clipping(fixture):
-    robot = FakeLeRobot()
-    robot.send_action = lambda a: dict(zip(KEYS, [0] * 6))
-    port = LeRobotTransport(robot, fixture[1], allow_writes=True, clock=lambda: 1)
-    obs = port.read()
-    with pytest.raises(SafetyFault, match="clipped"):
-        port.write(obs.positions, observed=obs, period_s=0.02)
-    assert port.faulted
-
-
-def test_same_read_cannot_authorize_two_writes(fixture):
-    robot = FakeLeRobot()
-    port = LeRobotTransport(robot, fixture[1], allow_writes=True, clock=lambda: 1)
-    obs = port.read()
-    port.write(obs.positions, observed=obs, period_s=0.02)
-    with pytest.raises(SafetyFault, match="latest read"):
-        port.write(obs.positions, observed=obs, period_s=0.02)
-    assert len(robot.writes) == 1
-
-
-@pytest.mark.parametrize("grip", [-0.001, 100.001, float("inf")])
-def test_gripper_units_fail_closed(grip):
-    data = dict(zip(KEYS, [0, 0, 0, 0, 0, grip]))
-    with pytest.raises(SafetyFault):
-        decode_positions(data)
-
-
-@pytest.mark.parametrize(
-    "kind",
-    [
-        "slow",
-        "incomplete",
-        "nan",
-        "overspeed",
-        "expired",
-        "not_calibrated",
-        "wrong_units",
-    ],
-)
-def test_hardware_contract_rejections(fixture, kind):
-    robot = FakeLeRobot()
-    clock = lambda: 1
-    if kind == "not_calibrated":
-        robot.is_calibrated = False
-    if kind == "wrong_units":
-        robot.config = SimpleNamespace(use_degrees=False)
-    if kind in ("not_calibrated", "wrong_units"):
-        with pytest.raises(SafetyFault):
-            LeRobotTransport(robot, fixture[1])
-        return
-    if kind == "slow":
-        clock = iter([1, 2]).__next__
-    if kind == "incomplete":
-        robot.q.pop(KEYS[0])
-    if kind == "nan":
-        robot.q[KEYS[0]] = float("nan")
-    port = LeRobotTransport(robot, fixture[1], allow_writes=True, clock=clock)
-    if kind in ("slow", "incomplete", "nan"):
-        with pytest.raises(SafetyFault):
-            port.read()
-    else:
-        obs = port.read()
-        target = list(obs.positions)
-        if kind == "overspeed":
-            target[0] = 10
-        if kind == "expired":
-            port.clock = lambda: 2
-        with pytest.raises(SafetyFault):
-            port.write(target, observed=obs, period_s=0.02)
-    assert not robot.writes

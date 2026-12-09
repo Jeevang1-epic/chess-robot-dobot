@@ -1,26 +1,26 @@
-# Colcon outputs at repository root and in the ROS workspace
-/build/
-/install/
-/log/
-/ros2_ws/build/
-/ros2_ws/install/
-/ros2_ws/log/
-
-# Runtime and generated run outputs
+# Runtime artifacts, recordings, and model checkpoints
 /.runtime/
-/m5-approved-run/
-/m5-preexecution/
+*.pt
+*.pth
+*.onnx
+*.mp4
+*.avi
+*.mkv
+*.jsonl.gz
 
-# Python-generated files
+# Python build and cache files
 __pycache__/
 *.py[cod]
+build/
+dist/
 *.egg-info/
 .egg-info/
 .pytest_cache/
 .pytest_tmp/
+.ruff_cache/
 
-# Local environment directories
-/.agents/
-/.codex/
-/.aws/
-/.vscode/
+# Virtual environments and editor config
+.venv/
+venv/
+.vscode/
+.idea/

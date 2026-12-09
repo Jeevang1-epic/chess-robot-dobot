@@ -56,7 +56,7 @@ class Gripper:
         missing = [k for k in ("length_vs_cup_mm", "reach_vs_cup_mm") if g.get(k) is None]
         if missing:
             raise SafetyFault(f"gripper not measured yet: set {', '.join(missing)} in the 'gripper' block of "
-                              "software/chess_robot/config/robot_demo_calibration.json (see docs/hardware/RUN_CHESS_WINDOWS.md)")
+                              "software/chess_robot/config/robot_demo_calibration.json (see docs/calibration.md)")
         cube_top = float(cfg["cube_top_mm"])
         grip, retry = float(g["grip_height_mm"]), float(g["retry_grip_height_mm"])
         if not 3.0 <= retry <= grip <= cube_top - 5.0:

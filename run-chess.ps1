@@ -58,7 +58,7 @@ param(
     [string]$Python = "",
     [string]$Stockfish = "",
     [string]$Registration = "",          # folder from 'calibrate' (default: newest .runtime\anchor_reg_pieces_*)
-    [string]$Intrinsics = "",            # default: docs\hardware\evidence\2026-11-12\camera_intrinsics.json
+    [string]$Intrinsics = "",            # default: software\chess_robot\config\camera_intrinsics.json (or CAMERA_INTRINSICS_PATH)
     [string]$Manifest = "",              # default: software\chess_robot\config\piece_tag_print_manifest_20261114.json
     [string]$HardwareConfig = "",        # measured dual-Dobot hardware JSON (see README)
     [ValidateSet("white", "black", "both")]
@@ -140,10 +140,9 @@ if ($Mode -eq "reach-check") {
     $Mode = "robot-game"; $NoTags = [switch]$true; $Human = [switch]$true; $ReachCheck = $true
 }
 if ($Mode -eq "aim") {
-    # camera verification (no robot command): green OK = whole board + both parked cups seen from the side, tilt /
-    # height / distance in range; says how far it is from the tested place and which way to move it. q = quit.
+    # camera verification (no robot command): green OK = whole board + both parked cups seen from the side, q = quit.
     if ($Board -eq "small") { $env:CHESS_BOARD = "small" }
-    $AimPy = Join-Path $PSScriptRoot ".runtime\so101-venv\Scripts\python.exe"
+    $AimPy = if ($Python) { $Python } elseif ($env:PYTHON_EXECUTABLE) { $env:PYTHON_EXECUTABLE } else { (Get-Command python -ErrorAction Stop).Source }
     $AimArgs = @((Join-Path $PSScriptRoot "software\chess_robot\tools\aim_camera.py"))
     if ($SaveReference) { $AimArgs += "--save-reference" }
     & $AimPy @AimArgs
@@ -152,13 +151,14 @@ if ($Mode -eq "aim") {
 if ($Mode -eq "venue-train") {
     # dataset from every recording (skips the ones already built), then fine-tune the current model on all of it
     $TrainPy = Join-Path $PSScriptRoot ".runtime\train-venv\Scripts\python.exe"
-    $SysPy = "C:\Python314\python.exe"; if (-not (Test-Path $SysPy)) { $SysPy = $TrainPy }
+    if (-not (Test-Path $TrainPy)) { $TrainPy = if ($Python) { $Python } elseif ($env:PYTHON_EXECUTABLE) { $env:PYTHON_EXECUTABLE } else { (Get-Command python -ErrorAction Stop).Source } }
+    $SysPy = if ($Python) { $Python } elseif ($env:PYTHON_EXECUTABLE) { $env:PYTHON_EXECUTABLE } else { $TrainPy }
     $Tools = Join-Path $PSScriptRoot "software\chess_robot\tools"
-    $Model = Join-Path $PSScriptRoot ".runtime\piece_model\latest.pt"
+    $Model = if ($env:MODEL_WEIGHTS_PATH) { $env:MODEL_WEIGHTS_PATH } else { Join-Path $PSScriptRoot ".runtime\piece_model\latest.pt" }
     & $SysPy (Join-Path $Tools "build_piece_dataset.py") --skip-existing
     if ($LASTEXITCODE -ne 0) { throw "dataset build failed" }
     & $TrainPy (Join-Path $Tools "train_piece_classifier.py") --init $Model --epochs 25 --patience 0 --real-weight 10 `
-        --val-runs robot_20261121_132946 robot_20261121_132728   # held out: real start positions; every newer recording trains
+        --val-runs robot_20261121_132946 robot_20261121_132728
     exit $LASTEXITCODE
 }
 $Repo = $PSScriptRoot
@@ -170,12 +170,12 @@ $Out = Join-Path $Runtime ("run_chess_{0}_{1}" -f $Mode, $Stamp)
 
 function Resolve-Python {
     if ($Python) { return $Python }
-    foreach ($c in @("C:\Python314\python.exe")) { if (Test-Path $c) { return $c } }
+    if ($env:PYTHON_EXECUTABLE -and (Test-Path $env:PYTHON_EXECUTABLE)) { return $env:PYTHON_EXECUTABLE }
     $cmd = Get-Command python -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     $cmd = Get-Command py -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
-    throw "Python 3.11+ not found. Install it or pass -Python <path to python.exe>."
+    throw "Python 3.11+ not found. Install it, set PYTHON_EXECUTABLE, or pass -Python <path to python.exe>."
 }
 
 function Resolve-Stockfish {
@@ -203,15 +203,15 @@ function Resolve-Registration {
 
 $Py = Resolve-Python
 $Sf = Resolve-Stockfish
-if (-not $Intrinsics) { $Intrinsics = Join-Path $Repo "docs\hardware\evidence\2026-11-12\camera_intrinsics.json" }
+if (-not $Intrinsics) {
+    $Intrinsics = if ($env:CAMERA_INTRINSICS_PATH) { $env:CAMERA_INTRINSICS_PATH } else { Join-Path $Pkg "config\camera_intrinsics.json" }
+}
 if (-not $Manifest) { $Manifest = Join-Path $Pkg "config\piece_tag_print_manifest_20261114.json" }
 if (-not $HardwareConfig) {
     $hc = Join-Path $Pkg "config\dual_dobot_hardware.json"
     if (Test-Path $hc) { $HardwareConfig = $hc }
 }
 if ($Sf) { $env:STOCKFISH_EXECUTABLE = $Sf }
-# Keep the camera process alive if launched from inside Claude Code (memory-pressure reaper).
-$env:CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = "1"
 
 function Invoke-Cli([string[]]$CliArgs) {
     Push-Location $Pkg
@@ -347,10 +347,9 @@ switch ($Mode) {
             $a += "--no-tags"
             if ($Collect) { $a += "--collect" }
             if ($Setup) { $a += "--setup" }
-            # the square classifier needs torch + torchvision: the GPU environment, unless -Python was given
-            $venvPy = Join-Path $Runtime "so101-venv\Scripts\python.exe"
-            if (-not $Python -and (Test-Path $venvPy)) { $GamePy = $venvPy }
-            $Clf = Join-Path $Runtime 'piece_model\latest.pt'
+            $venvPy = Join-Path $Runtime "venv\Scripts\python.exe"
+            if (-not $Python -and -not $env:PYTHON_EXECUTABLE -and (Test-Path $venvPy)) { $GamePy = $venvPy }
+            $Clf = if ($env:MODEL_WEIGHTS_PATH) { $env:MODEL_WEIGHTS_PATH } else { Join-Path $Runtime 'piece_model\latest.pt' }
             if ($Classifier) {
                 $Clf = (Resolve-Path $Classifier -ErrorAction Stop).Path
                 $a += @("--classifier", $Clf)

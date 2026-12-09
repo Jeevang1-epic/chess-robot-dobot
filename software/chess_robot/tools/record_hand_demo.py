@@ -4,7 +4,7 @@ The operator holds the forearm unlock button and moves the cup over / onto squar
 joint angles and x/y/z are logged ~5 times a second; every pause (still for 1.5 s, after moving >= 15 mm) is a
 "stop" with a camera photo. Output: .runtime/hand_demo_<time>/ (poses.jsonl, stops.json, stop_NN.jpg).
 
-  .runtime\\so101-venv\\Scripts\\python.exe software/chess_robot/tools/record_hand_demo.py --port COM6 --minutes 5
+  python software/chess_robot/tools/record_hand_demo.py --port COM6 --minutes 5
 """
 import argparse
 import json

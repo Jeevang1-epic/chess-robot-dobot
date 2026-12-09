@@ -1,6 +1,6 @@
 r"""Stress test of square classifiers: recorded Dobot real-piece positions under simulated venue conditions.
 
-  .runtime\so101-venv\Scripts\python.exe software/chess_robot/tools/stress_piece_classifier.py ^
+  python software/chess_robot/tools/stress_piece_classifier.py ^
       current=.runtime/piece_model/latest.pt  candidate=.runtime/piece_model/<folder>/best.pt
 
 Every square of the recordings is shown to each model as recorded and changed like a venue could change it: less

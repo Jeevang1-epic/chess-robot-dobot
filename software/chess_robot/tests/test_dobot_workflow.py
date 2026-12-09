@@ -533,7 +533,7 @@ def test_cli_dobot_dry_run(tmp_path):
 
 @pytest.mark.parametrize("expected_id", SUPPLIED_APRILTAG_36H11_IDS)
 def test_supplied_apriltag_36h11_pngs_and_rotations(expected_id):
-    sample_dir = ROOT.parents[1] / "docs/dobot-integration-01/apriltag_36h11_samples"
+    sample_dir = ROOT / "tests/data/apriltag_36h11_samples"
     png_path = sample_dir / f"tag36h11_{expected_id}.png"
     assert png_path.is_file(), f"Missing supplied AprilTag PNG: {png_path}"
 
@@ -579,10 +579,7 @@ def test_apriltag_36h11_board_localization_and_piece_mapping_guard():
 
 
 def test_live_captured_dual_dobot_hardware_snapshot_and_dual_frames():
-    snap_path = (
-        ROOT.parents[1]
-        / "docs/dobot-integration-01/live-hardware-snapshot-20261110.json"
-    )
+    snap_path = ROOT / "tests/data/live-hardware-snapshot-20261110.json"
     assert snap_path.is_file()
     snap = json.loads(snap_path.read_text(encoding="utf-8"))
     ports_by_dev = {p["device"]: p for p in snap["com_ports_discovered"]}
@@ -874,10 +871,7 @@ def test_dual_dobot_perception_mapper_and_dynamic_port_resolution():
 def test_cli_verify_camera_headless_and_screenshot(tmp_path):
     out_dir = tmp_path / "verify_cam_out"
     shot_path = out_dir / "annotated_tag173.png"
-    sample_png = (
-        ROOT.parents[1]
-        / "docs/dobot-integration-01/apriltag_36h11_samples/tag36h11_173.png"
-    )
+    sample_png = ROOT / "tests/data/apriltag_36h11_samples/tag36h11_173.png"
     res = subprocess.run(
         [
             sys.executable,

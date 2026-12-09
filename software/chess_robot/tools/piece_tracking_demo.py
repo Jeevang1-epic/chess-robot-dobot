@@ -1,7 +1,7 @@
 """Follow a recorded game with the square classifier only (no tags) and check every detected move against the PGN.
 
 Each sampled video frame -> top-down board -> 64 square classes -> infer_move (a move must be seen in two reads
-in a row, exactly as in so101_game). Output: annotated MP4 (camera | top-down board with the classes) and a
+in a row, matching untagged_game). Output: annotated MP4 (camera | top-down board with the classes) and a
 summary with how many moves were followed correctly.
 
   python software/chess_robot/tools/piece_tracking_demo.py .runtime/robot_game_20261117_143507 --model .runtime/piece_model/latest.pt

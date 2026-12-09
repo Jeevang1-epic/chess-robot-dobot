@@ -32,7 +32,8 @@ def _name(argv=None, env=None):
 NAME = _name()
 if NAME not in FILES:
     raise SystemExit(f"unknown board {NAME!r} (CHESS_BOARD / --board): use one of {sorted(FILES)}")
-CFG_PATH = CONFIG_DIR / FILES[NAME]
+_env_cfg = os.environ.get("CALIBRATION_PATH", "").strip()
+CFG_PATH = Path(_env_cfg) if _env_cfg else (CONFIG_DIR / FILES[NAME])
 
 
 def _square_mm():

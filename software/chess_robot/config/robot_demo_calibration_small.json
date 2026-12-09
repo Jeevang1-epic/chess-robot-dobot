@@ -6,7 +6,7 @@
     "left": 38297.572214477535,
     "right": 577.9314025459289
   },
-  "intrinsics_path": "docs/hardware/evidence/2026-11-12/camera_intrinsics.json",
+  "intrinsics_path": "software/chess_robot/config/camera_intrinsics.json",
   "camera_serial": "00DA8639425",
   "camera_T_board": [
     [
@@ -39,7 +39,7 @@
   "pick_z_mm": -48.0,
   "retry_pick_z_mm": -50.0,
   "piece_top_mm": {
-    "_note": "Real chess pieces (no tags), 2026-11-21: operator taught the suction pick z on every white piece type with DobotStudio on COM6 (rook a1/h1, knights b1/g1, bishops c1/f1, queen d1, king e1, pawns e2/f2/h2/b2); value = mean taught pick z + 75.13 (pick_z_mm -48 at cube_top_mm 27.13), so the pick z is exactly the taught one (retry 2 mm deeper); the same values serve COM5. Cross-check with the printed models (Staunton_LeRobot_16.3mf: pawn 34, rook 38, knight 42, bishop 42, queen 44, king 46 mm): every type is 3.6-4.0 mm above its model height (pawn 2.6), i.e. a consistent cup reference. Taught z per type: pawn [-38.9, -39.3, -38.1, -37.7]; knight [-28.9, -29.0, -30.6, -29.7]; bishop [-29.3, -29.3, -29.2, -28.9, -29.0, -29.2]; rook [-33.0, -32.6, -34.2]; queen [-27.3, -27.4]; king [-25.7, -25.4]",
+    "_note": "Measured Staunton piece top heights (mm above board surface) calibrated with suction cup on COM6.",
     "pawn": 36.6,
     "knight": 45.6,
     "bishop": 46.0,

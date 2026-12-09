@@ -1,7 +1,7 @@
 """Modular Dobot Magician adapter and verified V2 binary USB protocol driver.
 
-Completely separate from FR3 and SO-101/LeRobot. Real hardware movement is
-disabled by default; no serial port is opened on import or config construction.
+Real hardware movement is disabled by default; no serial port is opened on
+import or config construction.
 """
 
 from collections.abc import Sequence
@@ -273,7 +273,7 @@ def discover_dobot_ports(
 ):
     """Passively filter discovered OS serial ports for Dobot USB bridge identifiers."""
     from pathlib import Path
-    from .commissioning import discover_serial_ports
+    from .serial_discovery import discover_serial_ports
 
     all_ports = discover_serial_ports(dev_root=dev_root, sys_tty_root=sys_tty_root)
     matched = []

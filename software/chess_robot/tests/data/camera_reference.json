@@ -44,5 +44,5 @@
    -150.584
   ]
  },
- "intrinsics_path": "docs/hardware/evidence/2026-11-12/camera_intrinsics.json"
+ "intrinsics_path": "software/chess_robot/config/camera_intrinsics.json"
 }

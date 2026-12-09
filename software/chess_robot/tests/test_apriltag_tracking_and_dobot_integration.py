@@ -64,11 +64,8 @@ from chess_robot_hardware.safety import SafetyFault
 
 
 EVIDENCE_INTRINSICS_PATH = (
-    Path(__file__).resolve().parent.parent.parent.parent
-    / "docs"
-    / "hardware"
-    / "evidence"
-    / "2026-11-12"
+    Path(__file__).resolve().parent.parent
+    / "config"
     / "camera_intrinsics.json"
 )
 

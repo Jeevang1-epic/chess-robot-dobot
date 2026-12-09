@@ -2,7 +2,7 @@
 a record of every session, next to the game's own logs.
 
   python tools/record_cams.py                         # laptop (index 1) + wrist (index 0), until Ctrl+C or the stop file
-  python tools/record_cams.py --cams laptop=1 --out .runtime/so101_session_x
+  python tools/record_cams.py --cams laptop=1 --out .runtime/cam_session_x
 Stop from another program: create the file STOP in the output folder. Each video has the time stamped in the corner.
 """
 from __future__ import annotations
@@ -50,7 +50,7 @@ def record(name, index, out, stop, fps=20.0, cap=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cams", nargs="+", default=["laptop=1", "wrist=0"], help="name=DirectShow index")
-    ap.add_argument("--out", default=str(REPO / ".runtime" / f"so101_session_{datetime.now():%Y%m%d_%H%M%S}"))
+    ap.add_argument("--out", default=str(REPO / ".runtime" / f"cam_session_{datetime.now():%Y%m%d_%H%M%S}"))
     ap.add_argument("--fps", type=float, default=20.0)
     a = ap.parse_args()
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)

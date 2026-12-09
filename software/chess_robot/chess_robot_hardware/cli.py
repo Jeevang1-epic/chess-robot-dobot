@@ -3079,23 +3079,6 @@ def main():
         / "dobot_commissioning_checklist.json",
     )
     checklist_cmd.add_argument("--output", type=Path, required=True)
-    preflight = commands.add_parser("preflight")
-    preflight.add_argument("--config", type=Path, required=True)
-    preflight.add_argument(
-        "--mode", choices=("dry_run", "hardware"), default="dry_run"
-    )
-    preflight.add_argument("--dev-root", type=Path, default=Path("/dev"))
-    preflight.add_argument(
-        "--sys-tty-root", type=Path, default=Path("/sys/class/tty")
-    )
-    preflight.add_argument("--wheel", type=Path, default=None)
-    preflight.add_argument("--stockfish", type=Path, default=None)
-    preflight.add_argument(
-        "--no-dry-run-motion",
-        action="store_true",
-        help="Stop after passive telemetry even in dry_run mode",
-    )
-    preflight.add_argument("--output", type=Path, required=True)
     dobot = commands.add_parser("dobot-dry-run")
     dobot.add_argument("--config", type=Path, required=True)
     dobot.add_argument("--fen", default=STARTING_FEN)
@@ -3265,21 +3248,6 @@ def main():
         "play-camera-chess",
     ):
         _run_piece_and_game_command(args)
-        return
-    if args.command == "preflight":
-        from .commissioning import run_commissioning_preflight
-
-        result = run_commissioning_preflight(
-            args.config,
-            mode=args.mode,
-            output_dir=args.output,
-            authorize_dry_run_motion=not args.no_dry_run_motion,
-            dev_root=args.dev_root,
-            sys_tty_root=args.sys_tty_root,
-            wheel_path=args.wheel,
-            stockfish_path=args.stockfish,
-        )
-        print(json.dumps(result, indent=2))
         return
     if args.command == "capture-calibration":
         if args.image is not None:
@@ -4220,7 +4188,7 @@ def main():
         finally:
             log.close()
     elif args.command == "discover-ports":
-        from .commissioning import (
+        from .serial_discovery import (
             SerialPortInfo,
             diff_serial_ports,
             discover_serial_ports,

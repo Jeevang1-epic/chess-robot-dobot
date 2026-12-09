@@ -46,7 +46,7 @@ def check_gpu():
         p = torch.cuda.get_device_properties(0)
         print(f"GPU: {p.name}, {p.total_memory / 2**30:.1f} GB")
     else:
-        print("No GPU: install the CUDA build of torch (see docs/so101/README.md) or train on the CPU (slow).")
+        print("No GPU detected: install a CUDA build of PyTorch for faster training, or continue on CPU.")
     return torch.cuda.is_available()
 
 

@@ -118,10 +118,11 @@ class UntaggedGame(Game):
 
     def __init__(self, args):
         super().__init__(args)
-        path = getattr(args, "classifier", None) or str(REPO / ".runtime" / "piece_model" / "latest.pt")
+        import os
+        path = getattr(args, "classifier", None) or os.environ.get("MODEL_WEIGHTS_PATH") or str(REPO / ".runtime" / "piece_model" / "latest.pt")
         from pathlib import Path
         if not Path(path).exists():
-            raise SafetyFault(f"no square classifier at {path}: train it first (run-so101.ps1 train)")
+            raise SafetyFault(f"no square classifier at {path}: train it first (run-chess.ps1 venue-train or set MODEL_WEIGHTS_PATH)")
         from .piece_classifier import PieceClassifier
         self.clf = PieceClassifier(path); self.clf_path = path
         self._bc = None; self._bc_key = None
@@ -431,10 +432,9 @@ class UntaggedGame(Game):
             with self._reuse_last_capture():
                 c = self.changes_since_reference()
             intruders = [] if c is None else [q for q in chess.SQUARES if q not in allowed and c[q] >= INTRUDER_MIN]
-            # ROSCon 4 Dec: the hall (people passing, lights) kept "motion" over the board for 14-80 s although nothing
-            # was on the arm's way - after 1 s, go unless a square on / next to the move squares is changed
+            # Optional exhibition-hall fast-turn override: ignore far background motion after 1 s
             near = [q for q in intruders if min(chess.square_distance(q, m) for m in (self._move_sq or allowed or {q})) <= 1]
-            if not near and time.time() - t0 >= 1.0:
+            if (getattr(self, "cfg", None) or {}).get("venue_fast_turn") and not near and time.time() - t0 >= 1.0:
                 self.log("motion_ignored", moving=moving, far_squares=[chess.square_name(q) for q in intruders][:8])
                 if told:
                     self.show(banner=None)
@@ -461,8 +461,9 @@ class UntaggedGame(Game):
                     return
             else:
                 quiet_since = None
-            far = intruders and all(min(chess.square_distance(q, m) for m in (self._move_sq or allowed or {q})) >= 2
-                                    for q in intruders)
+            far = bool(self._move_sq) and intruders and all(
+                min(chess.square_distance(q, m) for m in self._move_sq) >= 2 for q in intruders
+            )
             if far and not moving and quiet_since and time.time() - quiet_since >= SHADOW_CHECK_S:
                 # 2026-11-29 18:15: a change on a6 (nowhere near Qxd4) held the robot 60 s and paused the game. Far from
                 # every square of the move the arm does not touch it; a really knocked piece is still caught by the
@@ -924,7 +925,8 @@ class UntaggedGame(Game):
             # ROSCon 4 Dec: legal moves (f7f6, g8h6, b7b6) refused because only the arrival square read unsure; the
             # move itself was the camera's best / second guess. Board still 4 s and every doubtful square belongs to
             # that move -> take it.
-            ds = set(info.get("disagree") or []) if time.time() - since >= 1.0 else set()
+            doubt_wait_s = 1.0 if (getattr(self, "cfg", None) or {}).get("venue_fast_turn") else 4.0
+            ds = set(info.get("disagree") or []) if time.time() - since >= doubt_wait_s else set()
             for cand in (mv.uci() if mv is not None else None, info.get("runner_up")):
                 if not cand or not ds:
                     continue
@@ -935,9 +937,8 @@ class UntaggedGame(Game):
                     with self._reuse_last_capture():
                         self.set_reference()
                     return m
-            if time.time() - since >= 2.0 and info["status"] != "ok":
-                # ROSCon 4 Dec (operator: "don't pause after the human move"): board still 2 s, camera unsure -> take
-                # its best legal explanation (or the runner-up when the best is "no move") instead of asking
+            if (getattr(self, "cfg", None) or {}).get("venue_fast_turn") and time.time() - since >= 2.0 and info["status"] != "ok":
+                # Optional exhibition-hall fast-turn override: take best legal guess after 2 s still
                 for cand in (mv.uci() if mv is not None else None, info.get("runner_up")):
                     if cand and chess.Move.from_uci(cand) in board.legal_moves:
                         self.log("human_move_best_guess", move=cand, squares=list(info.get("disagree") or [])[:8],
