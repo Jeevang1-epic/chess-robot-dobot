@@ -470,6 +470,9 @@ class UntaggedGame(Game):
                 self.log("far_change_ignored", squares=[chess.square_name(q) for q in intruders][:8])
                 self.show(banner=None)
                 return
+            if getattr(getattr(self, "cam", None), "quit_requested", False) or time.time() - t0 > 2 * CLEAR_WAIT_S:
+                # ROSCon 4 Dec: "motion" without end held the game 22 min and E was not read here -> pause instead
+                raise SafetyFault("the board did not clear for 2 minutes (or E): clear the board / check the camera, then type C")
             if time.time() - t0 > CLEAR_WAIT_S and intruders and not moving and quiet_since \
                     and time.time() - quiet_since >= SHADOW_CHECK_S + 1.0:     # far / shadow rules above get their turn first
                 raise SafetyFault("something changed on the board at " + " ".join(chess.square_name(q) for q in intruders[:6])
@@ -932,6 +935,17 @@ class UntaggedGame(Game):
                     with self._reuse_last_capture():
                         self.set_reference()
                     return m
+            if time.time() - since >= 2.0 and info["status"] != "ok":
+                # ROSCon 4 Dec (operator: "don't pause after the human move"): board still 2 s, camera unsure -> take
+                # its best legal explanation (or the runner-up when the best is "no move") instead of asking
+                for cand in (mv.uci() if mv is not None else None, info.get("runner_up")):
+                    if cand and chess.Move.from_uci(cand) in board.legal_moves:
+                        self.log("human_move_best_guess", move=cand, squares=list(info.get("disagree") or [])[:8],
+                                 status=info["status"])
+                        self.show(banner=None)
+                        with self._reuse_last_capture():
+                            self.set_reference()
+                        return chess.Move.from_uci(cand)
             if time.time() - since < 4.0:                   # unclear (hand in view, piece in the hand): keep looking
                 time.sleep(0.2); continue
             if illegal and not rechecked and len(info["disagree"]) >= CAMERA_RECHECK_SQUARES \

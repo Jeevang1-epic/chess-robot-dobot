@@ -2457,6 +2457,8 @@ class Game(Demo):
                         hs = board.san(early); tags = self.apply_tags(board, early, tags); board.push(early)
                         node = node.add_variation(early)
                         self.log("human_move", ply=ply + 1, move=hs, uci=early.uci(), note="made while the robot was checking")
+                        if hasattr(self, "set_reference"):     # ROSCon 4 Dec: else both moves' squares count as "hands
+                            self.set_reference()               # on the board" and the robot waits before its next move
                         self.show(banner=None); self.save_state(board, tags)
                         (self.run_dir / "game.pgn").write_text(str(game) + "\n", encoding="utf-8")
                         continue
